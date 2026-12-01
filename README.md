@@ -109,7 +109,8 @@ GPUI 只在关闭 `debug_assertions` 时用 Windows SDK 的 `fxc.exe` 预编译 
   一路显示到状态栏、集群胶囊和设置页。
 
 在顶栏点开**集群胶囊** → 直接选一个 context 即可连接；或 Settings → Cluster → **Connect**。
-也可以启动时直接指定，方便脚本和演示：
+启动时默认连接 kubeconfig 的 `current-context`（与 `kubectl` 一致）；只有机器上完全没有
+context 时才停留在模拟集群。`CAIRN_CONNECT` 用于覆盖这个默认行为，方便脚本和演示：
 
 ```bash
 CAIRN_CONNECT=<context-name> ./dist/Cairn.exe   # 指定 context
@@ -123,7 +124,8 @@ $env:KUBECONFIG = "C:\path\to\config"; $env:CAIRN_CONNECT = "auto"; .\dist\Cairn
 ```
 
 `auto` / `current` 会读 kubeconfig 的 `current-context`（读不到时退回第一个 context）。
-找不到对应 context 时会提示并留在模拟集群，不会静默假装成功。`KUBECONFIG` 环境变量同样生效，
+指定了不存在的 context 时会提示并留在模拟集群，不会静默假装成功；机器上完全没有 context
+时同样留在模拟集群。`KUBECONFIG` 环境变量同样生效，
 可以指定一份独立的 kubeconfig，不必改动 `~/.kube/config`。
 
 **API discovery**：连接后会走一遍 `/api`、`/api/v1`、`/apis` 和每个组的 preferredVersion，
