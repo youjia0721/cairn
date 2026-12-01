@@ -341,3 +341,10 @@ Helm install/upgrade/rollback/uninstall（本机 `helm` CLI，DEMO 只读）。
   声明式渲染器或 view factory 注册。
 
 这些都在既定的组件边界之内，接进来不需要改动 `cairn-core`——这正是分层的意义。
+
+---
+
+## 许可证
+
+[Apache License 2.0](./LICENSE)。再分发或发布修改版本时，请保留根目录的 `LICENSE` 副本。
+
