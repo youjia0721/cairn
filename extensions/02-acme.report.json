@@ -1,0 +1,13 @@
+{
+  "name": "acme.report",
+  "version": "0.2.0",
+  "description": "Independent vendor: consumes acme.hello/greeting@1 and publishes a summary.",
+  "provides": [
+    { "key": "acme.report/summary@1", "schema": "acme.report/summary.v1" }
+  ],
+  "injects": [
+    { "key": "acme.hello/greeting@1", "schema": "acme.hello/greeting.v1" }
+  ],
+  "external_effects": [],
+  "entry": "acme.report.consumer"
+}

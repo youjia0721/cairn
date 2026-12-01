@@ -1,0 +1,20 @@
+[package]
+name = "cairn-kube"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Kubernetes object model, store and cluster providers for Cairn"
+
+[dependencies]
+cairn-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+parking_lot = { workspace = true }
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+base64 = "0.22"
+flate2 = "1"

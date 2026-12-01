@@ -1,0 +1,1718 @@
+//! The workbench: rail, navigation, panes, inspector surfaces.
+//!
+//! Layout is Freelens' shape — a rail and a navigator on the left, tabs and a
+//! content area on the right, a detail drawer over the content, a status bar
+//! under everything — because that shape is what a Kubernetes operator already
+//! has in their fingers.
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    AnyElement, AnyView, App, AppContext, Context, Entity, FocusHandle, IntoElement, KeyBinding,
+    MouseButton, Render, SharedString, Window, actions, div, prelude::*, px,
+};
+use gpui_kit::assets::{IconName, IconNamed};
+
+use cairn_kube::ClusterHandle;
+use cairn_ai::ActionProposal;
+use cairn_ui::theme::{
+    FONT_MONO, FONT_UI, RAIL_WIDTH, SIDEBAR_WIDTH, STATUSBAR_HEIGHT, TABBAR_HEIGHT, TOPBAR_HEIGHT,
+    palette,
+};
+use cairn_ui::widget::{
+    TabItem, badge, divider, dot, icon, icon_button, text_box::TextBox, vdivider,
+};
+
+use crate::state::{Tab, TabKind, Workspace, mount_pane};
+use crate::views;
+
+actions!(
+    cairn,
+    [
+        TogglePalette,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        RefreshCluster,
+        FocusSearch,
+        ToggleSidebar,
+        OpenSettings
+    ]
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Cluster,
+    Workloads,
+    Config,
+    Network,
+    Storage,
+    Access,
+    Extend,
+}
+
+impl Section {
+    fn label(&self) -> &'static str {
+        match self {
+            Section::Cluster => "Cluster",
+            Section::Workloads => "Workloads",
+            Section::Config => "Config",
+            Section::Network => "Network",
+            Section::Storage => "Storage",
+            Section::Access => "Access",
+            Section::Extend => "Extend",
+        }
+    }
+
+    fn icon(&self) -> IconName {
+        match self {
+            Section::Cluster => IconName::LayoutDashboard,
+            Section::Workloads => IconName::Boxes,
+            Section::Config => IconName::SlidersHorizontal,
+            Section::Network => IconName::Network,
+            Section::Storage => IconName::HardDrive,
+            Section::Access => IconName::Shield,
+            Section::Extend => IconName::Blocks,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    None,
+    Cluster,
+    Namespace,
+}
+
+pub struct Cairn {
+    pub workspace: Workspace,
+    focus: FocusHandle,
+    section: Section,
+    sidebar_open: bool,
+    search: Entity<TextBox>,
+    palette_input: Entity<TextBox>,
+    palette_open: bool,
+    palette_index: usize,
+    menu: Menu,
+    detail: Option<Entity<views::detail::DetailView>>,
+    ai_open: bool,
+    ai_view: Option<Entity<views::assistant::AssistantView>>,
+    toast: Option<(String, u8, Instant)>,
+    last_version: u64,
+    counter: usize,
+    /// Kubeconfig contexts, refreshed whenever the cluster menu opens.
+    contexts: Vec<cairn_kube::kubeconfig::KubeContext>,
+    _ticker: gpui_kit::Task<()>,
+}
+
+/// One row of the cluster / namespace dropdown.
+struct MenuRow {
+    label: String,
+    detail: Option<String>,
+    active: bool,
+    icon: IconName,
+    action: MenuAction,
+}
+
+#[derive(Clone)]
+enum MenuAction {
+    None,
+    Demo,
+    Context(String),
+    Namespace(Option<String>),
+}
+
+impl Cairn {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Cairn {
+        let workspace = Workspace::new();
+        let search = cx.new(|cx| TextBox::new("Search resources", cx));
+        let palette_input = cx.new(|cx| TextBox::new("Type a command or resource…", cx));
+
+        cx.bind_keys(vec![
+            KeyBinding::new("ctrl-k", TogglePalette, None),
+            KeyBinding::new("ctrl-p", TogglePalette, None),
+            KeyBinding::new("ctrl-w", CloseTab, None),
+            KeyBinding::new("ctrl-tab", NextTab, None),
+            KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+            KeyBinding::new("f5", RefreshCluster, None),
+            KeyBinding::new("ctrl-b", ToggleSidebar, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
+        ]);
+
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+
+        // A single pump: the store is versioned, and the window re-renders only
+        // when something actually changed. No per-view subscription to leak.
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        let version = view.workspace.store_version();
+                        if version != view.last_version {
+                            view.last_version = version;
+                            cx.notify();
+                        }
+                        if let Some((_, _, at)) = &view.toast {
+                            if at.elapsed() > Duration::from_secs(4) {
+                                view.toast = None;
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+
+        let mut view = Cairn {
+            workspace,
+            focus,
+            section: Section::Cluster,
+            sidebar_open: true,
+            search,
+            palette_input,
+            palette_open: false,
+            palette_index: 0,
+            menu: Menu::None,
+            detail: None,
+            ai_open: false,
+            ai_view: None,
+            toast: None,
+            last_version: 0,
+            counter: 0,
+            contexts: cairn_kube::kubeconfig::discover(),
+            _ticker: ticker,
+        };
+        view.open(TabKind::Overview, window, cx);
+        if let Ok(spec) = std::env::var("CAIRN_CONNECT") {
+            // `auto`/`current` means "whatever kubectl would use by default";
+            // an explicit value is the name of one kubeconfig context.
+            let wanted = match spec.trim().to_ascii_lowercase().as_str() {
+                "auto" | "current" => cairn_kube::kubeconfig::current_context_name()
+                    .or_else(|| view.contexts.first().map(|c| c.name.clone())),
+                _ => Some(spec.clone()),
+            };
+            let found = wanted.and_then(|name| {
+                view.contexts
+                    .iter()
+                    .find(|candidate| candidate.name == name)
+                    .cloned()
+            });
+            match found {
+                Some(context) => {
+                    view.connect(
+                        cairn_kube::ClusterSource::from_context(&context),
+                        cx,
+                    );
+                }
+                None => {
+                    let message = format!(
+                        "CAIRN_CONNECT={spec}: no matching kubeconfig context; staying on the simulated cluster"
+                    );
+                    eprintln!("cairn: {message}");
+                    view.toast(message, 2, cx);
+                }
+            }
+        }
+        if let Ok(pane) = std::env::var("CAIRN_PANE") {
+            for kind in pane.split(',').filter_map(TabKind::parse) {
+                view.open(kind, window, cx);
+            }
+        }
+        if std::env::var("CAIRN_EXEC_FIRST").is_ok() {
+            if let Some(cluster) = view.workspace.cluster() {
+                if let Some(pod) = cluster.store().list("Pod", None).into_iter().next() {
+                    view.open(
+                        TabKind::Terminal {
+                            namespace: pod.namespace.clone().unwrap_or_default(),
+                            pod: pod.name.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+        if let Ok(name) = std::env::var("CAIRN_SELECT") {
+            if let Some(cluster) = view.workspace.cluster() {
+                let kind = std::env::var("CAIRN_SELECT_KIND").unwrap_or_else(|_| "Pod".into());
+                let resource = cluster
+                    .store()
+                    .list(
+                        Box::leak(kind.into_boxed_str()),
+                        view.workspace.namespace.clone().as_deref(),
+                    )
+                    .into_iter()
+                    .find(|r| r.name.contains(&name));
+                if let Some(resource) = resource {
+                    view.select(Some(resource.uid.clone()), cx);
+                }
+            }
+        }
+        view
+    }
+
+    // ---- navigation ------------------------------------------------------
+
+    pub fn toggle_ai(&mut self, cx: &mut Context<Self>) {
+        self.ai_open = !self.ai_open;
+        cx.notify();
+    }
+
+    pub fn close_ai(&mut self, cx: &mut Context<Self>) {
+        self.ai_open = false;
+        cx.notify();
+    }
+
+    pub fn open(&mut self, kind: TabKind, window: &mut Window, cx: &mut Context<Self>) {
+        // The chat renderer is a dock, not a page: opening its manifest panel
+        // toggles the Copilot-style right column instead of replacing the
+        // operator's current tab.
+        if let TabKind::ExtensionPanel { renderer, .. } = &kind {
+            if renderer == "cairn.chat" {
+                self.ai_open = true;
+                cx.notify();
+                return;
+            }
+        }
+        // Keep the navigator in step with what was opened, the way an IDE does.
+        self.section = match &kind {
+            TabKind::Overview
+            | TabKind::Events
+            | TabKind::Resources {
+                kind: "Node" | "Namespace",
+                ..
+            } => Section::Cluster,
+            TabKind::Resources { kind, .. } => match *kind {
+                "ConfigMap" | "Secret" | "HorizontalPodAutoscaler" => Section::Config,
+                "Service" | "Ingress" | "EndpointSlice" => Section::Network,
+                "PersistentVolumeClaim" | "PersistentVolume" | "StorageClass" => Section::Storage,
+                "ServiceAccount" | "Role" | "ClusterRole" | "RoleBinding" => Section::Access,
+                _ => Section::Workloads,
+            },
+            TabKind::Helm | TabKind::Catalog | TabKind::Composition | TabKind::Extensions
+            | TabKind::PortForwards => Section::Extend,
+            TabKind::Create => self.section,
+            TabKind::ExtensionPanel { .. } => Section::Extend,
+            _ => self.section,
+        };
+        let key = kind.key();
+        if let Some(index) = self.workspace.has_tab(&key) {
+            self.workspace.active = Some(self.workspace.tabs[index].id.clone());
+            cx.notify();
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        let view = views::create(&kind, weak, self.workspace.ctx.clone(), window, cx);
+        self.counter += 1;
+        let id = format!("pane-{}-{}", self.counter, key.replace(':', "-"));
+        let fiber = mount_pane(&self.workspace, &id);
+        let title = kind.title();
+        let pinned = matches!(kind, TabKind::Overview);
+        self.workspace.tabs.push(Tab {
+            id: id.clone(),
+            kind,
+            title,
+            view,
+            fiber,
+            pinned,
+        });
+        self.workspace.active = Some(id);
+        cx.notify();
+    }
+
+    pub fn close(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.workspace.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        if self.workspace.tabs[index].pinned {
+            return;
+        }
+        let tab = self.workspace.tabs.remove(index);
+        if let Some(fiber) = tab.fiber {
+            // Closing a pane is an unload: everything it installed is reverted.
+            fiber.retire();
+        }
+        if self.workspace.active.as_deref() == Some(id) {
+            self.workspace.active = self
+                .workspace
+                .tabs
+                .get(index.saturating_sub(0).min(self.workspace.tabs.len().saturating_sub(1)))
+                .map(|t| t.id.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn select(&mut self, uid: Option<String>, cx: &mut Context<Self>) {
+        match uid {
+            Some(uid) => {
+                let weak = cx.entity().downgrade();
+                let ctx = self.workspace.ctx.clone();
+                let view = cx.new(|cx| views::detail::DetailView::new(weak, ctx, uid, cx));
+                self.detail = Some(view);
+            }
+            None => self.detail = None,
+        }
+        cx.notify();
+    }
+
+    pub fn toast(&mut self, message: impl Into<String>, level: u8, cx: &mut Context<Self>) {
+        self.toast = Some((message.into(), level, Instant::now()));
+        cx.notify();
+    }
+
+    /// Switch the cluster component's configuration. The loader rebuilds the
+    /// fiber, every pane reacts, and nothing else in the process is disturbed.
+    pub fn connect(&mut self, source: cairn_kube::ClusterSource, cx: &mut Context<Self>) {
+        let label = source.label();
+        self.workspace.set_cluster_source(source);
+        match self.workspace.cluster_failure() {
+            Some(error) => self.toast(format!("{label}: {error}"), 2, cx),
+            None => self.toast(format!("connected to {label}"), 1, cx),
+        }
+        self.last_version = 0;
+        cx.notify();
+    }
+
+    pub fn cluster(&self) -> Option<ClusterHandle> {
+        self.workspace.cluster()
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.workspace.runtime.refresh_all();
+        self.last_version = 0;
+        cx.notify();
+    }
+
+    /// The object currently open in the detail drawer, if any. The assistant
+    /// panel attaches this object's YAML to the prompt.
+    pub fn selected_uid(&self, cx: &App) -> Option<String> {
+        self.detail
+            .as_ref()
+            .map(|detail| detail.read(cx).uid().to_string())
+    }
+
+    /// Execute a mutation the model proposed. The operator has already
+    /// confirmed it in the panel; this function only validates and dispatches.
+    ///
+    /// On a live cluster this is a real `DELETE` / merge-patch: an emission in
+    /// the paper's §6.1 sense, not an undoable effect. On the simulator it
+    /// mutates the in-memory store and says so.
+    pub fn apply_ai_action(&mut self, action: ActionProposal, cx: &mut Context<Self>) -> bool {
+        self.apply_ai_action_tracked(action, None, cx)
+    }
+
+    /// Same, but reports the outcome back to the AI message that proposed it.
+    /// A live write is marked `applied` only after the API server accepts it;
+    /// a rejection marks the card failed instead of leaving a false success.
+    pub fn apply_ai_action_tracked(
+        &mut self,
+        action: ActionProposal,
+        tracked: Option<(cairn_ai::AiHandle, u64)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(error) = action.validate() {
+            self.toast(format!("refused: {error}"), 2, cx);
+            return false;
+        }
+        let Some(cluster) = self.workspace.cluster() else {
+            self.toast("no cluster attached", 2, cx);
+            return false;
+        };
+        let Some(resource) = cluster.store().get_by(
+            &action.resource,
+            action.namespace.as_deref(),
+            &action.name,
+        ) else {
+            self.toast(
+                format!(
+                    "{} {}{} is not in the current store",
+                    action.resource,
+                    action
+                        .namespace
+                        .as_deref()
+                        .map(|ns| format!("{ns}/"))
+                        .unwrap_or_default(),
+                    action.name
+                ),
+                2,
+                cx,
+            );
+            return false;
+        };
+        let Some(api) = cairn_kube::api::api_for(resource.kind) else {
+            self.toast(format!("no API path for {}", resource.kind), 2, cx);
+            return false;
+        };
+        if api.namespaced && resource.namespace.is_none() {
+            self.toast(
+                format!("{} needs a namespace; refusing an ambiguous write", resource.kind),
+                2,
+                cx,
+            );
+            return false;
+        }
+        let path = format!(
+            "{}/{}",
+            api.path(resource.namespace.as_deref()),
+            resource.name
+        );
+        let uid = resource.uid.clone();
+        let label = action.summary();
+        let store = cluster.store();
+        let action_name = action.action.to_ascii_lowercase();
+
+        match action_name.as_str() {
+            "delete" => {
+                if let Some(client) = cluster.client() {
+                    let weak = cx.entity().downgrade();
+                    let tracked = tracked.clone();
+                    cx.spawn(async move |_, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { client.delete(&path) })
+                            .await;
+                        if let Some((handle, message_id)) = &tracked {
+                            match &result {
+                                Ok(()) => handle.mark_applied(*message_id),
+                                Err(error) => {
+                                    handle.mark_failed(*message_id, error.to_string())
+                                }
+                            }
+                        }
+                        let _ = weak.update(cx, |this, cx| match result {
+                            Ok(()) => {
+                                this.toast(format!("{label} · deleted"), 1, cx);
+                                this.select(None, cx);
+                            }
+                            Err(error) => {
+                                this.toast(format!("delete failed: {error}"), 2, cx)
+                            }
+                        });
+                    })
+                    .detach();
+                } else {
+                    store.remove(&uid);
+                    if let Some((handle, message_id)) = &tracked {
+                        handle.mark_applied(*message_id);
+                    }
+                    self.toast(format!("{label} · applied to the simulator"), 1, cx);
+                }
+            }
+            "restart" => {
+                let now = cairn_kube::object::rfc3339_now();
+                if let Some(client) = cluster.client() {
+                    let weak = cx.entity().downgrade();
+                    let tracked = tracked.clone();
+                    cx.spawn(async move |_, cx| {
+                        let patch = serde_json::json!({
+                            "spec": {"template": {"metadata": {"annotations": {
+                                "kubectl.kubernetes.io/restartedAt": now
+                            }}}}
+                        });
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { client.merge_patch(&path, &patch) })
+                            .await;
+                        if let Some((handle, message_id)) = &tracked {
+                            match &result {
+                                Ok(_) => handle.mark_applied(*message_id),
+                                Err(error) => {
+                                    handle.mark_failed(*message_id, error.to_string())
+                                }
+                            }
+                        }
+                        let _ = weak.update(cx, |this, cx| match result {
+                            Ok(_) => this.toast(format!("{label} · rollout restarted"), 1, cx),
+                            Err(error) => {
+                                this.toast(format!("restart failed: {error}"), 2, cx)
+                            }
+                        });
+                    })
+                    .detach();
+                } else if let Some(resource) = store.get(&uid) {
+                    let mut value = resource.raw.as_ref().clone();
+                    value["spec"]["template"]["metadata"]["annotations"]
+                        ["kubectl.kubernetes.io/restartedAt"] = serde_json::json!(now);
+                    if let Some(next) = cairn_kube::object::Resource::parse(resource.kind, value) {
+                        store.upsert(next);
+                    }
+                    if let Some((handle, message_id)) = &tracked {
+                        handle.mark_applied(*message_id);
+                    }
+                    self.toast(format!("{label} · applied to the simulator"), 1, cx);
+                }
+            }
+            "scale" => {
+                let target = action.replicas.unwrap_or(1);
+                let scale_path = format!("{path}/scale");
+                if let Some(client) = cluster.client() {
+                    let weak = cx.entity().downgrade();
+                    let tracked = tracked.clone();
+                    cx.spawn(async move |_, cx| {
+                        let patch = serde_json::json!({"spec": {"replicas": target}});
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { client.merge_patch(&scale_path, &patch) })
+                            .await;
+                        if let Some((handle, message_id)) = &tracked {
+                            match &result {
+                                Ok(_) => handle.mark_applied(*message_id),
+                                Err(error) => {
+                                    handle.mark_failed(*message_id, error.to_string())
+                                }
+                            }
+                        }
+                        let _ = weak.update(cx, |this, cx| match result {
+                            Ok(_) => this.toast(format!("{label}"), 1, cx),
+                            Err(error) => this.toast(format!("scale failed: {error}"), 2, cx),
+                        });
+                    })
+                    .detach();
+                } else if let Some(resource) = store.get(&uid) {
+                    let mut value = resource.raw.as_ref().clone();
+                    value["spec"]["replicas"] = serde_json::json!(target);
+                    value["status"]["replicas"] = serde_json::json!(target);
+                    value["status"]["readyReplicas"] = serde_json::json!(target);
+                    value["status"]["availableReplicas"] = serde_json::json!(target);
+                    if let Some(next) = cairn_kube::object::Resource::parse(resource.kind, value) {
+                        store.upsert(next);
+                    }
+                    if let Some((handle, message_id)) = &tracked {
+                        handle.mark_applied(*message_id);
+                    }
+                    self.toast(format!("{label} · applied to the simulator"), 1, cx);
+                }
+            }
+            other => {
+                self.toast(format!("unsupported action `{other}`"), 2, cx);
+                return false;
+            }
+        }
+        self.last_version = 0;
+        true
+    }
+
+    // ---- sections --------------------------------------------------------
+
+    fn base_nav_items(&self) -> Vec<(IconName, &'static str, TabKind)> {
+        match self.section {
+            Section::Cluster => vec![
+                (IconName::Gauge, "Overview", TabKind::Overview),
+                (IconName::Server, "Nodes", TabKind::Resources { kind: "Node", namespace: None }),
+                (IconName::Folder, "Namespaces", TabKind::Resources { kind: "Namespace", namespace: None }),
+                (IconName::Bell, "Events", TabKind::Events),
+            ],
+            Section::Workloads => vec![
+                (IconName::Box, "Pods", TabKind::Resources { kind: "Pod", namespace: None }),
+                (IconName::Layers, "Deployments", TabKind::Resources { kind: "Deployment", namespace: None }),
+                (IconName::Database, "Stateful Sets", TabKind::Resources { kind: "StatefulSet", namespace: None }),
+                (IconName::Server, "Daemon Sets", TabKind::Resources { kind: "DaemonSet", namespace: None }),
+                (IconName::Copy, "Replica Sets", TabKind::Resources { kind: "ReplicaSet", namespace: None }),
+                (IconName::Play, "Jobs", TabKind::Resources { kind: "Job", namespace: None }),
+                (IconName::Clock, "Cron Jobs", TabKind::Resources { kind: "CronJob", namespace: None }),
+            ],
+            Section::Config => vec![
+                (IconName::FileText, "Config Maps", TabKind::Resources { kind: "ConfigMap", namespace: None }),
+                (IconName::KeyRound, "Secrets", TabKind::Resources { kind: "Secret", namespace: None }),
+                (IconName::Gauge, "Autoscalers", TabKind::Resources { kind: "HorizontalPodAutoscaler", namespace: None }),
+            ],
+            Section::Network => vec![
+                (IconName::Network, "Services", TabKind::Resources { kind: "Service", namespace: None }),
+                (IconName::Globe, "Ingresses", TabKind::Resources { kind: "Ingress", namespace: None }),
+                (IconName::GitBranch, "Endpoint Slices", TabKind::Resources { kind: "EndpointSlice", namespace: None }),
+            ],
+            Section::Storage => vec![
+                (IconName::HardDrive, "Claims", TabKind::Resources { kind: "PersistentVolumeClaim", namespace: None }),
+                (IconName::Database, "Volumes", TabKind::Resources { kind: "PersistentVolume", namespace: None }),
+                (IconName::Layers, "Storage Classes", TabKind::Resources { kind: "StorageClass", namespace: None }),
+            ],
+            Section::Access => vec![
+                (IconName::Users, "Service Accounts", TabKind::Resources { kind: "ServiceAccount", namespace: None }),
+                (IconName::KeyRound, "Roles", TabKind::Resources { kind: "Role", namespace: None }),
+                (IconName::Shield, "Cluster Roles", TabKind::Resources { kind: "ClusterRole", namespace: None }),
+                (IconName::GitBranch, "Role Bindings", TabKind::Resources { kind: "RoleBinding", namespace: None }),
+            ],
+            Section::Extend => vec![
+                (IconName::Package, "Helm", TabKind::Helm),
+                (IconName::Blocks, "Catalog", TabKind::Catalog),
+                (IconName::Workflow, "Composition", TabKind::Composition),
+                (IconName::Blocks, "Extensions", TabKind::Extensions),
+            ],
+        }
+    }
+
+    /// Navigator entries for the current section. Extension panels are appended
+    /// under Extend; the renderer is resolved by `views::create`, so the
+    /// navigator never names a vendor.
+    fn nav_items(&self) -> Vec<(IconName, String, TabKind)> {
+        let mut items: Vec<(IconName, String, TabKind)> = self
+            .base_nav_items()
+            .into_iter()
+            .map(|(icon_name, label, kind)| (icon_name, label.to_string(), kind))
+            .collect();
+        if self.section == Section::Extend {
+            for panel in self.workspace.panels().into_iter().filter(|p| p.enabled) {
+                let icon = panel_icon(&panel.panel.icon);
+                let title = panel.panel.title.clone();
+                let renderer = panel.panel.renderer_id().to_string();
+                items.push((
+                    icon,
+                    title.clone(),
+                    TabKind::ExtensionPanel {
+                        extension: panel.extension,
+                        panel: panel.panel.id,
+                        title,
+                        renderer,
+                    },
+                ));
+            }
+        }
+        items
+    }
+
+    // ---- palette ---------------------------------------------------------
+
+    fn palette_items(&self) -> Vec<(IconName, String, TabKind)> {
+        let mut items = vec![
+            (IconName::Gauge, "Cluster overview".to_string(), TabKind::Overview),
+            (IconName::Blocks, "Catalog".to_string(), TabKind::Catalog),
+            (IconName::Package, "Helm releases".to_string(), TabKind::Helm),
+            (IconName::Workflow, "Composition".to_string(), TabKind::Composition),
+            (IconName::Settings, "Settings".to_string(), TabKind::Settings),
+            (IconName::Bell, "Events".to_string(), TabKind::Events),
+            (IconName::FilePlus, "New resource (YAML)".to_string(), TabKind::Create),
+            (IconName::PlugZap, "Port forwards".to_string(), TabKind::PortForwards),
+        ];
+        for kind in [
+            "Pod", "Deployment", "StatefulSet", "DaemonSet", "Service", "Ingress", "ConfigMap",
+            "Secret", "Node", "Namespace", "PersistentVolumeClaim", "Event",
+        ] {
+            items.push((
+                IconName::Box,
+                crate::state::plural(kind),
+                TabKind::Resources { kind, namespace: None },
+            ));
+        }
+        // Anything else this cluster serves (custom resources).
+        for kind in cairn_kube::api::discovered_kinds() {
+            items.push((
+                IconName::Box,
+                crate::state::plural(kind),
+                TabKind::Resources { kind, namespace: None },
+            ));
+        }
+        for panel in self.workspace.panels().into_iter().filter(|p| p.enabled) {
+            let icon = panel_icon(&panel.panel.icon);
+            let title = panel.panel.title.clone();
+            let renderer = panel.panel.renderer_id().to_string();
+            items.push((
+                icon,
+                title.clone(),
+                TabKind::ExtensionPanel {
+                    extension: panel.extension,
+                    panel: panel.panel.id,
+                    title,
+                    renderer,
+                },
+            ));
+        }
+        items
+    }
+}
+
+fn panel_icon(name: &str) -> IconName {
+    match name {
+        "bot" => IconName::Bot,
+        "message" | "chat" => IconName::BotMessageSquare,
+        _ => IconName::Blocks,
+    }
+}
+
+impl Render for Cairn {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::env::var("CAIRN_DEBUG").is_ok() {
+            eprintln!(
+                "debug: bounds={:?} viewport={:?} scale={:?}",
+                window.bounds(),
+                window.viewport_size(),
+                window.scale_factor()
+            );
+        }
+        let p = palette(cx);
+        let cluster = self.workspace.cluster();
+        let info = cluster.as_ref().map(|c| c.info().clone());
+        let status = self.workspace.connection_status().unwrap_or_default();
+        let ns = self.workspace.namespace.clone();
+        let ai_open = self.ai_open;
+
+        // The window owns its size: `viewport_size()` is already in logical
+        // pixels and GPUI applies the display scale when it lays out and draws.
+        // Dividing by scale_factor a second time (the old high-DPI workaround)
+        // shrank the whole workbench to 1/scale of the window. Filling the
+        // parent instead keeps the chrome correct at any size and any DPI, and
+        // lets the layout engine reflow after a resize/maximize even when no
+        // view was marked dirty.
+        div()
+            .flex()
+            .items_start()
+            .justify_start()
+            .size_full()
+            .bg(p.bg)
+            .font_family(FONT_UI)
+            .text_color(p.text)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .bg(p.bg)
+                    .text_color(p.text)
+                    .font_family(FONT_UI)
+                    .track_focus(&self.focus)
+                    .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
+                        this.palette_open = !this.palette_open;
+                        this.palette_index = 0;
+                        if this.palette_open {
+                            this.palette_input.update(cx, |input, cx| input.set_text("", cx));
+                        }
+                        cx.notify();
+                    }))
+                    .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
+                        if let Some(active) = this.workspace.active.clone() {
+                            this.close(&active, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                        if let Some(active) = &this.workspace.active {
+                            if let Some(index) = this.workspace.tabs.iter().position(|t| &t.id == active) {
+                                let next = (index + 1) % this.workspace.tabs.len().max(1);
+                                this.workspace.active = this.workspace.tabs.get(next).map(|t| t.id.clone());
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                        if let Some(active) = &this.workspace.active {
+                            if let Some(index) = this.workspace.tabs.iter().position(|t| &t.id == active) {
+                                let prev = index.saturating_sub(1);
+                                this.workspace.active = this.workspace.tabs.get(prev).map(|t| t.id.clone());
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &RefreshCluster, _, cx| this.refresh(cx)))
+                    .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                        this.open(TabKind::Settings, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                        this.sidebar_open = !this.sidebar_open;
+                        cx.notify();
+                    }))
+            .child(self.topbar(info.as_ref(), ns.as_deref(), status.connected, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.rail(cx))
+                    .when(self.sidebar_open, |el| el.child(self.sidebar(cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.tabstrip(cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(self.content(window, cx))
+                                    .when_some(self.detail.clone(), |el, detail| {
+                                        el.child(views::detail::panel(detail, cx))
+                                    }),
+                            ),
+                    )
+                    .when(ai_open, |el| el.child(self.ai_dock(window, cx))),
+            )
+                    .child(self.statusbar(cx))
+                    .when(self.palette_open, |el| el.child(self.palette(window, cx))),
+            )
+    }
+}
+
+// ---- the chrome ------------------------------------------------------------
+
+impl Cairn {
+    fn topbar(
+        &self,
+        info: Option<&cairn_kube::ClusterInfo>,
+        ns: Option<&str>,
+        connected: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = palette(cx);
+        let connected = connected && info.is_some();
+        let name = info.map(|i| i.name.clone()).unwrap_or_else(|| "disconnected".into());
+        let server = info.map(|i| i.server.clone()).unwrap_or_default();
+        let namespace = ns.unwrap_or("All namespaces").to_string();
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(TOPBAR_HEIGHT))
+            .flex_shrink_0()
+            .px(px(12.0))
+            .gap(px(10.0))
+            .bg(p.panel)
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w(px(RAIL_WIDTH + SIDEBAR_WIDTH - 14.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(p.accent)
+                            .child(icon(IconName::Boxes, 13.0, gpui_kit::rgb(0x0b0e13))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Cairn"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(p.text_faint)
+                            .child("KUBERNETES IDE"),
+                    ),
+            )
+            .child(div().flex_1())
+            // cluster pill
+            .child(
+                div()
+                    .id("cluster-pill")
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(p.elevated)
+                    .border_1()
+                    .border_color(p.border)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.menu = if this.menu == Menu::Cluster { Menu::None } else { Menu::Cluster };
+                        if this.menu == Menu::Cluster {
+                            this.contexts = cairn_kube::kubeconfig::discover();
+                        }
+                        cx.notify();
+                    }))
+                    .child(dot(if connected { p.success } else { p.danger }, 7.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .child(name),
+                    )
+                    .when_some(info, |el, info| {
+                        // The one thing a demo must never do is look like a real
+                        // connection. Say which source is feeding every pane.
+                        let demo = info.provider == "demo";
+                        el.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(if demo { p.warning } else { p.success })
+                                .child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(gpui_kit::rgb(0x0b0e13))
+                                        .child(if demo { "DEMO" } else { "LIVE" }),
+                                ),
+                        )
+                    })
+                    .child(icon(IconName::ChevronDown, 12.0, p.text_faint)),
+            )
+            .child(
+                div()
+                    .id("namespace-pill")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.menu = if this.menu == Menu::Namespace { Menu::None } else { Menu::Namespace };
+                        cx.notify();
+                    }))
+                    .child(icon(IconName::Folder, 12.0, p.text_faint))
+                    .child(div().text_size(px(11.5)).text_color(p.text_muted).child(namespace))
+                    .child(icon(IconName::ChevronDown, 12.0, p.text_faint)),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(10.5))
+                    .font_family(FONT_MONO)
+                    .text_color(p.text_faint)
+                    .child(server),
+            )
+            .child(
+                div()
+                    .id("ai-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(5.0))
+                    .when(self.ai_open, |el| el.bg(p.accent_soft))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.toggle_ai(cx)),
+                    )
+                    .child(icon(
+                        IconName::Bot,
+                        14.0,
+                        if self.ai_open { p.accent } else { p.text_muted },
+                    )),
+            )
+            .child(icon_button(
+                "palette-open",
+                IconName::Search,
+                "Command palette",
+                p.text_muted,
+                cx.listener(|this, _, _, cx| {
+                    this.palette_open = true;
+                    this.palette_input.update(cx, |input, cx| input.set_text("", cx));
+                    cx.notify();
+                }),
+            ))
+            .child(icon_button(
+                "settings-open",
+                IconName::Settings,
+                "Settings",
+                p.text_muted,
+                cx.listener(|this, _, window, cx| this.open(TabKind::Settings, window, cx)),
+            ))
+            .when(!matches!(self.menu, Menu::None), |el| {
+                el.child(self.menu_overlay(cx))
+            })
+    }
+
+    fn menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let current = self.workspace.cluster().map(|c| c.info().clone());
+
+        // The cluster menu is a real switch, not a link to Settings: it lists
+        // every context this machine has and connects to the one you pick.
+        let rows: Vec<MenuRow> = match self.menu {
+            Menu::Cluster => {
+                let mut rows = vec![MenuRow {
+                    label: "cairn-demo".into(),
+                    detail: Some("simulated cluster · in memory".into()),
+                    active: current
+                        .as_ref()
+                        .map(|info| info.provider == "demo")
+                        .unwrap_or(false),
+                    icon: IconName::Play,
+                    action: MenuAction::Demo,
+                }];
+                for context in &self.contexts {
+                    rows.push(MenuRow {
+                        label: context.name.clone(),
+                        detail: Some(context.server.clone()),
+                        active: current
+                            .as_ref()
+                            .map(|info| info.name == context.name)
+                            .unwrap_or(false),
+                        icon: IconName::Server,
+                        action: MenuAction::Context(context.name.clone()),
+                    });
+                }
+                if self.contexts.is_empty() {
+                    rows.push(MenuRow {
+                        label: "No kubeconfig contexts found".into(),
+                        detail: Some("set KUBECONFIG or add ~/.kube/config".into()),
+                        active: false,
+                        icon: IconName::Server,
+                        action: MenuAction::None,
+                    });
+                }
+                rows
+            }
+            Menu::Namespace => {
+                let mut rows = vec![MenuRow {
+                    label: "All namespaces".into(),
+                    detail: None,
+                    active: self.workspace.namespace.is_none(),
+                    icon: IconName::Folder,
+                    action: MenuAction::Namespace(None),
+                }];
+                if let Some(cluster) = self.workspace.cluster() {
+                    for ns in cluster.store().namespaces() {
+                        let active = self.workspace.namespace.as_deref() == Some(ns.as_str());
+                        rows.push(MenuRow {
+                            label: ns.clone(),
+                            detail: None,
+                            active,
+                            icon: IconName::Folder,
+                            action: MenuAction::Namespace(Some(ns)),
+                        });
+                    }
+                }
+                rows
+            }
+            Menu::None => Vec::new(),
+        };
+        div()
+            .id("menu-overlay")
+            .absolute()
+            .top(px(TOPBAR_HEIGHT - 4.0))
+            .right(px(64.0))
+            .w(px(360.0))
+            .rounded(px(8.0))
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.border)
+            .p(px(5.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = Menu::None;
+                cx.notify();
+            }))
+            .children(rows.into_iter().enumerate().map(|(index, row)| {
+                let MenuRow {
+                    label,
+                    detail,
+                    active,
+                    icon: row_icon,
+                    action,
+                } = row;
+                div()
+                    .id(SharedString::from(format!("mi-{index}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(p.accent_soft))
+                    .hover(|s| s.bg(p.hover))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _window, cx| {
+                        this.menu = Menu::None;
+                        match &action {
+                            MenuAction::None => {}
+                            MenuAction::Demo => {
+                                this.connect(cairn_kube::ClusterSource::Demo, cx);
+                            }
+                            MenuAction::Context(name) => {
+                                let name = name.clone();
+                                let found = cairn_kube::kubeconfig::discover()
+                                    .into_iter()
+                                    .find(|candidate| candidate.name == name);
+                                match found {
+                                    Some(context) => {
+                                        this.toast(format!("connecting to {name}…"), 1, cx);
+                                        this.connect(
+                                            cairn_kube::ClusterSource::from_context(&context),
+                                            cx,
+                                        );
+                                    }
+                                    None => this.toast(
+                                        format!("context {name} is no longer available"),
+                                        2,
+                                        cx,
+                                    ),
+                                }
+                            }
+                            MenuAction::Namespace(ns) => {
+                                this.workspace.namespace = ns.clone();
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon(row_icon, 12.0, p.text_muted))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(label),
+                            ),
+                    )
+                    .when_some(detail, |el, detail| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(p.text_faint)
+                                .max_w(px(150.0))
+                                .truncate()
+                                .child(detail),
+                        )
+                    })
+            }))
+    }
+
+    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let sections = [
+            Section::Cluster,
+            Section::Workloads,
+            Section::Config,
+            Section::Network,
+            Section::Storage,
+            Section::Access,
+            Section::Extend,
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w(px(RAIL_WIDTH))
+            .flex_shrink_0()
+            .py(px(8.0))
+            .gap(px(2.0))
+            .bg(p.bg)
+            .border_r_1()
+            .border_color(p.border)
+            .children(sections.into_iter().map(|section| {
+                let active = self.section == section;
+                div()
+                    .id(SharedString::from(format!("rail-{}", section.label())))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(38.0))
+                    .h(px(36.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(p.elevated).text_color(p.text))
+                    .when(!active, |el| el.hover(|s| s.bg(p.hover)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.section = section;
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        section.icon(),
+                        16.0,
+                        if active { p.accent } else { p.text_faint },
+                    ))
+            }))
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let store = self.workspace.cluster().map(|c| c.store());
+        let active_key = self
+            .workspace
+            .active_tab()
+            .map(|t| t.kind.key())
+            .unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .w(px(SIDEBAR_WIDTH))
+            .flex_shrink_0()
+            .bg(p.panel)
+            .border_r_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(34.0))
+                    .px(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text_faint)
+                            .child(self.section.label().to_uppercase()),
+                    )
+                    .child(icon(IconName::Ellipsis, 13.0, p.text_faint)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .px(px(6.0))
+                    .children(self.nav_items().into_iter().map(|(icon_name, label, kind)| {
+                        let key = kind.key();
+                        let active = key == active_key;
+                        let count = match &kind {
+                            TabKind::Resources { kind, .. } => {
+                                store.as_ref().map(|s| s.count(kind)).unwrap_or(0)
+                            }
+                            _ => 0,
+                        };
+                        div()
+                            .id(SharedString::from(format!("nav-{label}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .when(active, |el| el.bg(p.elevated))
+                            .hover(|s| s.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                this.open(kind.clone(), window, cx);
+                            }))
+                            .child(icon(icon_name, 13.0, if active { p.accent } else { p.text_faint }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(if active { p.text } else { p.text_muted })
+                                    .child(label),
+                            )
+                            .when(count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_family(FONT_MONO)
+                                        .text_color(p.text_faint)
+                                        .child(count.to_string()),
+                                )
+                            })
+                    })),
+            )
+            .child(div().flex_1())
+            .child(div().px(px(10.0)).pb(px(8.0)).child(self.cluster_card(cx)))
+    }
+
+    fn cluster_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let summary = self.workspace.summary();
+        let (pods_running, pods_total, failing) = summary
+            .map(|s| (s.pods_running, s.pods_total, s.pods_failing))
+            .unwrap_or((0, 0, 0));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_faint)
+                            .child("PODS"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_family(FONT_MONO)
+                            .text_color(p.text_muted)
+                            .child(format!("{pods_running}/{pods_total}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .h(px(4.0))
+                    .w_full()
+                    .rounded(px(2.0))
+                    .bg(p.border)
+                    .child(
+                        div()
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(if failing > 0 { p.warning } else { p.success })
+                            .flex_grow(if pods_total > 0 {
+                                (pods_running as f32 / pods_total as f32).max(0.001)
+                            } else {
+                                0.0
+                            }),
+                    ),
+            )
+    }
+
+    fn tabstrip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs: Vec<TabItem> = self
+            .workspace
+            .tabs
+            .iter()
+            .map(|tab| {
+                TabItem::new(
+                    tab.id.clone(),
+                    tab.title.clone(),
+                    kind_icon(&tab.kind),
+                    kind_color_for(&tab.kind, palette(cx)),
+                )
+                .pinned_maybe(tab.pinned)
+            })
+            .collect();
+        let active = self.workspace.active.clone();
+        let weak_select = cx.entity().downgrade();
+        let weak_close = weak_select.clone();
+        div()
+            .flex()
+            .flex_row()
+            .items_end()
+            .bg(palette(cx).bg)
+            .child(cairn_ui::widget::tab_strip(
+                cx,
+                &tabs,
+                active.as_deref(),
+                move |id: SharedString, _window: &mut Window, cx: &mut App| {
+                    let _ = weak_select.update(cx, |this, cx| {
+                        this.workspace.active = Some(id.to_string());
+                        cx.notify();
+                    });
+                },
+                move |id: SharedString, _window: &mut Window, cx: &mut App| {
+                    let _ = weak_close.update(cx, |this, cx| {
+                        this.close(&id, cx);
+                    });
+                },
+            ))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(TABBAR_HEIGHT))
+                    .pr(px(8.0))
+                    .gap(px(2.0))
+                    .child(icon_button(
+                        "refresh-all",
+                        IconName::RefreshCw,
+                        "Refresh",
+                        palette(cx).text_faint,
+                        cx.listener(|this, _, _, cx| this.refresh(cx)),
+                    ))
+                    .child(icon_button(
+                        "new-pane",
+                        IconName::Plus,
+                        "Catalog",
+                        palette(cx).text_faint,
+                        cx.listener(|this, _, window, cx| this.open(TabKind::Catalog, window, cx)),
+                    )),
+            )
+    }
+
+    /// The Copilot-style right dock. It participates in the flex row, so the
+    /// main workbench shrinks instead of being covered.
+    fn ai_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.ai_view.is_none() {
+            let weak = cx.entity().downgrade();
+            let core = self.workspace.ctx.clone();
+            self.ai_view = Some(cx.new(|cx| {
+                views::assistant::AssistantView::new(weak, core, cx)
+            }));
+        }
+        let width = if window.viewport_size().width < px(1180.0) {
+            340.0
+        } else {
+            420.0
+        };
+        let view = self.ai_view.clone().expect("AI view created");
+        div()
+            .flex()
+            .flex_col()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .min_h_0()
+            .border_l_1()
+            .border_color(palette(cx).border)
+            .child(view)
+            .into_any_element()
+    }
+
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let active = self.workspace.active.clone();
+        let view: Option<AnyView> = active.as_ref().and_then(|id| {
+            self.workspace
+                .tabs
+                .iter()
+                .find(|t| &t.id == id)
+                .map(|t| t.view.clone())
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(p.bg)
+            .when_some(view, |el, view| el.child(view))
+            .when_none(&self.workspace.active.clone(), |el| {
+                el.child(cairn_ui::widget::empty(
+                    IconName::Boxes,
+                    "No pane open",
+                    "Press ⌘K and pick a resource",
+                ))
+            })
+    }
+
+    fn statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let summary = self.workspace.summary();
+        let fibers = self.workspace.runtime.live_fibers().len();
+        let active_fibers = self
+            .workspace
+            .runtime
+            .live_fibers()
+            .iter()
+            .filter(|f| f.is_active())
+            .count();
+        let info = self.workspace.cluster().map(|c| c.info().clone());
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(STATUSBAR_HEIGHT))
+            .flex_shrink_0()
+            .px(px(10.0))
+            .gap(px(10.0))
+            .bg(p.panel)
+            .border_t_1()
+            .border_color(p.border)
+            .text_size(px(10.5))
+            .text_color(p.text_muted)
+            .child(dot(
+                if self
+                    .workspace
+                    .connection_status()
+                    .map(|s| s.connected)
+                    .unwrap_or(false)
+                {
+                    p.success
+                } else {
+                    p.danger
+                },
+                6.0,
+            ))
+            .child(div().child(info.map(|i| i.version).unwrap_or_else(|| "—".into())))
+            .child(vdivider())
+            .child(div().child(format!(
+                "{} nodes · {} pods · {} namespaces",
+                summary.map(|s| s.nodes_total).unwrap_or(0),
+                summary.map(|s| s.pods_total).unwrap_or(0),
+                summary.map(|s| s.namespaces).unwrap_or(0),
+            )))
+            .when(summary.map(|s| s.pods_failing).unwrap_or(0) > 0, |el| {
+                el.child(
+                    div()
+                        .text_color(p.danger)
+                        .child(format!("{} failing", summary.map(|s| s.pods_failing).unwrap_or(0))),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when_some(
+                        self.workspace
+                            .connection_status()
+                            .and_then(|s| s.error)
+                            .or_else(|| self.workspace.cluster_failure()),
+                        |el, error| el.text_color(p.danger).child(error),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(icon(IconName::Workflow, 11.0, p.text_faint))
+                    .child(format!("{active_fibers}/{fibers} fibers")),
+            )
+            .child(vdivider())
+            .child(div().font_family(FONT_MONO).child(format!("v{}", self.last_version)))
+    }
+
+    fn palette(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let query = self.palette_input.read(cx).text().to_lowercase();
+        let items: Vec<_> = self
+            .palette_items()
+            .into_iter()
+            .filter(|(_, label, _)| query.is_empty() || label.to_lowercase().contains(&query))
+            .collect();
+
+        div()
+            .id("palette-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(gpui_kit::rgba(0x00000099))
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(96.0))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.palette_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(560.0))
+                    .rounded(px(10.0))
+                    .bg(p.elevated)
+                    .border_1()
+                    .border_color(p.border)
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .border_b_1()
+                            .border_color(p.border_soft)
+                            .child(icon(IconName::Search, 14.0, p.text_faint))
+                            .child(div().flex_1().child(self.palette_input.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .py(px(4.0))
+                            .max_h(px(320.0))
+                            .overflow_hidden()
+                            .children(items.iter().enumerate().take(9).map(|(index, (icon_name, label, kind))| {
+                                let kind = kind.clone();
+                                let selected = index == self.palette_index;
+                                div()
+                                    .id(SharedString::from(format!("pi-{index}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .cursor_pointer()
+                                    .when(selected, |el| el.bg(p.accent_soft))
+                                    .hover(|s| s.bg(p.hover))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                        this.palette_open = false;
+                                        this.open(kind.clone(), window, cx);
+                                    }))
+                                    .child(icon(*icon_name, 13.0, p.text_muted))
+                                    .child(div().text_size(px(12.0)).child(label.clone()))
+                            })),
+                    ),
+            )
+    }
+}
+
+fn kind_icon(kind: &TabKind) -> IconName {
+    match kind {
+        TabKind::Overview => IconName::Gauge,
+        TabKind::Catalog => IconName::Blocks,
+        TabKind::Resources { kind, .. } => match *kind {
+            "Pod" => IconName::Box,
+            "Deployment" => IconName::Layers,
+            "StatefulSet" => IconName::Database,
+            "DaemonSet" => IconName::Server,
+            "ReplicaSet" => IconName::Copy,
+            "Job" | "CronJob" => IconName::Play,
+            "Service" => IconName::Network,
+            "Ingress" => IconName::Globe,
+            "ConfigMap" => IconName::FileText,
+            "Secret" => IconName::KeyRound,
+            "Node" => IconName::Server,
+            "Namespace" => IconName::Folder,
+            "Event" => IconName::Bell,
+            "PersistentVolumeClaim" | "PersistentVolume" => IconName::HardDrive,
+            _ => IconName::Box,
+        },
+        TabKind::Logs { .. } => IconName::ScrollText,
+        TabKind::Terminal { .. } => IconName::SquareTerminal,
+        TabKind::Create => IconName::FilePlus,
+        TabKind::PortForwards => IconName::PlugZap,
+        TabKind::Events => IconName::Bell,
+        TabKind::Helm => IconName::Package,
+        TabKind::Composition => IconName::Workflow,
+        TabKind::Extensions => IconName::Blocks,
+        TabKind::ExtensionPanel { .. } => IconName::Bot,
+        TabKind::Settings => IconName::Settings,
+    }
+}
+
+fn kind_color_for(kind: &TabKind, p: cairn_ui::Palette) -> gpui_kit::Rgba {
+    match kind {
+        TabKind::Overview => p.accent,
+        TabKind::Catalog => p.purple,
+        TabKind::Resources { kind, .. } => match *kind {
+            "Pod" => p.accent,
+            "Node" | "Namespace" => p.success,
+            "Secret" | "ConfigMap" => p.orange,
+            "Service" | "Ingress" => p.cyan,
+            _ => p.text_muted,
+        },
+        TabKind::Logs { .. } | TabKind::Terminal { .. } => p.cyan,
+        TabKind::Create => p.success,
+        TabKind::PortForwards => p.cyan,
+        TabKind::Events => p.warning,
+        TabKind::Helm => p.purple,
+        TabKind::Composition => p.purple,
+        TabKind::Extensions => p.purple,
+        TabKind::ExtensionPanel { .. } => p.cyan,
+        TabKind::Settings => p.text_muted,
+    }
+}

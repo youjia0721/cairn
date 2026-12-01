@@ -1,0 +1,9 @@
+[package]
+name = "cairn-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The context paradigm as a runtime: revertible effects and reactive coeffects for dynamic composition"
+
+[dependencies]
+parking_lot = { workspace = true }

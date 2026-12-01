@@ -1,0 +1,405 @@
+//! Settings: appearance, cluster source, detected kubeconfigs, shortcuts.
+
+use cairn_core::Context as CoreContext;
+use cairn_ui::theme::{Mode, RADIUS, Theme, palette};
+use cairn_ui::widget::{badge, divider, icon, section_title};
+use gpui_kit::{
+    AnyElement, App, MouseButton, Render, WeakEntity, Window, div, prelude::*, px,
+};
+use gpui_kit::assets::IconName;
+
+use crate::app::Cairn;
+
+pub struct SettingsView {
+    workbench: WeakEntity<Cairn>,
+    #[allow(dead_code)]
+    core: CoreContext,
+    contexts: Vec<cairn_kube::kubeconfig::KubeContext>,
+}
+
+impl SettingsView {
+    pub fn new(
+        workbench: WeakEntity<Cairn>,
+        core: CoreContext,
+        _cx: &mut gpui_kit::Context<Self>,
+    ) -> SettingsView {
+        SettingsView {
+            workbench,
+            core,
+            contexts: cairn_kube::kubeconfig::discover(),
+        }
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let dark = cx.global::<Theme>().mode == Mode::Dark;
+        let weak_theme = self.workbench.clone();
+        let weak_cluster = self.workbench.clone();
+
+        let appearance = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_title("Appearance"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .py(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().text_size(px(12.0)).child("Theme"))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_faint)
+                                    .child("Dark by design, light for daylight"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("theme-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = weak_theme.update(cx, |_, cx| {
+                                    let mut theme = cx.global::<Theme>().clone_for_update();
+                                    theme.toggle();
+                                    cx.set_global(theme);
+                                    cx.notify();
+                                });
+                            })
+                            .child(icon(
+                                if dark { IconName::Moon } else { IconName::Sun },
+                                12.0,
+                                p.text_muted,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .child(if dark { "Dark" } else { "Light" }),
+                            ),
+                    ),
+            );
+
+        let (cluster_name, cluster_detail, cluster_ok, cluster_error) = {
+            let wb = self.workbench.upgrade();
+            let (info, status) = match &wb {
+                Some(wb) => {
+                    let state = wb.read(cx);
+                    (
+                        state.cluster().map(|c| c.info().clone()),
+                        state.workspace.connection_status(),
+                    )
+                }
+                None => (None, None),
+            };
+            match info {
+                Some(info) => {
+                    let status = status.unwrap_or_default();
+                    (
+                        info.name.clone(),
+                        format!(
+                            "{} · {} · {} objects",
+                            info.server,
+                            if info.version.is_empty() {
+                                "unknown version"
+                            } else {
+                                info.version.as_str()
+                            },
+                            status.synced
+                        ),
+                        status.connected,
+                        status.error,
+                    )
+                }
+                None => {
+                    let failure = wb
+                        .as_ref()
+                        .and_then(|wb| wb.read(cx).workspace.cluster_failure());
+                    (
+                        "no cluster".to_string(),
+                        failure.unwrap_or_else(|| {
+                            "the cluster component is not loaded".to_string()
+                        }),
+                        false,
+                        None,
+                    )
+                }
+            }
+        };
+        let weak_demo = self.workbench.clone();
+
+        let cluster_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_title("Cluster"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .py(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .child(cluster_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_faint)
+                                    .child(cluster_detail.clone()),
+                            )
+                            .when_some(cluster_error.clone(), |el, error| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(p.danger)
+                                        .child(error),
+                                )
+                            }),
+                    )
+                    .child(badge(
+                        if cluster_ok { "connected" } else { "unreachable" },
+                        if cluster_ok { p.success } else { p.danger },
+                        None,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("use-demo")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = weak_demo.update(cx, |this, cx| {
+                                    this.connect(cairn_kube::ClusterSource::Demo, cx);
+                                });
+                            })
+                            .child(icon(IconName::Play, 11.0, p.text_muted))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child("Use the simulated cluster"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .mt(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.text_faint)
+                            .child(format!(
+                                "{} kubeconfig context(s) detected on this machine",
+                                self.contexts.len()
+                            )),
+                    )
+                    .children(self.contexts.iter().take(6).map(|context| {
+                        let weak = weak_cluster.clone();
+                        let name = context.name.clone();
+                        div()
+                            .id(gpui_kit::SharedString::from(format!("ctx-{name}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .p(px(8.0))
+                            .rounded(px(RADIUS))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(icon(IconName::Server, 12.0, p.text_muted))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .gap(px(1.0))
+                                    .child(div().text_size(px(11.5)).child(name.clone()))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .font_family(cairn_ui::theme::FONT_MONO)
+                                            .text_color(p.text_faint)
+                                            .child(context.server.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(gpui_kit::SharedString::from(format!("connect-{name}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .h(px(24.0))
+                                    .px(px(9.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.accent_soft)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .on_mouse_down(MouseButton::Left, {
+                                        let weak = weak.clone();
+                                        let context = context.clone();
+                                        let name = name.clone();
+                                        move |_, _, cx| {
+                                            let source = cairn_kube::ClusterSource::from_context(&context);
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.toast(
+                                                    format!("connecting to {name}…"),
+                                                    1,
+                                                    cx,
+                                                );
+                                                this.connect(source, cx);
+                                            });
+                                        }
+                                    })
+                                    .child(icon(IconName::Plug, 11.0, p.accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.accent)
+                                            .child("Connect"),
+                                    ),
+                            )
+                            .into_any_element()
+                    })),
+            );
+
+        let shortcuts = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(section_title("Keyboard"))
+            .children(
+                [
+                    ("Ctrl K", "Command palette"),
+                    ("Ctrl W", "Close pane"),
+                    ("Ctrl Tab", "Next pane"),
+                    ("Ctrl B", "Toggle sidebar"),
+                    ("F5", "Reload components"),
+                    ("Ctrl ,", "Settings"),
+                ]
+                .into_iter()
+                .map(|(keys, what)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .h(px(24.0))
+                        .child(div().text_size(px(11.0)).text_color(p.text_muted).child(what))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(p.elevated)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_size(px(9.5))
+                                .font_family(cairn_ui::theme::FONT_MONO)
+                                .child(keys),
+                        )
+                        .into_any_element()
+                }),
+            );
+
+        let about = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(section_title("About"))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child("Cairn — a Kubernetes IDE built on GPUI and on the context paradigm."),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_family(cairn_ui::theme::FONT_MONO)
+                    .text_color(p.text_faint)
+                    .child("revertible effects · reactive coeffects · dynamic composition"),
+            );
+
+        div()
+            .id("settings-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(20.0))
+            .gap(px(18.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(17.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .child("Application preferences and connection sources."),
+                    ),
+            )
+            .child(div().w(px(620.0)).flex().flex_col().gap(px(16.0)).child(appearance).child(divider()).child(cluster_section).child(divider()).child(shortcuts).child(divider()).child(about))
+            .into_any_element()
+    }
+}
+
+trait CloneForUpdate {
+    fn clone_for_update(&self) -> Theme;
+}
+
+impl CloneForUpdate for Theme {
+    fn clone_for_update(&self) -> Theme {
+        Theme {
+            mode: self.mode,
+            color: self.color,
+        }
+    }
+}

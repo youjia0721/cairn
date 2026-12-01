@@ -1,0 +1,2143 @@
+//! The detail drawer: everything about one object, without leaving the list.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use cairn_core::Context as CoreContext;
+use cairn_kube::metrics::{parse_cpu_millis, parse_memory_mib};
+use cairn_kube::object::{
+    Resource, format_cpu, format_mem, jarr, jbool, jint, jstr, now_secs, parse_rfc3339,
+};
+use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
+use cairn_ui::widget::{badge, dot, empty, icon, icon_button, kv, kv_mono, section_title, segmented};
+use cairn_ui::widget::code::yaml_view;
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::{
+    AnyElement, App, Entity, MouseButton, Render, ScrollHandle, SharedString,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, relative,
+};
+use gpui_kit::assets::IconName;
+
+use crate::app::Cairn;
+use crate::state::TabKind;
+
+pub struct DetailView {
+    workbench: WeakEntity<Cairn>,
+    #[allow(dead_code)]
+    core: CoreContext,
+    uid: String,
+    tab: usize,
+    /// Armed by the first Delete click, spent by the second.
+    confirm_delete: bool,
+    editing: bool,
+    edit_state: Option<Entity<TextareaState>>,
+    edit_error: Option<String>,
+    applying: bool,
+    scroll: ScrollHandle,
+    yaml_scroll: UniformListScrollHandle,
+    /// Latest usage per pod/container key; the drawer keeps a small window so
+    /// each container can show a sparkline even though the metrics API is a
+    /// point-in-time sample.
+    usage_history: HashMap<String, VecDeque<(i64, i64)>>,
+    last_usage: HashMap<String, (i64, i64)>,
+    last_sample_at: HashMap<String, Instant>,
+}
+
+struct ContainerInfo {
+    name: String,
+    init: bool,
+    default: bool,
+    image: String,
+    image_pull: String,
+    ready: bool,
+    restarts: i64,
+    state: String,
+    state_detail: Option<String>,
+    last_state: Option<String>,
+    ports: Vec<String>,
+    mounts: Vec<String>,
+    probes: Vec<&'static str>,
+    command: Option<String>,
+    requests_cpu: i64,
+    requests_mem: i64,
+    limits_cpu: i64,
+    limits_mem: i64,
+    usage_cpu: i64,
+    usage_mem: i64,
+}
+
+impl DetailView {
+    pub fn new(
+        workbench: WeakEntity<Cairn>,
+        core: CoreContext,
+        uid: String,
+        _cx: &mut gpui_kit::Context<Self>,
+    ) -> DetailView {
+        DetailView {
+            workbench,
+            core,
+            uid,
+            tab: 0,
+            confirm_delete: false,
+            editing: false,
+            edit_state: None,
+            edit_error: None,
+            applying: false,
+            scroll: ScrollHandle::new(),
+            yaml_scroll: UniformListScrollHandle::new(),
+            usage_history: HashMap::new(),
+            last_usage: HashMap::new(),
+            last_sample_at: HashMap::new(),
+        }
+    }
+
+    /// The object this drawer is showing. The AI panel attaches it as context.
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    fn resource(&self, cx: &App) -> Option<(Resource, cairn_kube::ClusterHandle)> {        let wb = self.workbench.upgrade()?;
+        let cluster = wb.read(cx).cluster()?;
+        let resource = cluster.store().get(&self.uid)?;
+        Some((resource, cluster))
+    }
+
+    fn begin_edit(
+        &mut self,
+        yaml: String,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let state = cx.new(|cx| TextareaState::new(window, cx).default_value(yaml));
+        self.edit_state = Some(state);
+        self.editing = true;
+        self.edit_error = None;
+        self.applying = false;
+        self.tab = 1;
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.editing = false;
+        self.edit_state = None;
+        self.edit_error = None;
+        self.applying = false;
+        cx.notify();
+    }
+
+    fn yaml_editor(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let Some(state) = self.edit_state.clone() else {
+            return div().into_any_element();
+        };
+        let live = self
+            .resource(cx)
+            .and_then(|(_, cluster)| cluster.client())
+            .is_some();
+        let notice = if live {
+            "Editing YAML · Apply sends a PUT to the API server (cannot be undone)"
+        } else {
+            "Editing YAML · DEMO: Apply only changes the local simulator"
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(icon(IconName::FilePen, 12.0, p.warning))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child(notice),
+                    )
+                    .child(div().flex_1())
+                    .child(action_button(
+                        "cancel-yaml-edit",
+                        IconName::X,
+                        "Cancel",
+                        p.text_faint,
+                        cx.listener(|this, _, _, cx| this.cancel_edit(cx)),
+                    ))
+                    .child(action_button(
+                        "apply-yaml-edit",
+                        IconName::Save,
+                        if self.applying { "Applying…" } else { "Apply" },
+                        if self.applying { p.text_faint } else { p.success },
+                        cx.listener(|this, _, _, cx| this.apply_edit(cx)),
+                    )),
+            )
+            .when_some(self.edit_error.clone(), |el, error| {
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .text_size(px(9.5))
+                        .text_color(p.danger)
+                        .bg(p.danger.opacity(0.12))
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .m(px(6.0))
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.panel)
+                    .child(
+                        Textarea::new(&state)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(relative(1.0)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn apply_edit(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.applying {
+            return;
+        }
+        let Some(state) = self.edit_state.clone() else {
+            return;
+        };
+        let text = state.read(cx).value().to_string();
+        let document: serde_json::Value = match serde_yaml::from_str(&text) {
+            Ok(document) => document,
+            Err(error) => {
+                self.edit_error = Some(format!("YAML parse error: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let Some((resource, cluster)) = self.resource(cx) else {
+            self.edit_error = Some("The object is no longer in the store.".into());
+            cx.notify();
+            return;
+        };
+        let doc_kind = jstr(&document, "kind").unwrap_or("");
+        if doc_kind != resource.kind {
+            self.edit_error = Some("Changing the resource kind is not supported here.".into());
+            cx.notify();
+            return;
+        }
+        let kind = resource.kind;
+        let name = jstr(&document, "metadata.name").unwrap_or("");
+        if name != resource.name {
+            self.edit_error = Some("Renaming an object is not supported by Apply.".into());
+            cx.notify();
+            return;
+        }
+        let Some(path) = live_path(&resource) else {
+            self.edit_error = Some("No API path is known for this kind.".into());
+            cx.notify();
+            return;
+        };
+
+        self.applying = true;
+        self.edit_error = None;
+        let store = cluster.store();
+        let workbench = self.workbench.clone();
+        if let Some(client) = cluster.client() {
+            let weak = cx.entity().downgrade();
+            let document_for_request = document.clone();
+            cx.spawn(async move |_, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        client.replace(&path, &document_for_request)
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.applying = false;
+                    match result {
+                        Ok(value) => {
+                            if let Some(parsed) = Resource::parse(&kind, value) {
+                                store.upsert(parsed);
+                            }
+                            this.editing = false;
+                            this.edit_state = None;
+                            this.edit_error = None;
+                            this.tab = 0;
+                            let _ = workbench.update(cx, |wb, cx| {
+                                wb.toast("YAML applied", 1, cx);
+                            });
+                        }
+                        Err(error) => {
+                            this.edit_error = Some(format!("Apply failed: {error}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            match Resource::parse(&kind, document) {
+                Some(parsed) => {
+                    store.upsert(parsed);
+                    self.editing = false;
+                    self.edit_state = None;
+                    self.applying = false;
+                    self.tab = 0;
+                    let _ = workbench.update(cx, |wb, cx| {
+                        wb.toast("YAML applied to the simulator", 1, cx);
+                    });
+                }
+                None => {
+                    self.applying = false;
+                    self.edit_error = Some("The simulator rejected this manifest.".into());
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn close(&self, cx: &mut gpui_kit::Context<Self>) {
+        let _ = self.workbench.update(cx, |wb, cx| wb.select(None, cx));
+    }
+}
+
+/// The drawer; the workbench embeds this beside the content.
+pub fn panel(entity: Entity<DetailView>, cx: &App) -> impl IntoElement {
+    let p = palette(cx);
+    div()
+        .flex()
+        .flex_col()
+        .w(px(440.0))
+        .flex_shrink_0()
+        .h_full()
+        .bg(p.panel)
+        .border_l_1()
+        .border_color(p.border)
+        .child(entity)
+}
+
+impl Render for DetailView {
+    fn render(&mut self, _window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let Some((resource, cluster)) = self.resource(cx) else {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .child(empty(
+                    IconName::Info,
+                    "Object is gone",
+                    "It was deleted, or the cluster connection dropped",
+                ))
+                .into_any_element();
+        };
+
+        let severity = resource.severity();
+        let status = resource.status();
+        let status_color = p.severity(severity);
+        let namespace = resource.namespace.clone();
+        let weak = self.workbench.clone();
+
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon(kind_icon(&resource), 15.0, p.accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(resource.name.clone()),
+                    )
+                    .child(icon_button(
+                        "close-detail",
+                        IconName::X,
+                        "Close",
+                        p.text_faint,
+                        cx.listener(|this, _, _, cx| this.close(cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(dot(status_color, 7.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(format!("{} · {}", resource.kind, status)),
+                    )
+                    .when_some(namespace.clone(), |el, ns| el.child(badge(ns, p.cyan, None)))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_family(FONT_MONO)
+                            .text_color(p.text_faint)
+                            .child(format!("{} old", resource.age())),
+                    ),
+            )
+            .child(self.actions(&resource, &cluster, cx));
+
+        let body: AnyElement = match self.tab {
+            1 => {
+                if self.editing {
+                    self.yaml_editor(cx)
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(yaml_view(cx, &resource.yaml(), self.yaml_scroll.clone()))
+                        .into_any_element()
+                }
+            }
+            2 => self.events(&resource, &cluster, cx),
+            _ => self.details(&resource, cx),
+        };
+
+        let tabs = segmented(
+            cx,
+            &[("Details", "details"), ("YAML", "yaml"), ("Events", "events")],
+            self.tab,
+            std::rc::Rc::new(cx.listener(|this, index: &usize, _, cx| {
+                this.tab = *index;
+                cx.notify();
+            })),
+        );
+
+        let _ = weak;
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(header)
+            .child(div().px(px(12.0)).py(px(8.0)).child(tabs))
+            .child(body)
+            .into_any_element()
+    }
+}
+
+impl DetailView {
+    fn actions(
+        &self,
+        resource: &Resource,
+        cluster: &cairn_kube::ClusterHandle,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let weak_delete = self.workbench.clone();
+        let detail_entity = cx.entity().downgrade();
+        let store_delete = cluster.store();
+        let delete_client = cluster.client();
+        let delete_uid = resource.uid.clone();
+        let delete_path = live_path(resource);
+        let delete_name = resource.name.clone();
+        let confirm_pending = self.confirm_delete;
+        let edit_yaml = resource.yaml();
+        let detail_edit = detail_entity.clone();
+
+        let weak_scale = self.workbench.clone();
+        let store_scale = cluster.store();
+        let scale_client = cluster.client();
+        let scale_uid = resource.uid.clone();
+        let scale_path = live_path(resource).map(|path| scale_path(&path));
+        let scalable = matches!(
+            resource.kind,
+            "Deployment" | "StatefulSet" | "ReplicaSet"
+        );
+
+        let weak_restart = self.workbench.clone();
+        let store_restart = cluster.store();
+        let restart_client = cluster.client();
+        let restart_uid = resource.uid.clone();
+        let restart_path = live_path(resource);
+        let restartable = matches!(
+            resource.kind,
+            "Deployment" | "StatefulSet" | "DaemonSet"
+        );
+
+        let weak_logs = self.workbench.clone();
+        let pod_namespace = resource.namespace.clone().unwrap_or_default();
+        let pod_name = resource.name.clone();
+        let is_pod = resource.kind == "Pod";
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(action_button(
+                "edit-yaml",
+                IconName::Pencil,
+                "Edit",
+                p.text_muted,
+                move |_, window, cx| {
+                    let yaml = edit_yaml.clone();
+                    let _ = detail_edit.update(cx, |this, cx| {
+                        this.begin_edit(yaml, window, cx);
+                    });
+                },
+            ))
+            .child(action_button(
+                "delete",
+                IconName::Trash,
+                if confirm_pending { "Confirm" } else { "Delete" },
+                p.danger,
+                move |_, window, cx| {
+                    // Two clicks: a destructive action that reaches a real API
+                    // server should not be one mis-click away.
+                    let armed = detail_entity
+                        .update(cx, |this, cx| {
+                            let was = this.confirm_delete;
+                            this.confirm_delete = !was;
+                            cx.notify();
+                            was
+                        })
+                        .unwrap_or(false);
+                    if !armed {
+                        return;
+                    }
+                    let _ = detail_entity.update(cx, |this, cx| {
+                        this.confirm_delete = false;
+                        cx.notify();
+                    });
+                    if let (Some(client), Some(path)) = (delete_client.clone(), delete_path.clone()) {
+                        let weak = weak_delete.clone();
+                        let name = delete_name.clone();
+                        let _ = weak_delete.update(cx, |_, cx| {
+                            cx.spawn(async move |workbench, cx| {
+                                let result = cx
+                                    .background_executor()
+                                    .spawn(async move { client.delete(&path) })
+                                    .await;
+                                let _ = workbench.update(cx, |this, cx| {
+                                    match result {
+                                        Ok(()) => {
+                                            this.toast(format!("deleted {name}"), 1, cx);
+                                            this.select(None, cx);
+                                        }
+                                        Err(error) => {
+                                            this.toast(format!("delete failed: {error}"), 2, cx)
+                                        }
+                                    }
+                                });
+                            })
+                            .detach();
+                        });
+                    } else {
+                        store_delete.remove(&delete_uid);
+                        let _ = weak_delete.update(cx, |this, cx| {
+                            this.toast("Object deleted from the simulator", 1, cx);
+                            this.select(None, cx);
+                        });
+                    }
+                    let _ = window;
+                },
+            ))
+            .when(scalable, |el| {
+                el.child(action_button(
+                    "scale",
+                    IconName::Plus,
+                    "Scale +1",
+                    p.text_muted,
+                    move |_, _, cx| {
+                        let target = store_scale
+                            .get(&scale_uid)
+                            .and_then(|resource| jint(&resource.raw, "spec.replicas"))
+                            .unwrap_or(1)
+                            + 1;
+                        if let (Some(client), Some(path)) =
+                            (scale_client.clone(), scale_path.clone())
+                        {
+                            let weak = weak_scale.clone();
+                            let _ = weak_scale.update(cx, |_, cx| {
+                                cx.spawn(async move |workbench, cx| {
+                                    let patch = serde_json::json!({"spec": {"replicas": target}});
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move { client.merge_patch(&path, &patch) })
+                                        .await;
+                                    let _ = workbench.update(cx, |this, cx| match result {
+                                        Ok(_) => this.toast(format!("scaled to {target}"), 1, cx),
+                                        Err(error) => {
+                                            this.toast(format!("scale failed: {error}"), 2, cx)
+                                        }
+                                    });
+                                })
+                                .detach();
+                            });
+                        } else if let Some(resource) = store_scale.get(&scale_uid) {
+                            let mut value = resource.raw.as_ref().clone();
+                            value["spec"]["replicas"] = serde_json::json!(target);
+                            value["status"]["replicas"] = serde_json::json!(target);
+                            value["status"]["readyReplicas"] = serde_json::json!(target);
+                            value["status"]["availableReplicas"] = serde_json::json!(target);
+                            if let Some(next) = Resource::parse(resource.kind, value) {
+                                store_scale.upsert(next);
+                            }
+                            let _ = weak_scale.update(cx, |_, cx| cx.notify());
+                        }
+                    },
+                ))
+            })
+            .when(restartable, |el| {
+                el.child(action_button(
+                    "restart",
+                    IconName::RefreshCw,
+                    "Restart",
+                    p.warning,
+                    move |_, _, cx| {
+                        let now = cairn_kube::object::rfc3339_now();
+                        if let (Some(client), Some(path)) =
+                            (restart_client.clone(), restart_path.clone())
+                        {
+                            let weak = weak_restart.clone();
+                            let _ = weak_restart.update(cx, |_, cx| {
+                                cx.spawn(async move |workbench, cx| {
+                                    let mut template = serde_json::Map::new();
+                                    let mut annotations = serde_json::Map::new();
+                                    annotations.insert(
+                                        "kubectl.kubernetes.io/restartedAt".to_string(),
+                                        serde_json::json!(now),
+                                    );
+                                    template.insert(
+                                        "metadata".to_string(),
+                                        serde_json::json!({"annotations": annotations}),
+                                    );
+                                    let patch = serde_json::json!({
+                                        "spec": {"template": template}
+                                    });
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move { client.merge_patch(&path, &patch) })
+                                        .await;
+                                    let _ = workbench.update(cx, |this, cx| match result {
+                                        Ok(_) => this.toast("rollout restarted", 1, cx),
+                                        Err(error) => {
+                                            this.toast(format!("restart failed: {error}"), 2, cx)
+                                        }
+                                    });
+                                })
+                                .detach();
+                            });
+                        } else if let Some(resource) = store_restart.get(&restart_uid) {
+                            let mut value = resource.raw.as_ref().clone();
+                            value["spec"]["template"]["metadata"]["annotations"]
+                                ["kubectl.kubernetes.io/restartedAt"] =
+                                serde_json::json!(now);
+                            if let Some(next) = Resource::parse(resource.kind, value) {
+                                store_restart.upsert(next);
+                            }
+                            let _ = weak_restart.update(cx, |_, cx| cx.notify());
+                        }
+                    },
+                ))
+            })
+            .when(is_pod, |el| {
+                let namespace = pod_namespace.clone();
+                let pod = pod_name.clone();
+                el.child(action_button(
+                    "open-logs",
+                    IconName::ScrollText,
+                    "Logs",
+                    p.cyan,
+                    move |_, window, cx| {
+                        let namespace = namespace.clone();
+                        let pod = pod.clone();
+                        let _ = weak_logs.update(cx, |this, cx| {
+                            this.open(
+                                TabKind::Logs {
+                                    namespace,
+                                    pod,
+                                    container: None,
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+            })
+            .when(is_pod, |el| {
+                let namespace = pod_namespace.clone();
+                let pod = pod_name.clone();
+                let weak = self.workbench.clone();
+                el.child(action_button(
+                    "open-exec",
+                    IconName::SquareTerminal,
+                    "Exec",
+                    p.success,
+                    move |_, window, cx| {
+                        let namespace = namespace.clone();
+                        let pod = pod.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open(
+                                TabKind::Terminal {
+                                    namespace,
+                                    pod,
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .font_family(FONT_MONO)
+                    .text_color(p.text_faint)
+                    .child(resource.uid.chars().take(8).collect::<String>()),
+            )
+            .into_any_element()
+    }
+
+    fn details(&mut self, resource: &Resource, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let raw = resource.raw.as_ref();
+        let mut sections: Vec<AnyElement> = Vec::new();
+
+        sections.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(section_title("Metadata"))
+                .child(kv("Name", resource.name.clone()))
+                .when_some(resource.namespace.clone(), |el, ns| el.child(kv("Namespace", ns)))
+                .child(kv("Kind", format!("{} · {}", resource.kind, resource.api)))
+                .child(kv_mono("UID", short_uid(&resource.uid)))
+                .child(kv("Created", format!("{} ago", resource.age())))
+                .when_some(resource.image(), |el, image| el.child(kv_mono("Image", image)))
+                .into_any_element(),
+        );
+
+        if !resource.labels.is_empty() {
+            let labels: Vec<AnyElement> = resource
+                .labels
+                .iter()
+                .map(|(k, v)| {
+                    div()
+                        .mr(px(4.0))
+                        .mb(px(4.0))
+                        .child(badge(format!("{k}={v}"), p.text_muted, Some(p.elevated)))
+                        .into_any_element()
+                })
+                .collect();
+            sections.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .mt(px(12.0))
+                    .child(section_title("Labels"))
+                    .child(div().flex().flex_wrap().children(labels))
+                    .into_any_element(),
+            );
+        }
+
+        match resource.kind {
+            "Pod" => sections.push(self.pod_details(raw, cx)),
+            "Node" => sections.push(self.node_details(raw, cx)),
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => {
+                sections.push(self.workload_details(raw, cx))
+            }
+            "Service" | "Ingress" => sections.push(self.network_details(raw, cx)),
+            _ => {}
+        }
+
+        div()
+            .id("detail-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px(px(12.0))
+            .py(px(10.0))
+            .children(sections)
+            .into_any_element()
+    }
+
+    fn pod_details(&mut self, raw: &serde_json::Value, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let containers = parse_containers(raw);
+        let metrics_available = raw.get("metrics").is_some();
+
+        let pod_key = format!("{}/__pod__", self.uid);
+        let usage_cpu = jint(raw, "metrics.cpu_millis").unwrap_or_else(|| {
+            containers.iter().map(|container| container.usage_cpu).sum()
+        });
+        let usage_mem = jint(raw, "metrics.memory_mib").unwrap_or_else(|| {
+            containers.iter().map(|container| container.usage_mem).sum()
+        });
+        let request_cpu: i64 = containers.iter().map(|container| container.requests_cpu).sum();
+        let request_mem: i64 = containers.iter().map(|container| container.requests_mem).sum();
+        let limit_cpu: i64 = containers.iter().map(|container| container.limits_cpu).sum();
+        let limit_mem: i64 = containers.iter().map(|container| container.limits_mem).sum();
+        self.record_usage(pod_key.clone(), (usage_cpu, usage_mem));
+        for container in &containers {
+            self.record_usage(
+                format!("{}/{}", self.uid, container.name),
+                (container.usage_cpu, container.usage_mem),
+            );
+        }
+
+        let mut sections: Vec<AnyElement> = Vec::new();
+        sections.push(section_title("Resource usage").into_any_element());
+        if !metrics_available {
+            sections.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .mb(px(6.0))
+                    .text_size(px(9.5))
+                    .text_color(p.text_faint)
+                    .child(icon(IconName::Info, 11.0, p.text_faint))
+                    .child("metrics-server is not installed: usage bars stay empty")
+                    .into_any_element(),
+            );
+        }
+        sections.push(pod_usage_card(
+            &p,
+            (usage_cpu, usage_mem),
+            (request_cpu, request_mem),
+            (limit_cpu, limit_mem),
+            &self.series(&pod_key, 0),
+            &self.series(&pod_key, 1),
+        ));
+
+        sections.push(
+            section_title(format!(
+                "Containers · {}",
+                containers.iter().filter(|container| !container.init).count()
+            ))
+            .into_any_element(),
+        );
+        for container in containers.iter().filter(|container| !container.init) {
+            let key = format!("{}/{}", self.uid, container.name);
+            sections.push(container_card(
+                &p,
+                container,
+                &self.series(&key, 0),
+                &self.series(&key, 1),
+            ));
+        }
+        if containers.iter().any(|container| container.init) {
+            sections.push(section_title("Init containers").into_any_element());
+            for container in containers.iter().filter(|container| container.init) {
+                let key = format!("{}/{}", self.uid, container.name);
+                sections.push(container_card(
+                    &p,
+                    container,
+                    &self.series(&key, 0),
+                    &self.series(&key, 1),
+                ));
+            }
+        }
+
+        sections.push(section_title("Runtime").into_any_element());
+        sections.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(kv("Node", jstr(raw, "spec.nodeName").unwrap_or("—").to_string()))
+                .child(kv_mono("Pod IP", jstr(raw, "status.podIP").unwrap_or("—").to_string()))
+                .child(kv("Host IP", jstr(raw, "status.hostIP").unwrap_or("—").to_string()))
+                .child(kv("QoS class", jstr(raw, "status.qosClass").unwrap_or("—").to_string()))
+                .child(kv(
+                    "Service account",
+                    jstr(raw, "spec.serviceAccountName").unwrap_or("default").to_string(),
+                ))
+                .child(kv(
+                    "Restart policy",
+                    jstr(raw, "spec.restartPolicy").unwrap_or("Always").to_string(),
+                ))
+                .child(kv(
+                    "Start time",
+                    jstr(raw, "status.startTime").unwrap_or("—").to_string(),
+                ))
+                .into_any_element(),
+        );
+
+        sections.push(section_title("Conditions").into_any_element());
+        let conditions: Vec<AnyElement> = jarr(raw, "status.conditions")
+            .iter()
+            .map(|condition| {
+                let kind = jstr(condition, "type").unwrap_or("—").to_string();
+                let ok = jstr(condition, "status") == Some("True");
+                let reason = jstr(condition, "reason").unwrap_or("");
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .py(px(2.0))
+                    .child(dot(if ok { p.success } else { p.warning }, 6.0))
+                    .child(div().text_size(px(11.0)).child(kind))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(p.text_faint)
+                            .child(reason.to_string()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        sections.push(div().flex().flex_col().children(conditions).into_any_element());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(sections)
+            .into_any_element()
+    }
+
+    fn record_usage(&mut self, key: String, usage: (i64, i64)) {
+        let now = Instant::now();
+        if self.last_usage.get(&key) == Some(&usage) {
+            if let Some(last) = self.last_sample_at.get(&key) {
+                if now.duration_since(*last) < Duration::from_secs(3) {
+                    return;
+                }
+            }
+        }
+        let history = self.usage_history.entry(key.clone()).or_default();
+        history.push_back(usage);
+        if history.len() > 40 {
+            history.pop_front();
+        }
+        self.last_usage.insert(key.clone(), usage);
+        self.last_sample_at.insert(key, now);
+    }
+
+    fn series(&self, key: &str, index: usize) -> Vec<f32> {
+        self.usage_history
+            .get(key)
+            .map(|history| {
+                history
+                    .iter()
+                    .map(|sample| {
+                        if index == 0 {
+                            sample.0 as f32
+                        } else {
+                            sample.1 as f32
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn node_details(&mut self, raw: &serde_json::Value, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let node_name = jstr(raw, "metadata.name").unwrap_or("node").to_string();
+        let usage_cpu = jint(raw, "metrics.cpu_millis").unwrap_or(0);
+        let usage_mem = jint(raw, "metrics.memory_mib").unwrap_or(0);
+        let capacity_cpu = node_cpu(raw, "capacity");
+        let capacity_mem = node_mem(raw, "capacity");
+        let allocatable_cpu = node_cpu(raw, "allocatable");
+        let allocatable_mem = node_mem(raw, "allocatable");
+        let capacity_pods = node_pods(raw, "capacity");
+        let allocatable_pods = node_pods(raw, "allocatable");
+        let capacity_disk = node_disk(raw, "capacity");
+        let allocatable_disk = node_disk(raw, "allocatable");
+
+        let cluster = self.workbench.upgrade().and_then(|wb| wb.read(cx).cluster());
+        let mut pods = cluster
+            .as_ref()
+            .map(|cluster| {
+                cluster
+                    .store()
+                    .list("Pod", None)
+                    .into_iter()
+                    .filter(|pod| jstr(&pod.raw, "spec.nodeName") == Some(node_name.as_str()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        pods.sort_by(|a, b| a.name.cmp(&b.name));
+        let pod_count = pods.len() as i64;
+
+        let node_key = format!("{}/__node__", self.uid);
+        let pods_key = format!("{}/__node_pods__", self.uid);
+        self.record_usage(node_key.clone(), (usage_cpu, usage_mem));
+        self.record_usage(pods_key.clone(), (pod_count, allocatable_pods));
+
+        let roles = raw
+            .get("metadata")
+            .and_then(|metadata| metadata.get("labels"))
+            .and_then(serde_json::Value::as_object)
+            .map(|labels| {
+                labels
+                    .keys()
+                    .filter_map(|key| key.strip_prefix("node-role.kubernetes.io/"))
+                    .filter(|role| !role.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+
+        let addresses: Vec<AnyElement> = jarr(raw, "status.addresses")
+            .iter()
+            .map(|address| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .py(px(2.0))
+                    .child(
+                        div()
+                            .w(px(82.0))
+                            .text_size(px(9.5))
+                            .text_color(p.text_faint)
+                            .child(jstr(address, "type").unwrap_or("Address").to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .child(jstr(address, "address").unwrap_or("—").to_string()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let taints: Vec<AnyElement> = jarr(raw, "spec.taints")
+            .iter()
+            .map(|taint| {
+                let key = jstr(taint, "key").unwrap_or("taint");
+                let value = jstr(taint, "value").unwrap_or("");
+                let effect = jstr(taint, "effect").unwrap_or("NoSchedule");
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .py(px(2.0))
+                    .child(badge(
+                        effect.to_string(),
+                        if effect == "NoSchedule" { p.warning } else { p.danger },
+                        None,
+                    ))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child(if value.is_empty() {
+                                key.to_string()
+                            } else {
+                                format!("{key}={value}")
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let conditions: Vec<AnyElement> = jarr(raw, "status.conditions")
+            .iter()
+            .map(|condition| {
+                let kind = jstr(condition, "type").unwrap_or("—").to_string();
+                let value = jstr(condition, "status") == Some("True");
+                let healthy = if kind.to_ascii_lowercase().contains("pressure") {
+                    !value
+                } else {
+                    value
+                };
+                let reason = jstr(condition, "reason").unwrap_or("");
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .py(px(2.0))
+                    .child(dot(if healthy { p.success } else { p.warning }, 6.0))
+                    .child(div().text_size(px(11.0)).child(kind))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .max_w(px(150.0))
+                            .truncate()
+                            .text_size(px(9.0))
+                            .text_color(p.text_faint)
+                            .child(reason.to_string()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let pod_rows: Vec<AnyElement> = pods
+            .iter()
+            .map(|pod| {
+                let weak = self.workbench.clone();
+                let uid = pod.uid.clone();
+                let total = jarr(&pod.raw, "spec.containers").len();
+                let ready = jarr(&pod.raw, "status.containerStatuses")
+                    .iter()
+                    .filter(|status| jbool(status, "ready").unwrap_or(false))
+                    .count();
+                let cpu = jint(&pod.raw, "metrics.cpu_millis").unwrap_or(0);
+                let mem = jint(&pod.raw, "metrics.memory_mib").unwrap_or(0);
+                let status = pod.status();
+                div()
+                    .id(gpui_kit::SharedString::from(format!("node-pod-{}", pod.uid)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .px(px(4.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak.update(cx, |wb, cx| wb.select(Some(uid.clone()), cx));
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(dot(p.severity(pod.severity()), 5.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(10.0))
+                                    .child(pod.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(p.text_faint)
+                                    .child(status.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(8.5))
+                            .text_color(p.text_faint)
+                            .child(pod.namespace.clone().unwrap_or_default())
+                            .child(format!("{ready}/{total} ready"))
+                            .child(format_cpu(cpu))
+                            .child(format_mem(mem)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let mut sections: Vec<AnyElement> = Vec::new();
+        sections.push(section_title("Resource usage").into_any_element());
+        sections.push(node_usage_card(
+            &p,
+            (usage_cpu, usage_mem, pod_count),
+            (allocatable_cpu, allocatable_mem, allocatable_pods),
+            (capacity_cpu, capacity_mem, capacity_pods),
+            &self.series(&node_key, 0),
+            &self.series(&node_key, 1),
+            &self.series(&pods_key, 0),
+        ));
+
+        sections.push(section_title("System").into_any_element());
+        sections.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(kv("Roles", if roles.is_empty() { "worker".into() } else { roles }))
+                .child(kv(
+                    "OS",
+                    format!(
+                        "{} ({})",
+                        jstr(raw, "status.nodeInfo.operatingSystem").unwrap_or("linux"),
+                        jstr(raw, "status.nodeInfo.architecture").unwrap_or("amd64")
+                    ),
+                ))
+                .child(kv("OS image", jstr(raw, "status.nodeInfo.osImage").unwrap_or("—").to_string()))
+                .child(kv_mono("Kernel", jstr(raw, "status.nodeInfo.kernelVersion").unwrap_or("—").to_string()))
+                .child(kv_mono("Runtime", jstr(raw, "status.nodeInfo.containerRuntimeVersion").unwrap_or("—").to_string()))
+                .child(kv_mono("Kubelet", jstr(raw, "status.nodeInfo.kubeletVersion").unwrap_or("—").to_string()))
+                .child(kv_mono("Provider ID", jstr(raw, "spec.providerID").unwrap_or("—").to_string()))
+                .when(jbool(raw, "spec.unschedulable").unwrap_or(false), |el| {
+                    el.child(kv("Scheduling", "disabled"))
+                })
+                .into_any_element(),
+        );
+
+        if !addresses.is_empty() {
+            sections.push(section_title("Addresses").into_any_element());
+            sections.push(div().flex().flex_col().children(addresses).into_any_element());
+        }
+        if !taints.is_empty() {
+            sections.push(section_title("Taints").into_any_element());
+            sections.push(div().flex().flex_col().children(taints).into_any_element());
+        }
+
+        sections.push(section_title("Capacity").into_any_element());
+        sections.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(kv("CPU", format!("{} · {} allocatable", format_cpu(capacity_cpu), format_cpu(allocatable_cpu))))
+                .child(kv("Memory", format!("{} · {} allocatable", format_mem(capacity_mem), format_mem(allocatable_mem))))
+                .child(kv("Pods", format!("{capacity_pods} · {allocatable_pods} allocatable")))
+                .child(kv("Ephemeral storage", format!("{} · {} allocatable", format_mem(capacity_disk), format_mem(allocatable_disk))))
+                .into_any_element(),
+        );
+
+        sections.push(section_title("Conditions").into_any_element());
+        sections.push(div().flex().flex_col().children(conditions).into_any_element());
+
+        sections.push(
+            section_title(format!("Pods · {pod_count}"))
+                .into_any_element(),
+        );
+        if pod_rows.is_empty() {
+            sections.push(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(p.text_faint)
+                    .child("No pods scheduled on this node")
+                    .into_any_element(),
+            );
+        } else {
+            sections.push(div().flex().flex_col().children(pod_rows).into_any_element());
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(sections)
+            .into_any_element()
+    }
+
+    fn workload_details(
+        &self,
+        raw: &serde_json::Value,
+        _cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Rollout"))
+            .child(kv(
+                "Replicas",
+                format!(
+                    "{} desired · {} ready · {} updated",
+                    jint(raw, "spec.replicas").unwrap_or(0),
+                    jint(raw, "status.readyReplicas").unwrap_or(0),
+                    jint(raw, "status.updatedReplicas").unwrap_or(0),
+                ),
+            ))
+            .child(kv(
+                "Strategy",
+                jstr(raw, "spec.strategy.type")
+                    .unwrap_or("RollingUpdate")
+                    .to_string(),
+            ))
+            .child(kv_mono(
+                "Image",
+                jstr(raw, "spec.template.spec.containers.0.image")
+                    .unwrap_or("—")
+                    .to_string(),
+            ))
+            .into_any_element()
+    }
+
+    fn network_details(&self, raw: &serde_json::Value, _cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Routing"))
+            .child(kv(
+                "Type",
+                jstr(raw, "spec.type").unwrap_or("ClusterIP").to_string(),
+            ))
+            .child(kv_mono(
+                "Cluster IP",
+                jstr(raw, "spec.clusterIP").unwrap_or("—").to_string(),
+            ))
+            .child(kv(
+                "Ports",
+                jarr(raw, "spec.ports")
+                    .iter()
+                    .map(|port| {
+                        format!(
+                            "{}→{}",
+                            jint(port, "port").unwrap_or(0),
+                            jint(port, "targetPort").unwrap_or(0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ))
+            .into_any_element()
+    }
+
+    fn events(
+        &self,
+        resource: &Resource,
+        cluster: &cairn_kube::ClusterHandle,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let events: Vec<Resource> = cluster
+            .store()
+            .list("Event", None)
+            .into_iter()
+            .filter(|event| {
+                jstr(&event.raw, "involvedObject.name") == Some(resource.name.as_str())
+            })
+            .collect();
+        if events.is_empty() {
+            return div()
+                .flex_1()
+                .child(empty(
+                    IconName::Bell,
+                    "No events",
+                    "Nothing has happened to this object recently",
+                ))
+                .into_any_element();
+        }
+        let rows: Vec<AnyElement> = events
+            .iter()
+            .map(|event| {
+                let kind = jstr(&event.raw, "type").unwrap_or("Normal");
+                let color = if kind == "Warning" { p.warning } else { p.info };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(8.0))
+                    .mb(px(5.0))
+                    .rounded(px(RADIUS))
+                    .bg(p.elevated)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(dot(color, 6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .child(
+                                        jstr(&event.raw, "reason")
+                                            .unwrap_or("Event")
+                                            .to_string(),
+                                    ),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(p.text_faint)
+                                    .child(event.age()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(jstr(&event.raw, "message").unwrap_or("").to_string()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .id("detail-events")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(12.0))
+            .py(px(8.0))
+            .children(rows)
+            .into_any_element()
+    }
+}
+
+fn node_cpu(raw: &serde_json::Value, section: &str) -> i64 {
+    jstr(raw, &format!("status.{section}.cpu"))
+        .and_then(parse_cpu_millis)
+        .or_else(|| jint(raw, &format!("status.{section}.cpu_millis")))
+        .unwrap_or(0)
+}
+
+fn node_mem(raw: &serde_json::Value, section: &str) -> i64 {
+    jstr(raw, &format!("status.{section}.memory"))
+        .and_then(parse_memory_mib)
+        .or_else(|| jint(raw, &format!("status.{section}.memory_mib")))
+        .unwrap_or(0)
+}
+
+fn node_pods(raw: &serde_json::Value, section: &str) -> i64 {
+    jstr(raw, &format!("status.{section}.pods"))
+        .and_then(|pods| pods.parse().ok())
+        .or_else(|| jint(raw, &format!("status.{section}.pods")))
+        .unwrap_or(0)
+}
+
+fn node_disk(raw: &serde_json::Value, section: &str) -> i64 {
+    jstr(raw, &format!("status.{section}.ephemeral-storage"))
+        .and_then(parse_memory_mib)
+        .unwrap_or(0)
+}
+
+fn format_count(value: i64) -> String {
+    value.to_string()
+}
+
+fn node_usage_card(
+    p: &cairn_ui::theme::Palette,
+    usage: (i64, i64, i64),
+    allocatable: (i64, i64, i64),
+    capacity: (i64, i64, i64),
+    cpu_series: &[f32],
+    mem_series: &[f32],
+    pod_series: &[f32],
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .p(px(9.0))
+        .mb(px(6.0))
+        .rounded(px(RADIUS))
+        .bg(p.elevated)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(icon(IconName::Gauge, 11.0, p.text_faint))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(p.text_faint)
+                        .child("Node totals"),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(p.text_faint)
+                        .child("usage · allocatable · capacity"),
+                ),
+        )
+        .child(node_metric_line(
+            p,
+            "CPU",
+            usage.0,
+            allocatable.0,
+            capacity.0,
+            cpu_series,
+            p.accent,
+            format_cpu,
+        ))
+        .child(node_metric_line(
+            p,
+            "MEM",
+            usage.1,
+            allocatable.1,
+            capacity.1,
+            mem_series,
+            p.purple,
+            format_mem,
+        ))
+        .child(node_metric_line(
+            p,
+            "PODS",
+            usage.2,
+            allocatable.2,
+            capacity.2,
+            pod_series,
+            p.success,
+            format_count,
+        ))
+        .into_any_element()
+}
+
+fn node_metric_line(
+    p: &cairn_ui::theme::Palette,
+    label: &str,
+    usage: i64,
+    allocatable: i64,
+    capacity: i64,
+    series: &[f32],
+    color: gpui_kit::Rgba,
+    format: fn(i64) -> String,
+) -> AnyElement {
+    let denominator = if allocatable > 0 {
+        allocatable
+    } else {
+        capacity.max(1)
+    };
+    let fraction = (usage as f32 / denominator as f32).clamp(0.0, 1.0);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w(px(32.0))
+                        .text_size(px(8.5))
+                        .text_color(p.text_faint)
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(62.0))
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.0))
+                        .text_color(color)
+                        .child(format(usage)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(8.5))
+                        .text_color(p.text_faint)
+                        .child(format!(
+                            "alloc {} · cap {}",
+                            format(allocatable),
+                            format(capacity)
+                        )),
+                )
+                .child(mini_sparkline(series, color, p)),
+        )
+        .child(
+            div()
+                .flex()
+                .h(px(3.0))
+                .w_full()
+                .rounded(px(2.0))
+                .bg(p.border)
+                .child(
+                    div()
+                        .h(px(3.0))
+                        .rounded(px(2.0))
+                        .bg(color)
+                        .flex_grow(fraction.max(0.001)),
+                )
+                .child(div().flex_grow((1.0 - fraction).max(0.001))),
+        )
+        .into_any_element()
+}
+
+fn short_age(timestamp: &str) -> String {
+    let Some(seconds) = parse_rfc3339(timestamp) else {
+        return timestamp.to_string();
+    };
+    let delta = (now_secs() - seconds).max(0);
+    if delta >= 86_400 {
+        format!("{}d ago", delta / 86_400)
+    } else if delta >= 3_600 {
+        format!("{}h ago", delta / 3_600)
+    } else if delta >= 60 {
+        format!("{}m ago", delta / 60)
+    } else {
+        format!("{delta}s ago")
+    }
+}
+
+fn parse_containers(raw: &serde_json::Value) -> Vec<ContainerInfo> {
+    let mut statuses: Vec<&serde_json::Value> = jarr(raw, "status.containerStatuses").iter().collect();
+    statuses.extend(jarr(raw, "status.initContainerStatuses").iter());
+    let mut containers = Vec::new();
+
+    for (init, path) in [(false, "spec.containers"), (true, "spec.initContainers")] {
+        for (index, spec) in jarr(raw, path).iter().enumerate() {
+            let name = jstr(spec, "name").unwrap_or("container").to_string();
+            let status = statuses
+                .iter()
+                .find(|status| jstr(status, "name") == Some(name.as_str()))
+                .copied();
+            let state_obj = status
+                .and_then(|status| status.get("state"))
+                .and_then(serde_json::Value::as_object);
+            let state = state_obj
+                .and_then(|state| state.keys().next())
+                .cloned()
+                .unwrap_or_else(|| "unknown".into());
+            let state_value = state_obj.and_then(|object| object.get(&state));
+            let started = state_value
+                .and_then(|value| jstr(value, "startedAt"))
+                .map(str::to_string);
+            let state_detail = match state.as_str() {
+                "waiting" => state_value
+                    .and_then(|value| jstr(value, "reason"))
+                    .map(str::to_string),
+                "terminated" => Some(format!(
+                    "{} (exit {})",
+                    state_value
+                        .and_then(|value| jstr(value, "reason"))
+                        .unwrap_or("terminated"),
+                    state_value.and_then(|value| jint(value, "exitCode")).unwrap_or(0)
+                )),
+                "running" => started.map(|started| format!("started {}", short_age(&started))),
+                _ => None,
+            };
+
+            let last_state = status
+                .and_then(|status| status.get("lastState"))
+                .and_then(serde_json::Value::as_object)
+                .and_then(|state| {
+                    let kind = state.keys().next()?;
+                    let value = state.get(kind)?;
+                    let reason = jstr(value, "reason").unwrap_or(kind);
+                    Some(match jint(value, "exitCode") {
+                        Some(exit) => format!("{reason} (exit {exit})"),
+                        None => reason.to_string(),
+                    })
+                });
+
+            let ports = jarr(spec, "ports")
+                .iter()
+                .filter_map(|port| {
+                    let number = jint(port, "containerPort")?;
+                    Some(format!(
+                        "{number}/{}",
+                        jstr(port, "protocol").unwrap_or("TCP")
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let probes = [
+                ("liveness", "livenessProbe"),
+                ("readiness", "readinessProbe"),
+                ("startup", "startupProbe"),
+            ]
+            .iter()
+            .filter(|(_, path)| spec.get(*path).is_some())
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>();
+            let command = ["command", "args"]
+                .iter()
+                .flat_map(|path| jarr(spec, path).iter().filter_map(|part| part.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let command = (!command.is_empty()).then_some(command);
+            let metric = raw
+                .get("metrics")
+                .and_then(|metrics| metrics.get("containers"))
+                .and_then(|containers| containers.get(&name));
+
+            containers.push(ContainerInfo {
+                name,
+                init,
+                default: !init && index == 0,
+                image: jstr(spec, "image")
+                    .or_else(|| status.and_then(|status| jstr(status, "image")))
+                    .unwrap_or("—")
+                    .to_string(),
+                image_pull: jstr(spec, "imagePullPolicy")
+                    .unwrap_or("IfNotPresent")
+                    .to_string(),
+                ready: status.and_then(|status| jbool(status, "ready")).unwrap_or(false),
+                restarts: status.and_then(|status| jint(status, "restartCount")).unwrap_or(0),
+                state,
+                state_detail,
+                last_state,
+                ports,
+                mounts: jarr(spec, "volumeMounts")
+                    .iter()
+                    .filter_map(|mount| {
+                        let path = jstr(mount, "mountPath")?;
+                        let read_only = jbool(mount, "readOnly").unwrap_or(false);
+                        Some(format!("{path}{}", if read_only { " (ro)" } else { "" }))
+                    })
+                    .collect(),
+                probes,
+                command,
+                requests_cpu: jstr(spec, "resources.requests.cpu")
+                    .and_then(parse_cpu_millis)
+                    .unwrap_or(0),
+                requests_mem: jstr(spec, "resources.requests.memory")
+                    .and_then(parse_memory_mib)
+                    .unwrap_or(0),
+                limits_cpu: jstr(spec, "resources.limits.cpu")
+                    .and_then(parse_cpu_millis)
+                    .unwrap_or(0),
+                limits_mem: jstr(spec, "resources.limits.memory")
+                    .and_then(parse_memory_mib)
+                    .unwrap_or(0),
+                usage_cpu: metric
+                    .and_then(|metric| metric.get("cpu_millis"))
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+                usage_mem: metric
+                    .and_then(|metric| metric.get("memory_mib"))
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+            });
+        }
+    }
+    containers
+}
+
+fn pod_usage_card(
+    p: &cairn_ui::theme::Palette,
+    usage: (i64, i64),
+    requests: (i64, i64),
+    limits: (i64, i64),
+    cpu_series: &[f32],
+    mem_series: &[f32],
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .p(px(9.0))
+        .mb(px(6.0))
+        .rounded(px(RADIUS))
+        .bg(p.elevated)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(icon(IconName::Gauge, 11.0, p.text_faint))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(p.text_faint)
+                        .child("Pod totals"),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(p.text_faint)
+                        .child("usage · requests · limits"),
+                ),
+        )
+        .child(metric_line(
+            p, "CPU", usage.0, requests.0, limits.0, cpu_series, p.accent, format_cpu,
+        ))
+        .child(metric_line(
+            p, "MEM", usage.1, requests.1, limits.1, mem_series, p.purple, format_mem,
+        ))
+        .into_any_element()
+}
+
+fn container_card(
+    p: &cairn_ui::theme::Palette,
+    container: &ContainerInfo,
+    cpu_series: &[f32],
+    mem_series: &[f32],
+) -> AnyElement {
+    let state_color = match container.state.as_str() {
+        "running" if container.ready => p.success,
+        "running" => p.warning,
+        "waiting" => p.warning,
+        "terminated" => p.danger,
+        _ => p.text_faint,
+    };
+    let detail = match (&container.state_detail, container.restarts) {
+        (Some(detail), _) => detail.clone(),
+        (None, 0) => String::new(),
+        (None, restarts) => format!("{restarts} restarts"),
+    };
+    let facts = {
+        let mut facts = Vec::new();
+        if !container.ports.is_empty() {
+            facts.push(format!("ports {}", container.ports.join(" ")));
+        }
+        if !container.mounts.is_empty() {
+            let shown = container
+                .mounts
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = if container.mounts.len() > 2 { " …" } else { "" };
+            facts.push(format!("mounts {shown}{suffix}"));
+        }
+        if !container.probes.is_empty() {
+            facts.push(format!("{} probes", container.probes.join("+")));
+        }
+        facts.join(" · ")
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .p(px(9.0))
+        .mb(px(6.0))
+        .rounded(px(RADIUS))
+        .bg(p.elevated)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(dot(state_color, 6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(container.name.clone()),
+                )
+                .when(container.default, |el| el.child(badge("default", p.accent, None)))
+                .when(container.init, |el| el.child(badge("init", p.info, None)))
+                .child(div().flex_1())
+                .child(badge(
+                    if container.ready { "ready" } else { "not ready" },
+                    if container.ready { p.success } else { p.warning },
+                    None,
+                ))
+                .when(container.restarts > 0, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(p.warning)
+                            .child(format!("{} restarts", container.restarts)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(9.5))
+                .text_color(p.text_muted)
+                .child(container.state.clone())
+                .when(!detail.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.text_faint)
+                            .child(detail),
+                    )
+                }),
+        )
+        .when_some(container.last_state.clone(), |el, last| {
+            el.child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(p.warning)
+                    .child(format!("last: {last}")),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(FONT_MONO)
+                        .text_size(px(9.5))
+                        .text_color(p.text_faint)
+                        .child(container.image.clone()),
+                )
+                .when(container.image_pull != "IfNotPresent", |el| {
+                    el.child(badge(container.image_pull.clone(), p.info, None))
+                }),
+        )
+        .when(!facts.is_empty(), |el| {
+            el.child(
+                div()
+                    .truncate()
+                    .text_size(px(9.0))
+                    .text_color(p.text_faint)
+                    .child(facts),
+            )
+        })
+        .when_some(container.command.clone(), |el, command| {
+            el.child(
+                div()
+                    .truncate()
+                    .font_family(FONT_MONO)
+                    .text_size(px(9.0))
+                    .text_color(p.text_faint)
+                    .child(command),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .mt(px(3.0))
+                .child(metric_line(
+                    p,
+                    "CPU",
+                    container.usage_cpu,
+                    container.requests_cpu,
+                    container.limits_cpu,
+                    cpu_series,
+                    p.accent,
+                    format_cpu,
+                ))
+                .child(metric_line(
+                    p,
+                    "MEM",
+                    container.usage_mem,
+                    container.requests_mem,
+                    container.limits_mem,
+                    mem_series,
+                    p.purple,
+                    format_mem,
+                )),
+        )
+        .into_any_element()
+}
+
+fn metric_line(
+    p: &cairn_ui::theme::Palette,
+    label: &str,
+    usage: i64,
+    request: i64,
+    limit: i64,
+    series: &[f32],
+    color: gpui_kit::Rgba,
+    format: fn(i64) -> String,
+) -> AnyElement {
+    let capacity = if limit > 0 {
+        limit
+    } else if request > 0 {
+        request
+    } else {
+        usage.max(1)
+    };
+    let fraction = if capacity > 0 {
+        (usage as f32 / capacity as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let detail = if request > 0 || limit > 0 {
+        format!(
+            "req {} · lim {}",
+            if request > 0 { format(request) } else { "—".into() },
+            if limit > 0 { format(limit) } else { "—".into() }
+        )
+    } else {
+        "no requests or limits".into()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w(px(28.0))
+                        .text_size(px(8.5))
+                        .text_color(p.text_faint)
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(62.0))
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.0))
+                        .text_color(color)
+                        .child(format(usage)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(8.5))
+                        .text_color(p.text_faint)
+                        .child(detail),
+                )
+                .child(mini_sparkline(series, color, p)),
+        )
+        .child(
+            div()
+                .flex()
+                .h(px(3.0))
+                .w_full()
+                .rounded(px(2.0))
+                .bg(p.border)
+                .child(
+                    div()
+                        .h(px(3.0))
+                        .rounded(px(2.0))
+                        .bg(color)
+                        .flex_grow(fraction.max(0.001)),
+                )
+                .child(div().flex_grow((1.0 - fraction).max(0.001))),
+        )
+        .into_any_element()
+}
+
+fn mini_sparkline(
+    series: &[f32],
+    color: gpui_kit::Rgba,
+    p: &cairn_ui::theme::Palette,
+) -> AnyElement {
+    if series.len() < 2 {
+        return div()
+            .w(px(72.0))
+            .text_size(px(8.0))
+            .text_color(p.text_faint)
+            .child("…")
+            .into_any_element();
+    }
+    let peak = series.iter().cloned().fold(1.0f32, f32::max);
+    div()
+        .flex()
+        .items_end()
+        .gap(px(1.0))
+        .w(px(72.0))
+        .h(px(15.0))
+        .children(series.iter().take(24).map(|point| {
+            let height = ((point / peak) * 15.0).clamp(1.0, 15.0);
+            div()
+                .flex_1()
+                .h(px(height))
+                .rounded_t(px(1.0))
+                .bg(color.opacity(0.55))
+                .into_any_element()
+        }))
+        .into_any_element()
+}
+
+/// The API path of one object, for the actions that write.
+fn live_path(resource: &Resource) -> Option<String> {
+    let api = cairn_kube::api::api_for(resource.kind)?;
+    Some(format!(
+        "{}/{}",
+        api.path(resource.namespace.as_deref()),
+        resource.name
+    ))
+}
+
+/// Deployments scale through their `/scale` subresource.
+fn scale_path(object_path: &str) -> String {
+    format!("{object_path}/scale")
+}
+
+fn short_uid(uid: &str) -> String {
+    if uid.chars().count() > 20 {
+        let head: String = uid.chars().take(8).collect();
+        let tail: String = uid.chars().skip(uid.chars().count() - 6).collect();
+        format!("{head}…{tail}")
+    } else {
+        uid.to_string()
+    }
+}
+
+fn action_button(
+    id: &'static str,
+    icon_name: IconName,
+    label: &'static str,
+    color: gpui_kit::Rgba,
+    on_click: impl Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(24.0))
+        .px(px(7.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(gpui_kit::rgb(0x1e2733))
+        .cursor_pointer()
+        .hover(|s| s.bg(gpui_kit::rgb(0x1a222d)))
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(icon(icon_name, 11.0, color))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(gpui_kit::rgb(0x93a1b1))
+                .child(label),
+        )
+        .into_any_element()
+}
+
+pub fn kind_icon(resource: &Resource) -> IconName {
+    kind_icon_for(resource.kind)
+}
+
+pub fn kind_icon_for(kind: &str) -> IconName {
+    match kind {
+        "Pod" => IconName::Box,
+        "Deployment" => IconName::Layers,
+        "StatefulSet" => IconName::Database,
+        "DaemonSet" => IconName::Server,
+        "ReplicaSet" => IconName::Copy,
+        "Job" | "CronJob" => IconName::Play,
+        "Service" => IconName::Network,
+        "Ingress" => IconName::Globe,
+        "ConfigMap" => IconName::FileText,
+        "Secret" => IconName::KeyRound,
+        "Node" => IconName::Server,
+        "Namespace" => IconName::Folder,
+        "Event" => IconName::Bell,
+        "PersistentVolumeClaim" | "PersistentVolume" => IconName::HardDrive,
+        _ => IconName::Box,
+    }
+}

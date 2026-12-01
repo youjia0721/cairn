@@ -1,0 +1,9 @@
+# The build uses the MinGW-w64 toolchain unpacked at D:/toolchain/mingw64.
+# Adjust `linker` if your GCC lives elsewhere; on MSVC machines you can drop the
+# whole [target] section and build with the default toolchain.
+[target.x86_64-pc-windows-gnu]
+linker = "D://toolchain//mingw64//bin//x86_64-w64-mingw32-gcc.exe"
+
+[env]
+# GCC's driver shells out to `ld`, `as` and friends from its own bin directory.
+MINGW_BIN = "D://toolchain//mingw64//bin"

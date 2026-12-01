@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cairn-core",
+    "crates/cairn-kube",
+    "crates/cairn-ui",
+    "crates/cairn-ext",
+    "crates/cairn-ai",
+    "crates/cairn-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Cairn contributors"]
+
+[workspace.dependencies]
+cairn-core = { path = "crates/cairn-core" }
+cairn-kube = { path = "crates/cairn-kube" }
+cairn-ui = { path = "crates/cairn-ui" }
+cairn-ext = { path = "crates/cairn-ext" }
+cairn-ai = { path = "crates/cairn-ai" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+anyhow = "1"
+thiserror = "2"
+parking_lot = "0.12"
+
+[profile.dev]
+opt-level = 1
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+# GPUI compiles its HLSL at build time only when debug assertions are off, and
+# that path needs fxc.exe from the Windows SDK. Keeping debug assertions on
+# makes it compile the same shaders at startup through d3dcompiler_47.dll
+# instead, which every Windows install already has — so a release build works on
+# a machine without the SDK. Costs a few percent of rendering speed.
+debug-assertions = true
+overflow-checks = false

@@ -1,0 +1,14 @@
+{
+  "name": "acme.hello",
+  "version": "1.0.0",
+  "description": "Example third-party component: reads the host's cluster snapshot and publishes a greeting.",
+  "provides": [
+    { "key": "acme.hello/greeting@1", "schema": "acme.hello/greeting.v1" }
+  ],
+  "injects": [
+    { "key": "cairn.host/cluster-snapshot@1", "schema": "cairn.host/cluster-snapshot.v1" }
+  ],
+  "capabilities": ["cluster.read"],
+  "external_effects": [],
+  "entry": "acme.hello.provider"
+}

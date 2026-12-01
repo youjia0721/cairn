@@ -1,0 +1,13 @@
+[package]
+name = "cairn-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BYOK AI assistant component for Cairn, backed by the DeepSeek Harness SDK"
+
+[dependencies]
+cairn-core = { workspace = true }
+cairn-ext = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }

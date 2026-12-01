@@ -1,0 +1,21 @@
+# ---- 构建产物 --------------------------------------------------------------
+# cargo 工作区：14 GB 中间态，可用 `cargo build --release` 完整重建。
+/target/
+
+# 打包目录：由 scripts/build-release.ps1 从 target/release 复制生成，
+# 内含 ~200 MB 的 Python 运行时，属于分发物而非源码。
+/dist/
+
+# ---- 本地 / 机器相关 --------------------------------------------------------
+# WorkBuddy agent 工作区：会话记忆、审计日志、本机绝对路径。
+/.workbuddy/
+
+# 论文原文只保留在本地，不在仓库中分发。
+/A Programming Paradigm for Spatiotemporal Composability.pdf
+
+# ---- 操作系统 / 编辑器噪音 --------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~

@@ -1,0 +1,968 @@
+//! # cairn-ai — the BYOK AI assistant component
+//!
+//! This is a **first-party component** built against `docs/EXTENSIONS.md`:
+//!
+//! * it has a real manifest ([`manifest`]) with namespaced keys, a declared
+//!   external effect and a declared panel;
+//! * it is installed as an ordinary `cairn_core::Component`, reconciled by
+//!   `Loader::render`, and withdrawn by `retire()` like `kube:cluster`;
+//! * `on_dispose` stops the DSH subprocess, so unloading really returns the
+//!   process environment to what it was.
+//!
+//! It deliberately does **not** talk to Kubernetes. The host panel assembles
+//! the context (selected object YAML, cluster summary) and executes a proposed
+//! action only after the operator confirms it. The component's only external
+//! effect is the model request; that request is an emission in the paper's
+//! §6.1 sense and is never described as reversible.
+//!
+//! ## Why the SDK lives in a subprocess
+//!
+//! The DeepSeek Harness SDK is a Python package that launches the native `dsh`
+//! runtime over newline-delimited JSON-RPC. Linking that into a Rust GUI would
+//! mean embedding a second language runtime; a supervised subprocess is the
+//! honest boundary. The subprocess is created in [`bridge`], its stdout is a
+//! small event protocol, and its lifetime is owned by the fiber.
+
+mod bridge;
+mod credentials;
+mod runtime;
+mod script;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use cairn_core::{Component, Key};
+use cairn_ext::{ExtensionManifest, ExtensionSpec};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub use bridge::BridgeEvent;
+pub use runtime::{Runtime, SDK_VERSION, bundled_python, find_ready};
+
+/// The concrete binding the host panel resolves. `INTERNAL` keys are host
+/// capabilities (like `cluster`), not schema-qualified extension values; the
+/// manifest's `cairn.ai/session@1` is the portable description of the same
+/// capability for a P2 loader.
+pub const HANDLE_KEY: &str = "cairn.ai/session";
+
+/// Manifest shipped in `extensions/cairn.ai.assistant.json` and embedded here so
+/// the component and its declaration cannot drift.
+pub const MANIFEST_JSON: &str =
+    include_str!("../../../extensions/cairn.ai.assistant.json");
+
+pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
+pub const DEFAULT_MODEL: &str = "deepseek-v4-flash";
+pub const DEFAULT_PROVIDER: &str = "deepseek-official";
+
+pub fn handle_key() -> Key {
+    cairn_ext::intern_key(HANDLE_KEY)
+}
+
+pub fn manifest() -> ExtensionManifest {
+    static MANIFEST: OnceLock<ExtensionManifest> = OnceLock::new();
+    MANIFEST
+        .get_or_init(|| {
+            ExtensionManifest::parse(MANIFEST_JSON)
+                .expect("cairn-ai manifest is validated by its unit test")
+        })
+        .clone()
+}
+
+/// The host-compiled component. It declares no coeffects because the panel
+/// supplies cluster context; the AI session itself does not depend on a cluster.
+pub fn ai_component() -> Component {
+    // The name follows the bridge's `ext:<manifest name>` convention so the
+    // Extensions inspector can find the fiber without knowing it is built in.
+    Component::builder("ext:cairn.ai.assistant")
+        .apply(|ctx, _config| {
+            let handle = AiHandle::new();
+            let key = handle_key();
+            let _ = ctx.set(key, handle.clone());
+            // Registered after `set`, so LIFO runs shutdown first and only then
+            // withdraws the binding (dependents first, Theorem 70).
+            let _ = ctx.effect(move |scope| {
+                scope.on_dispose(move || handle.shutdown());
+            });
+            Ok(())
+        })
+        .build()
+}
+
+/// The spec the application appends to its discovered extensions.
+pub fn builtin_specs() -> Vec<ExtensionSpec> {
+    vec![ExtensionSpec::from_parts(manifest(), ai_component(), true)]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// The build is missing `runtime/python` (a packaging defect).
+    NeedsRuntime,
+    NeedsKey,
+    Starting,
+    Ready,
+    Busy,
+    Error,
+    Stopped,
+}
+
+impl Phase {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Phase::NeedsRuntime => "runtime missing",
+            Phase::NeedsKey => "needs key",
+            Phase::Starting => "starting",
+            Phase::Ready => "ready",
+            Phase::Busy => "thinking",
+            Phase::Error => "error",
+            Phase::Stopped => "stopped",
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Phase::Busy)
+    }
+
+    /// A transient startup state the panel should keep polling through.
+    pub fn is_working(&self) -> bool {
+        matches!(self, Phase::Starting | Phase::Busy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+    Notice,
+}
+
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub id: u64,
+    pub role: Role,
+    pub text: String,
+    pub action: Option<ActionProposal>,
+    pub applied: bool,
+    /// Set when a live write was dispatched but the API rejected it. The card
+    /// must not keep saying "applied" in that case.
+    pub failure: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AiState {
+    pub phase: Phase,
+    pub messages: Vec<Message>,
+    pub model: String,
+    pub provider: String,
+    pub base_url: String,
+    pub key_present: bool,
+    pub error: Option<String>,
+    /// `sdk-vX · python Y` once the sidecar handshake succeeds.
+    pub runtime: Option<String>,
+    /// True when the managed venv (or an external CAIRN_PYTHON) imports the SDK.
+    pub runtime_ready: bool,
+}
+
+impl Default for AiState {
+    fn default() -> Self {
+        AiState {
+            phase: Phase::NeedsKey,
+            messages: Vec::new(),
+            model: DEFAULT_MODEL.into(),
+            provider: DEFAULT_PROVIDER.into(),
+            base_url: DEFAULT_BASE_URL.into(),
+            key_present: false,
+            error: None,
+            runtime: None,
+            runtime_ready: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigView {
+    pub base_url: String,
+    pub model: String,
+    pub provider: String,
+    pub key_present: bool,
+    pub runtime_ready: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AiConfig {
+    pub base_url: String,
+    pub model: String,
+    pub provider: String,
+    /// Test/demo only: the sidecar answers without importing the SDK or calling
+    /// a model. The UI labels it `echo (offline)`; it is never silently used
+    /// when a key is present.
+    pub echo: bool,
+    /// DSH session identity. Kept across sidecar restarts so a cancel does not
+    /// silently start a new conversation.
+    pub session_id: String,
+}
+
+fn new_session_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("cairn-{}-{nanos}", std::process::id())
+}
+
+impl AiConfig {
+    fn from_env() -> AiConfig {
+        let echo = std::env::var("CAIRN_AI_ECHO").as_deref() == Ok("1");
+        let base_url = std::env::var("CAIRN_AI_BASE_URL")
+            .or_else(|_| std::env::var("DEEPSEEK_BASE_URL"))
+            .unwrap_or_else(|_| DEFAULT_BASE_URL.into());
+        let model = std::env::var("CAIRN_AI_MODEL")
+            .unwrap_or_else(|_| DEFAULT_MODEL.into());
+        let provider = std::env::var("CAIRN_AI_PROVIDER")
+            .unwrap_or_else(|_| DEFAULT_PROVIDER.into());
+        AiConfig {
+            base_url,
+            model,
+            provider,
+            echo,
+            session_id: new_session_id(),
+        }
+    }
+
+    fn key_present(&self) -> bool {
+        self.echo || credentials::has_key()
+    }
+}
+
+/// A mutation the assistant proposes. The component never executes it: the
+/// host validates the target against the store and asks the operator first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionProposal {
+    pub action: String,
+    pub resource: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub replicas: Option<i32>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl ActionProposal {
+    /// Extract a fenced ```cairn-action block (or a JSON fence containing an
+    /// `action` field). No block, no action: prose alone can never mutate.
+    pub fn parse(text: &str) -> Option<ActionProposal> {
+        for (lang, body) in fenced_blocks(text) {
+            let candidate = lang == "cairn-action"
+                || (body.trim_start().starts_with('{') && body.contains("\"action\""));
+            if !candidate {
+                continue;
+            }
+            let Ok(proposal) = serde_json::from_str::<ActionProposal>(&body) else {
+                continue;
+            };
+            if proposal.validate().is_ok() {
+                return Some(proposal);
+            }
+        }
+        None
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let action = self.action.to_ascii_lowercase();
+        let resource = self.resource.trim();
+        let allowed: &[(&str, &[&str])] = &[
+            (
+                "delete",
+                &[
+                    "Pod",
+                    "Job",
+                    "CronJob",
+                    "Deployment",
+                    "StatefulSet",
+                    "DaemonSet",
+                    "ReplicaSet",
+                    "Service",
+                    "Ingress",
+                    "ConfigMap",
+                    "Secret",
+                ],
+            ),
+            (
+                "restart",
+                &["Deployment", "StatefulSet", "DaemonSet"],
+            ),
+            ("scale", &["Deployment", "StatefulSet"]),
+        ];
+        let Some((_, kinds)) = allowed.iter().find(|(name, _)| *name == action) else {
+            return Err(format!("unsupported action `{}`", self.action));
+        };
+        if !kinds.contains(&resource) {
+            return Err(format!(
+                "action `{action}` is not allowed for resource `{resource}`"
+            ));
+        }
+        if self.name.trim().is_empty()
+            || self.name.contains('/')
+            || self.name.chars().any(char::is_whitespace)
+        {
+            return Err("action target has an invalid name".into());
+        }
+        if action == "scale" {
+            let replicas = self
+                .replicas
+                .ok_or_else(|| "scale requires `replicas`".to_string())?;
+            if !(0..=1000).contains(&replicas) {
+                return Err("scale replicas must be between 0 and 1000".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn summary(&self) -> String {
+        match self.action.to_ascii_lowercase().as_str() {
+            "scale" => format!(
+                "scale {} {}{} to {}",
+                self.resource,
+                self.namespace
+                    .as_deref()
+                    .map(|ns| format!("{ns}/"))
+                    .unwrap_or_default(),
+                self.name,
+                self.replicas.unwrap_or(0)
+            ),
+            other => format!(
+                "{} {} {}{}",
+                other,
+                self.resource,
+                self.namespace
+                    .as_deref()
+                    .map(|ns| format!("{ns}/"))
+                    .unwrap_or_default(),
+                self.name
+            ),
+        }
+    }
+}
+
+/// Remove the machine-readable action fence before displaying the prose.
+pub fn strip_action_block(text: &str) -> String {
+    let mut out = String::new();
+    let parts: Vec<&str> = text.split("```").collect();
+    for (index, part) in parts.iter().enumerate() {
+        if index % 2 == 1 {
+            let (lang, _) = part.split_once('\n').unwrap_or(("", part));
+            if lang.trim().eq_ignore_ascii_case("cairn-action") {
+                continue;
+            }
+            out.push_str("```");
+            out.push_str(part);
+            out.push_str("```");
+        } else {
+            out.push_str(part);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn fenced_blocks(text: &str) -> Vec<(String, String)> {
+    let parts: Vec<&str> = text.split("```").collect();
+    let mut blocks = Vec::new();
+    for index in (1..parts.len()).step_by(2) {
+        let part = parts[index];
+        let (lang, body) = part.split_once('\n').unwrap_or(("", part));
+        blocks.push((lang.trim().to_ascii_lowercase(), body.trim().to_string()));
+    }
+    blocks
+}
+
+/// Redact the payload of a Secret before it leaves the process in a prompt.
+/// Metadata (name, namespace, keys) stays, values never do.
+pub fn redact_secret(kind: &str, value: &mut Value) {
+    if kind != "Secret" {
+        return;
+    }
+    for field in ["data", "stringData"] {
+        if let Some(map) = value.get_mut(field).and_then(Value::as_object_mut) {
+            for item in map.values_mut() {
+                *item = json!("<redacted>");
+            }
+        }
+    }
+}
+
+pub fn compose_prompt(context: &str, question: &str) -> String {
+    let context = truncate_chars(context.trim(), 16_000);
+    let question = truncate_chars(question.trim(), 4_000);
+    format!(
+        "You are Cairn's Kubernetes assistant, embedded in a desktop IDE.\n\
+         Answer with concrete, operator-grade steps. Prefer kubectl-equivalent reasoning, \
+         cite object names and namespaces exactly, and say when the evidence is insufficient.\n\n\
+         === CLUSTER CONTEXT ===\n{context}\n\n\
+         === OPERATOR REQUEST ===\n{question}\n\n\
+         === ACTION PROTOCOL ===\n\
+         You may propose at most one mutating action. Do not claim it was executed and do not \
+         invent a result. If an action would help, end the reply with a fenced block:\n\
+         ```cairn-action\n\
+         {{\"action\":\"delete|restart|scale\",\"resource\":\"Pod|Deployment|StatefulSet|DaemonSet|Job|CronJob|ReplicaSet|Service|Ingress|ConfigMap|Secret\",\
+         \"namespace\":\"ns\",\"name\":\"object\",\"replicas\":0,\"reason\":\"why\"}}\n\
+         ```\n\
+         Omit the block entirely when no mutation is needed. The operator must confirm it, and \
+         cluster writes are irreversible, so never imply otherwise."
+    )
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push_str("\n… (context truncated)");
+    out
+}
+
+struct Inner {
+    config: Mutex<AiConfig>,
+    state: Mutex<AiState>,
+    bridge: Mutex<Option<bridge::Bridge>>,
+    runtime: Mutex<Option<Runtime>>,
+    streaming: Mutex<Option<u64>>,
+    revision: AtomicU64,
+    next_message: AtomicU64,
+    stopped: AtomicU64,
+}
+
+/// The handle stored in `Context`. Clones share one DSH subprocess, exactly as
+/// `ClusterHandle` clones share one connection.
+#[derive(Clone)]
+pub struct AiHandle(Arc<Inner>);
+
+impl AiHandle {
+    pub fn new() -> AiHandle {
+        let config = AiConfig::from_env();
+        let runtime = runtime::find_ready();
+        let key_present = config.key_present();
+        let mut state = AiState::default();
+        state.model = config.model.clone();
+        state.provider = config.provider.clone();
+        state.base_url = config.base_url.clone();
+        state.key_present = key_present;
+        state.runtime_ready = runtime.is_some();
+        state.runtime = runtime.as_ref().map(|runtime| runtime.label.clone());
+        state.phase = if runtime.is_some() {
+            if key_present {
+                Phase::Starting
+            } else {
+                Phase::NeedsKey
+            }
+        } else {
+            // The runtime is part of the distribution. If it is absent, this
+            // is a broken build, not something the component can fix online.
+            Phase::NeedsRuntime
+        };
+        let handle = AiHandle(Arc::new(Inner {
+            config: Mutex::new(config),
+            state: Mutex::new(state),
+            bridge: Mutex::new(None),
+            runtime: Mutex::new(runtime),
+            streaming: Mutex::new(None),
+            revision: AtomicU64::new(0),
+            next_message: AtomicU64::new(1),
+            stopped: AtomicU64::new(0),
+        }));
+        if handle.0.runtime.lock().is_some() && key_present {
+            handle.start_bridge();
+        }
+        handle
+    }
+
+    pub fn state(&self) -> AiState {
+        self.0.state.lock().clone()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.0.revision.load(Ordering::SeqCst)
+    }
+
+    pub fn config(&self) -> ConfigView {
+        let config = self.0.config.lock();
+        ConfigView {
+            base_url: config.base_url.clone(),
+            model: config.model.clone(),
+            provider: config.provider.clone(),
+            key_present: self.0.state.lock().key_present,
+            runtime_ready: self.0.runtime.lock().is_some(),
+        }
+    }
+
+    /// `api_key`: `None` keeps the stored key, `Some("")` deletes it, a
+    /// non-empty value is written to the Windows Credential Manager. The key
+    /// is never stored in `AiConfig`, a file, or a log.
+    pub fn configure(
+        &self,
+        api_key: Option<String>,
+        base_url: String,
+        model: String,
+        provider: String,
+    ) -> Result<(), String> {
+        if self.0.stopped.load(Ordering::SeqCst) != 0 {
+            return Err("the AI component is unloaded".into());
+        }
+        if let Some(key) = api_key {
+            credentials::save(&key)?;
+        }
+        {
+            let mut config = self.0.config.lock();
+            config.base_url = if base_url.trim().is_empty() {
+                DEFAULT_BASE_URL.into()
+            } else {
+                base_url.trim().to_string()
+            };
+            config.model = if model.trim().is_empty() {
+                DEFAULT_MODEL.into()
+            } else {
+                model.trim().to_string()
+            };
+            config.provider = if provider.trim().is_empty() {
+                DEFAULT_PROVIDER.into()
+            } else {
+                provider.trim().to_string()
+            };
+        }
+        self.stop_bridge();
+        let runtime = self.0.runtime.lock().clone();
+        {
+            let config = self.0.config.lock().clone();
+            let mut state = self.0.state.lock();
+            state.base_url = config.base_url.clone();
+            state.model = config.model.clone();
+            state.provider = config.provider.clone();
+            state.key_present = config.key_present();
+            state.error = None;
+            state.runtime_ready = runtime.is_some();
+            state.runtime = runtime.as_ref().map(|runtime| runtime.label.clone());
+            state.phase = if runtime.is_some() {
+                if config.key_present() {
+                    Phase::Starting
+                } else {
+                    Phase::NeedsKey
+                }
+            } else {
+                Phase::NeedsRuntime
+            };
+        }
+        self.bump();
+        if runtime.is_some() && self.0.config.lock().key_present() {
+            self.start_bridge();
+        }
+        Ok(())
+    }
+
+    /// Delete the stored credential. An environment-provided key remains
+    /// available by design (the process owner chose it explicitly).
+    pub fn clear_key(&self) -> Result<(), String> {
+        if !credentials::has_stored() && credentials::has_environment() {
+            return Err(
+                "The active key comes from DEEPSEEK_API_KEY; unset that environment variable instead."
+                    .into(),
+            );
+        }
+        credentials::delete()?;
+        self.stop_bridge();
+        let present = self.0.config.lock().key_present();
+        {
+            let mut state = self.0.state.lock();
+            state.key_present = present;
+            if !present {
+                state.phase = Phase::NeedsKey;
+                state.error = None;
+            }
+        }
+        if present && self.0.runtime.lock().is_some() {
+            self.start_bridge();
+        }
+        self.bump();
+        Ok(())
+    }
+
+    pub fn ask(&self, question: &str, context: &str) -> Result<(), String> {
+        if question.trim().is_empty() {
+            return Err("empty prompt".into());
+        }
+        if self.0.stopped.load(Ordering::SeqCst) != 0 {
+            return Err("the AI component is unloaded".into());
+        }
+        let phase = self.0.state.lock().phase.clone();
+        if phase != Phase::Ready {
+            return Err(match phase {
+                Phase::NeedsRuntime => "this build is missing runtime/python; reinstall Cairn".into(),
+                Phase::NeedsKey => "add an API key in the panel first".into(),
+                Phase::Starting => "DSH is still starting; try again in a moment".into(),
+                Phase::Busy => "a request is already running".into(),
+                Phase::Error => "the DSH session is in an error state; reconfigure it".into(),
+                Phase::Stopped => "the AI component is stopped".into(),
+                Phase::Ready => unreachable!(),
+            });
+        }
+        if !self.0.state.lock().key_present {
+            return Err("no API key configured".into());
+        }
+
+        let id = self.0.next_message.fetch_add(1, Ordering::SeqCst);
+        *self.0.streaming.lock() = None;
+        {
+            let mut state = self.0.state.lock();
+            state.messages.push(Message {
+                id,
+                role: Role::User,
+                text: question.trim().to_string(),
+                action: None,
+                applied: false,
+                failure: None,
+            });
+            state.phase = Phase::Busy;
+            state.error = None;
+        }
+        self.bump();
+
+        let prompt = compose_prompt(context, question);
+        let payload = json!({"op": "prompt", "id": id, "text": prompt});
+        let mut guard = self.0.bridge.lock();
+        let Some(bridge) = guard.as_mut() else {
+            drop(guard);
+            self.fail("DSH bridge is not running".into(), false);
+            return Err("DSH bridge is not running".into());
+        };
+        if let Err(error) = bridge.send(&payload) {
+            drop(guard);
+            self.fail(format!("cannot reach DSH: {error}"), false);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Abort the current request by replacing the subprocess. The SDK owns the
+    /// session log; a new process resumes the same session id on the next ask.
+    pub fn cancel(&self) {
+        if !self.0.state.lock().phase.is_busy() {
+            return;
+        }
+        self.stop_bridge();
+        {
+            let mut state = self.0.state.lock();
+            state.phase = Phase::Starting;
+            state.messages.push(Message {
+                id: self.0.next_message.fetch_add(1, Ordering::SeqCst),
+                role: Role::Notice,
+                text: "request cancelled; DSH restarted".into(),
+                action: None,
+                applied: false,
+                failure: None,
+            });
+        }
+        self.bump();
+        if self.0.config.lock().key_present() {
+            self.start_bridge();
+        } else {
+            self.0.state.lock().phase = Phase::NeedsKey;
+        }
+    }
+
+    pub fn mark_applied(&self, message_id: u64) {
+        let mut state = self.0.state.lock();
+        if let Some(message) = state.messages.iter_mut().find(|m| m.id == message_id) {
+            message.applied = true;
+            message.failure = None;
+        }
+        drop(state);
+        self.bump();
+    }
+
+    /// The live API rejected the write. Keep the card honest: it stays
+    /// unapplied and shows the error the server returned.
+    pub fn mark_failed(&self, message_id: u64, error: impl Into<String>) {
+        let mut state = self.0.state.lock();
+        if let Some(message) = state.messages.iter_mut().find(|m| m.id == message_id) {
+            message.applied = false;
+            message.failure = Some(error.into());
+        }
+        drop(state);
+        self.bump();
+    }
+
+    pub fn shutdown(&self) {
+        if self.0.stopped.swap(1, Ordering::SeqCst) != 0 {
+            return;
+        }
+        self.stop_bridge();
+        let mut state = self.0.state.lock();
+        state.phase = Phase::Stopped;
+        state.error = None;
+        drop(state);
+        self.bump();
+    }
+
+    fn start_bridge(&self) {
+        start_bridge_inner(&self.0);
+    }
+
+    fn stop_bridge(&self) {
+        if let Some(mut bridge) = self.0.bridge.lock().take() {
+            bridge.shutdown();
+        }
+    }
+
+    fn fail(&self, message: String, fatal: bool) {
+        {
+            let mut state = self.0.state.lock();
+            state.error = Some(message.clone());
+            state.phase = if fatal { Phase::Error } else { Phase::Ready };
+            state.messages.push(Message {
+                id: self.0.next_message.fetch_add(1, Ordering::SeqCst),
+                role: Role::Notice,
+                text: message,
+                action: None,
+                applied: false,
+                failure: None,
+            });
+        }
+        self.bump();
+    }
+
+    fn bump(&self) {
+        self.0.revision.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn start_bridge_inner(inner: &Arc<Inner>) {
+    if inner.stopped.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    let config = inner.config.lock().clone();
+    if !config.key_present() {
+        inner.state.lock().phase = Phase::NeedsKey;
+        return;
+    }
+    let Some(runtime) = inner.runtime.lock().clone() else {
+        inner.state.lock().phase = Phase::NeedsRuntime;
+        return;
+    };
+    {
+        let mut state = inner.state.lock();
+        state.phase = Phase::Starting;
+        state.error = None;
+    }
+    inner.revision.fetch_add(1, Ordering::SeqCst);
+    let weak = Arc::downgrade(inner);
+    // Read the credential only for the child start; it is handed to the SDK
+    // over stdin and never kept in `AiConfig` or `AiState`.
+    let api_key = credentials::load();
+    match bridge::Bridge::start(&config, &runtime.python, api_key, move |event| {
+        if let Some(inner) = weak.upgrade() {
+            inner.on_event(event);
+        }
+    }) {
+        Ok(bridge) => {
+            *inner.bridge.lock() = Some(bridge);
+        }
+        Err(error) => {
+            let mut state = inner.state.lock();
+            state.phase = Phase::Error;
+            state.error = Some(error);
+            drop(state);
+            inner.revision.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Inner {
+    fn on_event(&self, event: BridgeEvent) {
+        if self.stopped.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        match event {
+            BridgeEvent::Ready { model, runtime } => {
+                let mut state = self.state.lock();
+                if !model.is_empty() {
+                    state.model = model;
+                }
+                state.runtime = Some(runtime);
+                state.phase = Phase::Ready;
+                state.error = None;
+            }
+            BridgeEvent::Started { .. } => {
+                *self.streaming.lock() = None;
+                self.state.lock().phase = Phase::Busy;
+            }
+            BridgeEvent::Delta { text, .. } => {
+                if text.is_empty() {
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                let mut streaming = self.streaming.lock();
+                let message_id = match *streaming {
+                    Some(id) => id,
+                    None => {
+                        let id = self.next_message.fetch_add(1, Ordering::SeqCst);
+                        let mut state = self.state.lock();
+                        state.messages.push(Message {
+                            id,
+                            role: Role::Assistant,
+                            text: String::new(),
+                            action: None,
+                            applied: false,
+                            failure: None,
+                        });
+                        state.phase = Phase::Busy;
+                        *streaming = Some(id);
+                        id
+                    }
+                };
+                let mut state = self.state.lock();
+                if let Some(message) = state.messages.iter_mut().find(|m| m.id == message_id) {
+                    message.text.push_str(&text);
+                }
+                state.phase = Phase::Busy;
+            }
+            BridgeEvent::Final { text, finish } => {
+                let action = ActionProposal::parse(&text);
+                let text = strip_action_block(&text);
+                let mut streaming = self.streaming.lock();
+                let mut state = self.state.lock();
+                if let Some(id) = streaming.take() {
+                    if let Some(message) = state.messages.iter_mut().find(|m| m.id == id) {
+                        if !text.is_empty() {
+                            message.text = text;
+                        }
+                        message.action = action;
+                        message.applied = false;
+                        message.failure = None;
+                    }
+                } else {
+                    state.messages.push(Message {
+                        id: self.next_message.fetch_add(1, Ordering::SeqCst),
+                        role: Role::Assistant,
+                        text,
+                        action,
+                        applied: false,
+                        failure: None,
+                    });
+                }
+                state.phase = Phase::Ready;
+                if finish.eq_ignore_ascii_case("error") {
+                    state.error = Some("the model ended the turn with an error".into());
+                }
+            }
+            BridgeEvent::Error { message, fatal } => {
+                *self.streaming.lock() = None;
+                let mut state = self.state.lock();
+                state.error = Some(message.clone());
+                state.phase = if fatal { Phase::Error } else { Phase::Ready };
+                state.messages.push(Message {
+                    id: self.next_message.fetch_add(1, Ordering::SeqCst),
+                    role: Role::Notice,
+                    text: message,
+                    action: None,
+                    applied: false,
+                    failure: None,
+                });
+            }
+            BridgeEvent::Notice { message } => {
+                self.state.lock().messages.push(Message {
+                    id: self.next_message.fetch_add(1, Ordering::SeqCst),
+                    role: Role::Notice,
+                    text: message,
+                    action: None,
+                    applied: false,
+                    failure: None,
+                });
+            }
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(mut bridge) = self.bridge.lock().take() {
+            bridge.shutdown();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ACTION: &str = "Analysis complete.\n```cairn-action\n\
+{\"action\":\"delete\",\"resource\":\"Pod\",\"namespace\":\"payments\",\"name\":\"api-7f9c\",\"reason\":\"CrashLoopBackOff\"}\n\
+```";
+
+    #[test]
+    fn parses_and_strips_a_fenced_action() {
+        let action = ActionProposal::parse(ACTION).expect("action");
+        assert_eq!(action.action, "delete");
+        assert_eq!(action.summary(), "delete Pod payments/api-7f9c");
+        assert!(!strip_action_block(ACTION).contains("cairn-action"));
+    }
+
+    #[test]
+    fn rejects_unsafe_or_incomplete_actions() {
+        for bad in [
+            r#"{"action":"exec","resource":"Pod","name":"x"}"#,
+            r#"{"action":"delete","resource":"Node","name":"cp-1"}"#,
+            r#"{"action":"scale","resource":"Deployment","name":"api"}"#,
+            r#"{"action":"delete","resource":"Pod","name":"a/b"}"#,
+        ] {
+            let proposal: ActionProposal = serde_json::from_str(bad).unwrap();
+            assert!(proposal.validate().is_err(), "{bad} should be rejected");
+            let text = format!("```cairn-action\n{bad}\n```");
+            assert!(ActionProposal::parse(&text).is_none());
+        }
+    }
+
+    #[test]
+    fn prose_alone_never_yields_an_action() {
+        assert!(ActionProposal::parse("delete the pod").is_none());
+    }
+
+    #[test]
+    fn redacts_secret_values_only() {
+        let mut secret = json!({
+            "metadata": {"name": "db"},
+            "data": {"password": "c2VjcmV0"},
+            "stringData": {"token": "plain"}
+        });
+        redact_secret("Secret", &mut secret);
+        assert_eq!(secret["data"]["password"], "<redacted>");
+        assert_eq!(secret["stringData"]["token"], "<redacted>");
+        assert_eq!(secret["metadata"]["name"], "db");
+
+        let mut pod = json!({"data": {"keep": "yes"}});
+        redact_secret("Pod", &mut pod);
+        assert_eq!(pod["data"]["keep"], "yes");
+    }
+
+    #[test]
+    fn prompt_contains_both_sides_and_is_bounded() {
+        let long = "x".repeat(30_000);
+        let prompt = compose_prompt(&long, "why is it crashing?");
+        assert!(prompt.contains("OPERATOR REQUEST"));
+        assert!(prompt.contains("ACTION PROTOCOL"));
+        assert!(prompt.contains("context truncated"));
+        assert!(prompt.chars().count() < 21_000);
+    }
+
+    #[test]
+    fn manifest_is_valid_and_declares_a_panel() {
+        let manifest = manifest();
+        assert_eq!(manifest.name, "cairn.ai.assistant");
+        assert_eq!(manifest.panels.len(), 1);
+        assert_eq!(manifest.panels[0].renderer_id(), "cairn.chat");
+        assert!(manifest
+            .external_effects
+            .iter()
+            .any(|effect| effect.contains("model request")));
+    }
+}

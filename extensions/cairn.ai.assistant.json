@@ -1,0 +1,31 @@
+{
+  "name": "cairn.ai.assistant",
+  "version": "0.1.0",
+  "description": "BYOK Kubernetes assistant backed by the DeepSeek Harness (DSH) SDK. The model can read the context you attach and propose one action; the host executes it only after confirmation.",
+  "panels": [
+    {
+      "id": "assistant",
+      "title": "AI Assistant",
+      "icon": "bot",
+      "renderer": "cairn.chat"
+    }
+  ],
+  "provides": [
+    {
+      "key": "cairn.ai/session@1",
+      "schema": "cairn.ai/session.v1"
+    }
+  ],
+  "injects": [],
+  "capabilities": [
+    "ai.byok",
+    "network.model",
+    "cluster.context.attach",
+    "cluster.write.propose"
+  ],
+  "external_effects": [
+    "model request to the configured endpoint: network emission, not reversible, and it carries the context you attach",
+    "cluster writes are proposed by the model but executed by the host only after explicit operator confirmation; they are not reversible either"
+  ],
+  "entry": "cairn.ai.assistant"
+}

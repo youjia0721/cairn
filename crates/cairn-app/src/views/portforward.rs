@@ -1,0 +1,620 @@
+//! Local port forwards.
+//!
+//! A forward is a real `kubectl port-forward` child process against the live
+//! cluster. In keeping with §3.1/§3.3 of the paper, each one is an ordinary
+//! *component fiber*: `ctx.inject(["cluster"])` declares the dependency, and
+//! `ctx.effect` registers the one inverse that actually stops the process —
+//! `on_dispose` kills the child and joins its reader threads. Retiring the fiber
+//! (Stop, closing the pane, or deactivating the cluster) runs that inverse in
+//! LIFO order and leaves nothing behind.
+//!
+//! DEMO has no pod to forward to, so the pane refuses to start one instead of
+//! inventing a simulation (§6.1). A forward that already reached the cluster
+//! is an emission: stopping it cannot undo the bytes that were proxied.
+
+use std::io::BufRead;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use cairn_core::component::ApplyResult;
+use cairn_core::{Component, ConfigValue, Context as CoreContext, Fiber, State};
+use cairn_kube::CLUSTER;
+use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
+use cairn_ui::widget::{TextBox, icon};
+use gpui_kit::{
+    AnyElement, App, Entity, MouseButton, Render, SharedString, WeakEntity, Window, div,
+    prelude::*, px,
+};
+use gpui_kit::assets::IconName;
+
+use crate::app::Cairn;
+
+#[derive(Debug, Default)]
+struct ForwardStatus {
+    lines: Vec<String>,
+    alive: bool,
+}
+
+/// The configuration bound into one port-forward component. `Debug` is part of
+/// `ConfigValue`'s fingerprint contract; nothing here is a credential.
+#[derive(Clone, Debug)]
+struct ForwardConfig {
+    context: String,
+    namespace: String,
+    target: String,
+    local_port: u16,
+    remote_port: u16,
+    status: Arc<Mutex<ForwardStatus>>,
+}
+
+struct ChildProcess {
+    child: Child,
+    threads: Vec<JoinHandle<()>>,
+}
+
+/// One running forward, kept by the pane. The `Fiber` handle is what makes
+/// "stop" a real unload rather than a scattered cleanup call.
+struct Forward {
+    id: u64,
+    namespace: String,
+    target: String,
+    local_port: u16,
+    remote_port: u16,
+    status: Arc<Mutex<ForwardStatus>>,
+    fiber: Fiber,
+}
+
+pub struct PortForwardView {
+    workbench: WeakEntity<Cairn>,
+    core: CoreContext,
+    namespace: Entity<TextBox>,
+    target: Entity<TextBox>,
+    local: Entity<TextBox>,
+    remote: Entity<TextBox>,
+    forwards: Vec<Forward>,
+    next_id: u64,
+    error: Option<String>,
+    _ticker: Option<gpui_kit::Task<()>>,
+}
+
+impl PortForwardView {
+    pub fn new(
+        workbench: WeakEntity<Cairn>,
+        core: CoreContext,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> PortForwardView {
+        let namespace_value = workbench
+            .upgrade()
+            .and_then(|wb| wb.read(cx).workspace.namespace.clone())
+            .unwrap_or_else(|| "default".into());
+        let namespace = cx.new(|cx| {
+            let mut box_state = TextBox::new("namespace", cx);
+            box_state.set_text(namespace_value, cx);
+            box_state
+        });
+        let target = cx.new(|cx| TextBox::new("pod name (service/ also works)", cx));
+        let local = cx.new(|cx| {
+            let mut box_state = TextBox::new("local port", cx);
+            box_state.set_text("8080", cx);
+            box_state
+        });
+        let remote = cx.new(|cx| {
+            let mut box_state = TextBox::new("remote port", cx);
+            box_state.set_text("80", cx);
+            box_state
+        });
+
+        let mut view = PortForwardView {
+            workbench,
+            core,
+            namespace,
+            target,
+            local,
+            remote,
+            forwards: Vec::new(),
+            next_id: 1,
+            error: None,
+            _ticker: None,
+        };
+        let weak = cx.entity().downgrade();
+        let poll = cx.spawn(async move |_, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(1))
+                .await;
+            let alive = weak
+                .update(cx, |this, cx| {
+                    // Status lines are written by the component's reader
+                    // threads; one refresh per second is enough to show them.
+                    if !this.forwards.is_empty() {
+                        cx.notify();
+                    }
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        });
+        view._ticker = Some(poll);
+        view
+    }
+
+    fn cluster(&self, cx: &App) -> Option<cairn_kube::ClusterHandle> {
+        self.workbench.upgrade()?.read(cx).cluster()
+    }
+
+    fn start(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let Some(cluster) = self.cluster(cx) else {
+            self.error = Some("No cluster connection is active.".into());
+            cx.notify();
+            return;
+        };
+        if cluster.client().is_none() {
+            self.error = Some(
+                "Port forwarding needs a LIVE cluster with kubectl on PATH. The DEMO cluster has no real pod to forward to."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let namespace = self.namespace.read(cx).text().trim().to_string();
+        let target = self.target.read(cx).text().trim().to_string();
+        let local_text = self.local.read(cx).text().trim().to_string();
+        let remote_text = self.remote.read(cx).text().trim().to_string();
+        if namespace.is_empty() || target.is_empty() {
+            self.error = Some("Fill in the namespace and the target name.".into());
+            cx.notify();
+            return;
+        }
+        let (local_port, remote_port) = match (local_text.parse::<u16>(), remote_text.parse::<u16>()) {
+            (Ok(local), Ok(remote)) if local > 0 && remote > 0 => (local, remote),
+            _ => {
+                self.error = Some("Ports must be numbers between 1 and 65535.".into());
+                cx.notify();
+                return;
+            }
+        };
+        if target.contains('/') && !target.starts_with("pod/") && !target.starts_with("service/") {
+            self.error = Some("Target must be a pod name, `pod/<name>` or `service/<name>`.".into());
+            cx.notify();
+            return;
+        }
+        if self.forwards.iter().any(|f| f.local_port == local_port) {
+            self.error = Some(format!("Local port {local_port} is already forwarded."));
+            cx.notify();
+            return;
+        }
+
+        let status = Arc::new(Mutex::new(ForwardStatus {
+            lines: vec![format!("starting kubectl port-forward in {namespace}")],
+            alive: false,
+        }));
+        let config = ForwardConfig {
+            context: cluster.info().name.clone(),
+            namespace: namespace.clone(),
+            target: target.clone(),
+            local_port,
+            remote_port,
+            status: status.clone(),
+        };
+        // Loading a component is the only way this process comes into existence.
+        // Its own `on_dispose` is the only thing that stops it.
+        let fiber = self.core.use_component(port_forward_component(), ConfigValue::new(config));
+        let id = self.next_id;
+        self.next_id += 1;
+        match fiber.state() {
+            State::Failed(error) => {
+                self.error = Some(error);
+                fiber.retire();
+            }
+            _ => {
+                self.error = None;
+                self.forwards.push(Forward {
+                    id,
+                    namespace,
+                    target,
+                    local_port,
+                    remote_port,
+                    status,
+                    fiber,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop(&mut self, id: u64, cx: &mut gpui_kit::Context<Self>) {
+        if let Some(index) = self.forwards.iter().position(|f| f.id == id) {
+            let forward = self.forwards.remove(index);
+            // Retire → fiber.unload → ctx.drain → on_dispose → kill + join.
+            forward.fiber.retire();
+        }
+        cx.notify();
+    }
+}
+
+impl Drop for PortForwardView {
+    fn drop(&mut self) {
+        // Closing the pane is an unload too. The inverses themselves live in
+        // `ctx.effect`; here we only retire the fibers so the runtime runs them.
+        for forward in self.forwards.drain(..) {
+            forward.fiber.retire();
+        }
+    }
+}
+
+/// The component that owns exactly one `kubectl port-forward` process.
+/// Its key is namespaced and versioned, like any other component (§5.3).
+fn port_forward_component() -> Component {
+    Component::builder("cairn.net/port-forward@1")
+        .inject([CLUSTER])
+        .apply(|ctx: &CoreContext, config: &ConfigValue| -> ApplyResult {
+            let Some(spec) = config.with::<ForwardConfig, _>(Clone::clone) else {
+                return Err("port-forward: invalid component configuration".into());
+            };
+            let cluster = ctx
+                .resolve::<cairn_kube::ClusterHandle>(CLUSTER)
+                .map_err(|error| error.to_string())?;
+            if cluster.client().is_none() {
+                return Err("port-forward: no live cluster client".into());
+            }
+
+            let mut command = Command::new("kubectl");
+            command.args([
+                "--context",
+                &spec.context,
+                "-n",
+                &spec.namespace,
+                "port-forward",
+                &spec.target,
+                &format!("{}:{}", spec.local_port, spec.remote_port),
+                "--address",
+                "127.0.0.1",
+            ]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                // CREATE_NO_WINDOW: a GUI app should not flash a console.
+                command.creation_flags(0x0800_0000);
+            }
+            let mut child = command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| {
+                    format!("cannot run kubectl: {error} (is it installed and on PATH?)")
+                })?;
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let eof = Arc::new(AtomicUsize::new(0));
+
+            let mut threads = Vec::new();
+            threads.extend(reader_thread(
+                stdout,
+                spec.status.clone(),
+                eof.clone(),
+            ));
+            threads.extend(reader_thread(
+                stderr,
+                spec.status.clone(),
+                eof.clone(),
+            ));
+            {
+                let mut status = spec
+                    .status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                status.alive = true;
+                status.lines.push(format!(
+                    "started: {}/{} 127.0.0.1:{} -> {}",
+                    spec.namespace, spec.target, spec.local_port, spec.remote_port
+                ));
+            }
+
+            let process = Arc::new(Mutex::new(Some(ChildProcess { child, threads })));
+            let cleanup = process.clone();
+            let cleanup_status = spec.status.clone();
+            // The inverse is held by the runtime: LIFO, idempotent, and executed
+            // even if the fiber is retired because the cluster went away. The
+            // handle is dropped on purpose — disposal is the runtime's job, and
+            // `Disposer` has no `Drop` impl, so discarding it does not revert.
+            let _ = ctx.effect(move |scope| {
+                scope.on_dispose(move || {
+                    if let Some(mut held) = cleanup
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        let _ = held.child.kill();
+                        let _ = held.child.wait();
+                        for thread in held.threads.drain(..) {
+                            let _ = thread.join();
+                        }
+                    }
+                    let mut status = cleanup_status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    status.alive = false;
+                    status.lines.push("stopped (fiber retired)".into());
+                });
+            });
+            Ok(())
+        })
+        .build()
+}
+
+/// One pipe per thread: both streams must be drained or a chatty kubectl can
+/// block on a full pipe. Both threads are joined by the component's inverse.
+fn reader_thread<R: std::io::Read + Send + 'static>(
+    stream: Option<R>,
+    status: Arc<Mutex<ForwardStatus>>,
+    eof: Arc<AtomicUsize>,
+) -> Option<JoinHandle<()>> {
+    let stream = stream?;
+    Some(std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stream).lines().map_while(Result::ok) {
+            let mut status = status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status.lines.push(line);
+            if status.lines.len() > 40 {
+                status.lines.drain(0..20);
+            }
+        }
+        if eof.fetch_add(1, Ordering::SeqCst) == 1 {
+            let mut status = status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status.alive = false;
+            status.lines.push("kubectl exited".into());
+        }
+    }))
+}
+
+fn read_status(status: &Arc<Mutex<ForwardStatus>>) -> (bool, Vec<String>) {
+    let status = status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    (status.alive, status.lines.iter().rev().take(3).cloned().collect())
+}
+
+impl Render for PortForwardView {
+    fn render(&mut self, _window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let live = self.cluster(cx).and_then(|c| c.client()).is_some();
+        let badge_color = if live { p.success } else { p.warning };
+        let namespace = self.namespace.clone();
+        let target = self.target.clone();
+        let local = self.local.clone();
+        let remote = self.remote.clone();
+
+        let input = |label: &'static str, field: Entity<TextBox>, width: f32| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .w(px(width))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(p.text_faint)
+                        .child(label),
+                )
+                .child(field)
+        };
+
+        let rows: Vec<AnyElement> = self
+            .forwards
+            .iter()
+            .map(|forward| {
+                let (alive, lines) = read_status(&forward.status);
+                let state = match forward.fiber.state() {
+                    State::Active => "active",
+                    State::Inactive | State::Unloading => "retired",
+                    State::Failed(_) => "failed",
+                    State::Pending | State::Loading => "starting",
+                };
+                let id = forward.id;
+                let color = if alive { p.success } else { p.text_muted };
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .mx(px(12.0))
+                    .mb(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.panel)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon(IconName::PlugZap, 12.0, color))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_family(FONT_MONO)
+                                    .text_color(p.text)
+                                    .child(format!(
+                                        "127.0.0.1:{} → {}/{}:{}",
+                                        forward.local_port,
+                                        forward.namespace,
+                                        forward.target,
+                                        forward.remote_port
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(color)
+                                    .child(format!("{state} · fiber #{}", forward.id)),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pf-stop-{id}")))
+                                    .px(px(9.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(p.danger)
+                                    .text_size(px(10.0))
+                                    .text_color(p.danger)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.danger.opacity(0.12)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.stop(id, cx);
+                                        }),
+                                    )
+                                    .child("Stop"),
+                            ),
+                    );
+                for line in lines.iter().rev() {
+                    row = row.child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_family(FONT_MONO)
+                            .text_color(p.text_faint)
+                            .child(line.clone()),
+                    );
+                }
+                row.into_any_element()
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .bg(p.bg)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(42.0))
+                    .px(px(12.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(p.border_soft)
+                    .child(icon(IconName::Plug, 14.0, p.cyan))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Port forwards"),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(badge_color.opacity(0.14))
+                            .text_size(px(10.0))
+                            .text_color(badge_color)
+                            .child(if live { "LIVE · kubectl" } else { "DEMO · disabled" }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .m(px(12.0))
+                    .p(px(10.0))
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.panel)
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(input("Namespace", namespace, 130.0))
+                            .child(input("Target", target, 230.0))
+                            .child(input("Local", local, 90.0))
+                            .child(input("Remote", remote, 90.0))
+                            .child(
+                                div()
+                                    .id("pf-start")
+                                    .flex()
+                                    .items_center()
+                                    .h(px(28.0))
+                                    .px(px(12.0))
+                                    .rounded(px(5.0))
+                                    .bg(if live { p.accent } else { p.elevated })
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.start(cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(if live { p.bg } else { p.text_faint })
+                                            .child("Start forward"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(p.text_faint)
+                            .child(
+                                "Runs `kubectl --context <active> -n <ns> port-forward <target> <local>:<remote>` on 127.0.0.1.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(p.warning)
+                            .child(
+                                "Stopping a forward ends the local proxy; bytes already proxied to the cluster are an emission and cannot be rolled back.",
+                            ),
+                    ),
+            )
+            .when_some(self.error.clone(), |el, error| {
+                el.child(
+                    div()
+                        .mx(px(12.0))
+                        .mb(px(8.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(RADIUS))
+                        .bg(p.danger.opacity(0.12))
+                        .text_size(px(10.5))
+                        .text_color(p.danger)
+                        .child(error),
+                )
+            })
+            .when(self.forwards.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .text_size(px(10.5))
+                        .text_color(p.text_faint)
+                        .child(if live {
+                            "No active forwards. Each one is a component fiber; stopping or closing this pane retires it."
+                        } else {
+                            "DEMO has no real pods: connect to a LIVE cluster to forward ports."
+                        }),
+                )
+            })
+            .children(rows)
+            .into_any_element()
+    }
+}

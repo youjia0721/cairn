@@ -1,0 +1,16 @@
+[package]
+name = "cairn-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cairn — a Kubernetes IDE built on GPUI and the context paradigm"
+
+[dependencies]
+cairn-core = { workspace = true }
+cairn-kube = { workspace = true }
+cairn-ui = { workspace = true }
+cairn-ext = { workspace = true }
+cairn-ai = { workspace = true }
+gpui-kit = "0.11"
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }

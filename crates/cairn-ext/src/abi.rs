@@ -1,0 +1,76 @@
+//! The stable ABI contract (specification §7).
+//!
+//! P1 loads components in-process through [`crate::host::Extension`]. These
+//! types fix the C representation a P2 `cdylib` / WASM loader will use, so a
+//! third-party author can write against one contract today and have the same
+//! manifest, keys and byte protocol when dynamic loading arrives.
+//!
+//! Nothing here is called yet. The point is that the boundary has a *name and a
+//! version* rather than being an implicit Rust `dyn Any` handshake.
+
+use std::ffi::c_void;
+
+use crate::host::ExtensionHandle;
+
+pub const ABI_VERSION: u32 = 1;
+pub const ENTRY_SYMBOL: &str = "cairn_extension_v1";
+
+/// Status codes. Negative values are failures; `get` returns the number of
+/// bytes written, or a negative status.
+pub const EXT_OK: i32 = 0;
+pub const EXT_ERR_ABI: i32 = -1;
+pub const EXT_ERR_DENIED: i32 = -2;
+pub const EXT_ERR_MISSING: i32 = -3;
+pub const EXT_ERR_SCHEMA: i32 = -4;
+pub const EXT_ERR_FAILED: i32 = -5;
+pub const EXT_ERR_BUFFER_TOO_SMALL: i32 = -6;
+
+/// Host-provided vtable. `host_ctx` is opaque to the component; the host owns
+/// it and guarantees it stays alive for the component's whole activation.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostVtableV1 {
+    pub abi_version: u32,
+    pub host_ctx: *const c_void,
+    /// Read `key` into `out`. Returns byte count or a negative status.
+    pub get: extern "C" fn(
+        host_ctx: *const c_void,
+        key_ptr: *const u8,
+        key_len: usize,
+        out_ptr: *mut u8,
+        out_cap: usize,
+    ) -> i32,
+    /// Emit a diagnostic line.
+    pub log: extern "C" fn(host_ctx: *const c_void, level: i32, ptr: *const u8, len: usize),
+    /// Register a resource whose inverse the host will run on unload.
+    /// Returns an opaque resource handle; `0` means registration failed.
+    pub track: extern "C" fn(
+        host_ctx: *const c_void,
+        inverse: extern "C" fn(u64),
+        token: u64,
+    ) -> u64,
+}
+
+/// What a dynamic component exports. The manifest stays a JSON file on disk,
+/// so there is no need to marshal Rust types across the boundary.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExtensionExportsV1 {
+    pub abi_version: u32,
+    /// `manifest_json` describes the desired configuration; the component
+    /// returns its opaque handle in `out_handle` and the provided bindings as
+    /// a JSON array of `{key, schema, payload}` in `out_ptr`.
+    pub on_load: extern "C" fn(
+        host: *const HostVtableV1,
+        manifest_ptr: *const u8,
+        manifest_len: usize,
+        out_handle: *mut ExtensionHandle,
+        out_ptr: *mut u8,
+        out_cap: usize,
+    ) -> i32,
+    /// The inverse of `on_load`: drop everything associated with `handle`.
+    pub on_unload: extern "C" fn(handle: ExtensionHandle),
+}
+
+/// The signature of the symbol named by [`ENTRY_SYMBOL`].
+pub type EntryPointV1 = unsafe extern "C" fn() -> *const ExtensionExportsV1;
