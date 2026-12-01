@@ -195,6 +195,9 @@ pub fn empty(icon_name: IconName, title: impl Into<SharedString>, hint: impl Int
         )
         .child(
             div()
+                // Without a width the hint is laid out on one line and gets
+                // clipped by the window edge; bound it so it wraps instead.
+                .max_w(px(430.0))
                 .text_size(px(11.5))
                 .text_color(gpui_kit::rgb(0x5d6b7c))
                 .child(hint.into()),

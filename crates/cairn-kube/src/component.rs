@@ -19,6 +19,10 @@ pub const CATALOG: Key = "catalog";
 /// Where a cluster comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClusterSource {
+    /// Nothing to connect to: the machine has no kubeconfig context and none
+    /// was named. The component fails with a reason rather than standing up a
+    /// simulated cluster, so a shipped build never shows imagined objects.
+    None,
     /// The built-in simulated cluster.
     Demo,
     /// A context from the machine's kubeconfig.
@@ -54,6 +58,7 @@ impl ClusterSource {
 
     pub fn label(&self) -> String {
         match self {
+            ClusterSource::None => "no cluster".into(),
             ClusterSource::Demo => "cairn-demo".into(),
             ClusterSource::Kubeconfig { context, .. } => context.clone(),
             ClusterSource::Url { server } => server.clone(),
@@ -154,6 +159,14 @@ pub fn cluster_component() -> Component {
                 .with::<ClusterConfig, _>(|c| c.source.clone())
                 .unwrap_or_default();
             let handle = match &source {
+                // Honest failure, not a fallback: with no context there is
+                // nothing to list, and inventing objects would make every pane
+                // below lie about a cluster that does not exist.
+                ClusterSource::None => {
+                    return Err("no Kubernetes cluster configured: add a kubeconfig context, \
+                         or pick the simulated cluster from the title bar"
+                        .into());
+                }
                 ClusterSource::Demo => {
                     let handle = mock::spawn();
                     handle.mark_connected(handle.store().list_all().len());

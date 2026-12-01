@@ -124,7 +124,56 @@ enum MenuAction {
 
 impl Cairn {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Cairn {
-        let workspace = Workspace::new();
+        // Which cluster the app opens on is decided once, before any component
+        // is loaded. `CAIRN_CONNECT` pins it when set: `auto`/`current` follows
+        // kubectl, any other value names a context. Without it the kubeconfig's
+        // current context is used, and with no context at all the app starts
+        // disconnected — a normal build must never open on simulated objects.
+        let contexts = cairn_kube::kubeconfig::discover();
+        let requested = std::env::var("CAIRN_CONNECT").ok();
+        let explicit = requested
+            .as_deref()
+            .map(str::trim)
+            .filter(|spec| !spec.is_empty());
+        let current = cairn_kube::kubeconfig::current_context_name()
+            .or_else(|| contexts.first().map(|candidate| candidate.name.clone()));
+        // `demo` is an escape hatch for screenshots and the live-demo script. It
+        // has to be spelled out: nothing reaches the simulator by accident.
+        let (source, notice) = match explicit {
+            Some(spec) if spec.eq_ignore_ascii_case("demo") => {
+                (cairn_kube::ClusterSource::Demo, None)
+            }
+            _ => {
+                let wanted = match explicit {
+                    Some(spec)
+                        if spec.eq_ignore_ascii_case("auto")
+                            || spec.eq_ignore_ascii_case("current") =>
+                    {
+                        current
+                    }
+                    Some(spec) => Some(spec.to_string()),
+                    None => current,
+                };
+                let chosen = wanted.and_then(|name| {
+                    contexts
+                        .iter()
+                        .find(|candidate| candidate.name == name)
+                        .cloned()
+                });
+                match chosen {
+                    Some(context) => (cairn_kube::ClusterSource::from_context(&context), None),
+                    None => (
+                        cairn_kube::ClusterSource::None,
+                        explicit.map(|spec| {
+                            format!(
+                                "CAIRN_CONNECT={spec}: no matching kubeconfig context; starting disconnected"
+                            )
+                        }),
+                    ),
+                }
+            }
+        };
+        let workspace = Workspace::new(source);
         let search = cx.new(|cx| TextBox::new("Search resources", cx));
         let palette_input = cx.new(|cx| TextBox::new("Type a command or resource…", cx));
 
@@ -186,52 +235,15 @@ impl Cairn {
             toast: None,
             last_version: 0,
             counter: 0,
-            contexts: cairn_kube::kubeconfig::discover(),
+            contexts,
             _ticker: ticker,
         };
         view.open(TabKind::Overview, window, cx);
-        // `CAIRN_CONNECT` pins the cluster: `auto`/`current` follows whatever
-        // kubectl would use, any other value names a context. Without it we
-        // still connect to the current context, because a shipped binary must
-        // not open on simulated data merely because no variable was exported.
-        // A machine with no kubeconfig keeps the simulator, still labelled DEMO.
-        let requested = std::env::var("CAIRN_CONNECT").ok();
-        let explicit = requested
-            .as_deref()
-            .map(str::trim)
-            .filter(|spec| !spec.is_empty());
-        let current = || {
-            cairn_kube::kubeconfig::current_context_name()
-                .or_else(|| view.contexts.first().map(|candidate| candidate.name.clone()))
-        };
-        let wanted = match explicit {
-            Some(spec) if spec.eq_ignore_ascii_case("auto") || spec.eq_ignore_ascii_case("current") => {
-                current()
-            }
-            Some(spec) => Some(spec.to_string()),
-            None => current(),
-        };
-        let found = wanted.and_then(|name| {
-            view.contexts
-                .iter()
-                .find(|candidate| candidate.name == name)
-                .cloned()
-        });
-        match found {
-            Some(context) => {
-                view.connect(cairn_kube::ClusterSource::from_context(&context), cx);
-            }
-            None => {
-                let message = match explicit {
-                    Some(spec) => format!(
-                        "CAIRN_CONNECT={spec}: no matching kubeconfig context; staying on the simulated cluster"
-                    ),
-                    None => "no kubeconfig context found; staying on the simulated cluster"
-                        .to_string(),
-                };
-                eprintln!("cairn: {message}");
-                view.toast(message, 2, cx);
-            }
+        // Only an explicit request that matched nothing needs a word: the
+        // disconnected state is already visible in the pill and the overview.
+        if let Some(message) = notice {
+            eprintln!("cairn: {message}");
+            view.toast(message, 2, cx);
         }
         if let Ok(pane) = std::env::var("CAIRN_PANE") {
             for kind in pane.split(',').filter_map(TabKind::parse) {

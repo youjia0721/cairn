@@ -260,10 +260,12 @@ pub struct Notification {
 }
 
 impl Workspace {
-    pub fn new() -> Workspace {
+    /// Build the workbench around one cluster source. Startup decides which
+    /// (see `Cairn::new`): a kubeconfig context when there is one, otherwise
+    /// `ClusterSource::None` — a normal build never opens on a simulator.
+    pub fn new(source: ClusterSource) -> Workspace {
         let runtime = Runtime::new();
         let ctx = Context::root(runtime.clone());
-        let source = ClusterSource::default_source();
         let (factories, _) = cairn_ext::default_factories();
         // The AI assistant is a first-party component: it ships a real manifest
         // and is reconciled like any extension, but its code is compiled in
@@ -311,6 +313,26 @@ impl Workspace {
         match self.loader.fiber("cluster").map(|fiber| fiber.state()) {
             Some(cairn_core::State::Failed(error)) => Some(error),
             _ => None,
+        }
+    }
+
+    /// What to say when there is no cluster handle. Two different situations
+    /// look alike from the outside and must not share one sentence: nothing is
+    /// configured at all, or a configured context could not be reached.
+    pub fn disconnected_message(&self) -> (String, String) {
+        match &self.cluster_source {
+            ClusterSource::None => (
+                "No cluster connected".to_string(),
+                "Cairn uses your kubeconfig's current context. Point it at a cluster with \
+                 `kubectl config use-context`, or pick one — including the simulated \
+                 cluster — from the menu in the title bar."
+                    .to_string(),
+            ),
+            source => (
+                format!("Cannot reach {}", source.label()),
+                self.cluster_failure()
+                    .unwrap_or_else(|| "the connection failed, and no reason was reported".into()),
+            ),
         }
     }
 

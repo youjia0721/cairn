@@ -10,7 +10,8 @@ param(
     [switch]$MaximizeAfter,
     [switch]$DpiAware,
     [string]$DebugLog = "",
-    [int]$Scroll = 0
+    [int]$Scroll = 0,
+    [string]$Connect = "demo"
 )
 
 Add-Type -AssemblyName System.Drawing
@@ -41,6 +42,15 @@ Start-Sleep -Milliseconds 500
 # is what a user gets when double-clicking the exe without any env overrides.
 if ($Maximized) { $env:CAIRN_WINDOW = "" } else { $env:CAIRN_WINDOW = $Size }
 $env:CAIRN_PANE = $Pane
+# Screenshots document the UI, not the machine: pin the simulated cluster so a
+# box with a real kubeconfig does not photograph someone's production objects.
+# Pass -Connect "" to photograph the disconnected state instead.
+if ($Connect) {
+    $env:CAIRN_CONNECT = $Connect
+} else {
+    # Empty is equivalent to unset: the app treats a blank value as "not given".
+    $env:CAIRN_CONNECT = ""
+}
 # An empty CAIRN_SELECT would match the first resource and open the detail
 # drawer in the screenshot, so use a value that deliberately matches nothing.
 $env:CAIRN_SELECT = if ($Select) { $Select } else { "__no_match__" }

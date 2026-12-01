@@ -171,16 +171,19 @@ impl Render for ResourceListView {
     fn render(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let p = palette(cx);
         let Some(cluster) = self.cluster(cx) else {
+            // A list with no cluster behind it is not an empty cluster. Reuse
+            // the overview's wording so the two screens cannot disagree.
+            let (title, hint) = self
+                .workbench
+                .upgrade()
+                .map(|wb| wb.read(cx).workspace.disconnected_message())
+                .unwrap_or_else(|| ("No cluster connected".into(), String::new()));
             return div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .p(px(24.0))
-                .child(empty(
-                    IconName::CloudOff,
-                    "No cluster connection",
-                    "The cluster component is not loaded — see the Composition pane",
-                ))
+                .child(empty(IconName::CloudOff, title, hint))
                 .into_any_element();
         };
         let store = cluster.store();

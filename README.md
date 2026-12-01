@@ -109,12 +109,14 @@ GPUI 只在关闭 `debug_assertions` 时用 Windows SDK 的 `fxc.exe` 预编译 
   一路显示到状态栏、集群胶囊和设置页。
 
 在顶栏点开**集群胶囊** → 直接选一个 context 即可连接；或 Settings → Cluster → **Connect**。
-启动时默认连接 kubeconfig 的 `current-context`（与 `kubectl` 一致）；只有机器上完全没有
-context 时才停留在模拟集群。`CAIRN_CONNECT` 用于覆盖这个默认行为，方便脚本和演示：
+启动时默认连接 kubeconfig 的 `current-context`（与 `kubectl` 一致）。机器上完全没有
+context 时**不会**加载模拟集群：应用以「未连接」状态启动，总览页说明原因，顶栏胶囊显示
+`disconnected`。`CAIRN_CONNECT` 用于覆盖这个默认行为：
 
 ```bash
 CAIRN_CONNECT=<context-name> ./dist/Cairn.exe   # 指定 context
 CAIRN_CONNECT=auto ./dist/Cairn.exe             # 用 kubeconfig 的 current-context
+CAIRN_CONNECT=demo ./dist/Cairn.exe             # 显式使用内置模拟集群
 ```
 
 Windows PowerShell：
@@ -124,8 +126,10 @@ $env:KUBECONFIG = "C:\path\to\config"; $env:CAIRN_CONNECT = "auto"; .\dist\Cairn
 ```
 
 `auto` / `current` 会读 kubeconfig 的 `current-context`（读不到时退回第一个 context）。
-指定了不存在的 context 时会提示并留在模拟集群，不会静默假装成功；机器上完全没有 context
-时同样留在模拟集群。`KUBECONFIG` 环境变量同样生效，
+指定了不存在的 context 时会提示并停在未连接状态，不会静默假装成功；也没有任何 context 时
+同样是未连接状态。模拟集群只能显式进入：`CAIRN_CONNECT=demo`，或在顶栏集群菜单里选
+`cairn-demo`（`scripts/live-demo.py` 与截图脚本走的就是这条显式路径）。`KUBECONFIG`
+环境变量同样生效，
 可以指定一份独立的 kubeconfig，不必改动 `~/.kube/config`。
 
 **API discovery**：连接后会走一遍 `/api`、`/api/v1`、`/apis` 和每个组的 preferredVersion，

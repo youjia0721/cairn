@@ -40,14 +40,14 @@ impl Render for OverviewView {
             (state.cluster(), state.workspace.namespace.clone())
         };
         let Some(cluster) = cluster else {
+            // Nothing is loaded, so nothing can be shown. Say which of the two
+            // reasons it is — never configured, or configured but unreachable —
+            // because "empty cluster" is the one reading that would be a lie.
+            let (title, hint) = wb.read(cx).workspace.disconnected_message();
             return div()
                 .flex()
                 .flex_1()
-                .child(empty(
-                    IconName::CloudOff,
-                    "No cluster connection",
-                    "Enable the cluster component from the Composition pane",
-                ))
+                .child(empty(IconName::CloudOff, title, hint))
                 .into_any_element();
         };
         let store = cluster.store();
