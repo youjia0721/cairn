@@ -411,11 +411,17 @@ Screenshots: [Extensions panel](docs/screens/extensions.png) (both active),
 [after disabling the provider](docs/screens/extensions-cascade.png) (the dependent goes
 `pending`, fibers 7→6, no restart).
 
-This is **P1** in the specification: components are registered in-process and fully
-trusted; no external dll/WASM is loaded, nothing is sandboxed, and third parties cannot
-bring their own GPUI interface (they can only reference a host-compiled generic renderer
-such as `cairn.chat`). The P2 C ABI (`abi.rs`) is already fixed, so P2 replaces the loader
-only — manifest and lifecycle contracts stay as they are.
+Native components are loadable now (**P2 loader**): a manifest with `module` names a
+`.dll` beside it, the host resolves the file inside the component's own directory, calls
+its `cairn_extension_v1` export, and on unload runs the component's inverses, then
+`on_unload`, then `FreeLibrary` — the same load-effect/unload-inverse shape the core uses
+for everything else. `cargo build -p cairn-ext-sample` produces a working example, and
+`crates/cairn-ext/tests/native_loader.rs` asserts that the module really leaves the
+process afterwards. Two limits are real and stated wherever they matter: native code
+still runs **in-process with the host's trust** — there is no sandbox, and only a process
+boundary would give one — and `.wasm` manifests are rejected with an explicit error in
+this build. Third parties still cannot bring their own GPUI interface; they can only
+reference a host-compiled renderer such as `cairn.chat`.
 
 ## AI assistant (BYOK)
 
@@ -483,9 +489,10 @@ Not implemented, stated honestly:
   the local `kubectl` / `helm` CLIs. They are genuinely functional and fail honestly when
   the CLI is missing, but Cairn implements neither SPDY multiplexing nor Helm's chart
   rendering and three-way merge. Both are disabled on DEMO rather than simulated.
-- **External code loading and sandboxing**: components are in-process and fully trusted
-  (P1). Publishing to developers who do not rebuild the host needs the P2 `cdylib` / WASM
-  loader and an execution boundary; the ABI exists, the loader does not.
+- **Sandboxing**: native components load and unload for real (P2 loader), but they run
+  in-process with the host's trust. `.wasm` manifests are rejected rather than faked; an
+  execution boundary needs wasmtime or a separate process, neither of which is here.
+  There is also no signature verification yet: the loader opens what the manifest names.
 - **Third-party custom interfaces**: components provide capabilities and data; the host
   renders the UI. Contributing a new GPUI view needs a declarative renderer or a
   controlled view-factory registration.

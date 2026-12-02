@@ -13,7 +13,8 @@ use cairn_core::{Component, ConfigValue};
 
 use crate::bridge::bridge_component;
 use crate::host::ExtensionRef;
-use crate::manifest::ExtensionManifest;
+use crate::manifest::{ExtensionManifest, ModuleKind};
+use crate::native::NativeExtension;
 use crate::sample;
 
 pub struct ExtensionSpec {
@@ -86,8 +87,10 @@ impl ExtensionSet {
         }
     }
 
-    /// Read every `*.json` manifest in `dir`, validate it and pair it with the
-    /// factory named by `entry`. Bad manifests are reported, never fatal.
+    /// Read every manifest under `dir` — either a flat `*.json` file (P1
+    /// layout) or a component directory `name/manifest.json` (P2 layout) —
+    /// validate it and pair it with an implementation. Bad manifests are
+    /// reported, never fatal.
     pub fn from_dir(dir: &Path, factories: &HashMap<String, ExtensionRef>) -> ExtensionSet {
         ExtensionSet::from_dir_filtered(dir, factories, &HashSet::new())
     }
@@ -106,19 +109,13 @@ impl ExtensionSet {
             ..ScanReport::default()
         };
         let mut specs = Vec::new();
-        let mut paths: Vec<PathBuf> = match fs::read_dir(dir) {
-            Ok(entries) => entries
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
-                .collect(),
+        let paths = match manifest_paths(dir) {
+            Ok(paths) => paths,
             Err(error) => {
-                report
-                    .errors
-                    .push(format!("{}: cannot read directory: {error}", dir.display()));
-                Vec::new()
+                report.errors.push(error);
+                return ExtensionSet { specs, report };
             }
         };
-        paths.sort();
         for path in paths {
             let text = match fs::read_to_string(&path) {
                 Ok(text) => text,
@@ -138,16 +135,39 @@ impl ExtensionSet {
                 report.loaded.push(manifest.name.clone());
                 continue;
             }
-            let id = manifest.entry_id().to_string();
-            let Some(factory) = factories.get(&id) else {
-                report.errors.push(format!(
-                    "{}: no component registered for entry `{id}`",
-                    path.display()
-                ));
-                continue;
+            let implementation = match manifest.module_kind() {
+                ModuleKind::InProcess => {
+                    let id = manifest.entry_id().to_string();
+                    match factories.get(&id) {
+                        Some(factory) => Ok(factory.clone()),
+                        None => Err(format!(
+                            "{}: no component registered for entry `{id}`",
+                            path.display()
+                        )),
+                    }
+                }
+                kind => {
+                    // Dynamic modules resolve relative to the manifest itself,
+                    // never relative to the working directory.
+                    let base = path.parent().unwrap_or(dir);
+                    let opened = match kind {
+                        ModuleKind::Native => NativeExtension::open(manifest.clone(), base),
+                        ModuleKind::Wasm => Err(crate::host::ExtError::Failed(format!(
+                            "{}: WASM is not loadable in this build",
+                            manifest.name
+                        ))),
+                        ModuleKind::InProcess => unreachable!(),
+                    };
+                    opened.map_err(|error| format!("{}: {error}", path.display()))
+                }
             };
-            report.loaded.push(manifest.name.clone());
-            specs.push(ExtensionSpec::new(manifest, factory.clone()));
+            match implementation {
+                Ok(component) => {
+                    report.loaded.push(manifest.name.clone());
+                    specs.push(ExtensionSpec::new(manifest, component));
+                }
+                Err(error) => report.errors.push(error),
+            }
         }
         ExtensionSet { specs, report }
     }
@@ -282,14 +302,29 @@ impl ExtensionSet {
 }
 
 fn has_manifest(dir: &Path) -> bool {
-    fs::read_dir(dir)
-        .ok()
-        .is_some_and(|mut entries| {
-            entries.any(|e| {
-                e.ok()
-                    .is_some_and(|e| e.path().extension().is_some_and(|ext| ext == "json"))
-            })
-        })
+    manifest_paths(dir)
+        .is_ok_and(|paths| !paths.is_empty())
+}
+
+/// Every manifest in `dir`, sorted for deterministic reconciliation: flat
+/// `*.json` files (P1) plus one level of `name/manifest.json` directories (P2).
+fn manifest_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|error| format!("{}: cannot read directory: {error}", dir.display()))?;
+    let mut paths = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        } else if path.is_dir() {
+            let nested = path.join("manifest.json");
+            if nested.is_file() {
+                paths.push(nested);
+            }
+        }
+    }
+    paths.sort();
+    Ok(paths)
 }
 
 /// Convenience for the application: the bundled example factories.

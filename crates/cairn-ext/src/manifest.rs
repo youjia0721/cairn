@@ -47,6 +47,17 @@ impl PanelSpec {
     }
 }
 
+/// Where the implementation of a component lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleKind {
+    /// Compiled into the host and found by `entry` in the factory registry.
+    InProcess,
+    /// A native shared library exporting [`crate::abi::ENTRY_SYMBOL`].
+    Native,
+    /// A WebAssembly module exporting the same symbol.
+    Wasm,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExtensionManifest {
     /// Namespaced identity, e.g. `acme.hello`.
@@ -73,6 +84,15 @@ pub struct ExtensionManifest {
     /// Factory/symbol id used by the registry to find the implementation.
     #[serde(default)]
     pub entry: String,
+    /// Path to a dynamic module, relative to the manifest's directory.
+    ///
+    /// Empty means the implementation is linked into the host and found by
+    /// `entry`. A non-empty value makes the loader open the file instead, and
+    /// `entry` must then stay empty: a manifest names exactly one source of
+    /// implementation, never two. Absolute paths and `..` are rejected, so a
+    /// component can only ship code inside its own directory.
+    #[serde(default)]
+    pub module: String,
     /// Administratively off. Reconciles through `Entry::disabled`.
     #[serde(default)]
     pub disabled: bool,
@@ -91,6 +111,69 @@ impl ExtensionManifest {
             &self.name
         } else {
             &self.entry
+        }
+    }
+
+    /// Which loader owns this component. Derived from `module`, so the two can
+    /// never disagree.
+    pub fn module_kind(&self) -> ModuleKind {
+        if self.module.is_empty() {
+            return ModuleKind::InProcess;
+        }
+        if self
+            .module
+            .rsplit('.')
+            .next()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))
+        {
+            ModuleKind::Wasm
+        } else {
+            ModuleKind::Native
+        }
+    }
+
+    /// A module path is a *relative* path inside the component's own directory.
+    /// Rejecting absolute paths, drive letters and `..` at load time is the
+    /// cheapest possible containment: whatever the component does at runtime,
+    /// the host never opens a file the manifest did not ship.
+    fn validate_module(&self) -> Result<(), String> {
+        if self.module.is_empty() {
+            return Ok(());
+        }
+        if !self.entry.is_empty() {
+            return Err(format!(
+                "{}: set either `module` or `entry`, not both — one manifest, one implementation",
+                self.name
+            ));
+        }
+        if self.module.contains(':')
+            || self.module.starts_with('/')
+            || self.module.starts_with('\\')
+            || std::path::Path::new(&self.module).is_absolute()
+        {
+            return Err(format!(
+                "{}: module `{}` must be a relative path inside the component directory",
+                self.name, self.module
+            ));
+        }
+        for part in self.module.split(['/', '\\']) {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(format!(
+                    "{}: module `{}` contains an empty, `.` or `..` segment",
+                    self.name, self.module
+                ));
+            }
+        }
+        let extension = std::path::Path::new(&self.module)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        match extension.as_deref() {
+            Some("dll") | Some("wasm") => Ok(()),
+            _ => Err(format!(
+                "{}: module `{}` must end in .dll or .wasm",
+                self.name, self.module
+            )),
         }
     }
 
@@ -174,6 +257,7 @@ impl ExtensionManifest {
                 return Err("external_effects must not contain empty entries".into());
             }
         }
+        self.validate_module()?;
         Ok(())
     }
 
@@ -240,8 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_and_validates_panels() {
-        let with_panel = VALID.replace(
+    fn accepts_and_validates_panels() {        let with_panel = VALID.replace(
             "\"injects\"",
             "\"panels\": [{\"id\": \"assistant\", \"title\": \"AI Assistant\", \"icon\": \"bot\", \"renderer\": \"cairn.chat\"}],\n        \"injects\"",
         );
@@ -257,5 +340,55 @@ mod tests {
 
         let bad_renderer = with_panel.replace("cairn.chat", "Cairn Chat");
         assert!(ExtensionManifest::parse(&bad_renderer).is_err());
+    }
+
+    const DYNAMIC: &str = r#"{
+        "name": "acme.native",
+        "version": "1.0.0",
+        "module": "module.dll",
+        "provides": [{"key": "acme.native/greeting@1", "schema": "acme.native/greeting.v1"}]
+    }"#;
+
+    #[test]
+    fn a_module_manifest_picks_its_loader() {
+        let manifest = ExtensionManifest::parse(DYNAMIC).unwrap();
+        assert_eq!(manifest.module_kind(), ModuleKind::Native);
+        assert_eq!(manifest.entry_id(), "acme.native");
+
+        let wasm = DYNAMIC.replace("module.dll", "bin/module.wasm");
+        let manifest = ExtensionManifest::parse(&wasm).unwrap();
+        assert_eq!(manifest.module_kind(), ModuleKind::Wasm);
+
+        let in_process = ExtensionManifest::parse(VALID).unwrap();
+        assert_eq!(in_process.module_kind(), ModuleKind::InProcess);
+    }
+
+    #[test]
+    fn a_module_path_may_not_escape_its_directory() {
+        for bad in [
+            "C:\\windows\\system32\\evil.dll",
+            "/etc/libevil.dll",
+            "..\\evil.dll",
+            "bin/../../evil.dll",
+            "module.exe",
+            "",
+        ] {
+            if bad.is_empty() {
+                // Empty is the in-process case, not an error.
+                assert!(ExtensionManifest::parse(&DYNAMIC.replace("module.dll", "")).is_ok());
+                continue;
+            }
+            let json = DYNAMIC.replace("module.dll", &bad.replace('\\', "\\\\"));
+            assert!(
+                ExtensionManifest::parse(&json).is_err(),
+                "module path `{bad}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn module_and_entry_are_mutually_exclusive() {
+        let both = DYNAMIC.replace("\"module\": \"module.dll\",", "\"module\": \"module.dll\", \"entry\": \"acme.native\",");
+        assert!(ExtensionManifest::parse(&both).is_err());
     }
 }

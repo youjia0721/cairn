@@ -764,6 +764,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-ext-sample"
+version = "0.1.1"
+dependencies = [
+ "cairn-core",
+ "cairn-ext",
+ "serde_json",
+]
+
+[[package]]
 name = "cairn-kube"
 version = "0.1.1"
 dependencies = [

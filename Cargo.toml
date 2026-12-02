@@ -5,6 +5,7 @@ members = [
     "crates/cairn-kube",
     "crates/cairn-ui",
     "crates/cairn-ext",
+    "crates/cairn-ext-sample",
     "crates/cairn-ai",
     "crates/cairn-app",
 ]

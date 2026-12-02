@@ -1,0 +1,19 @@
+{
+  "name": "acme.native",
+  "version": "1.0.0",
+  "description": "Example native component: reads the host cluster snapshot through the v1 ABI.",
+  "module": "cairn_ext_sample.dll",
+  "injects": [
+    {
+      "key": "cairn.host/cluster-snapshot@1",
+      "schema": "cairn.host/cluster-snapshot.v1"
+    }
+  ],
+  "provides": [
+    {
+      "key": "acme.native/greeting@1",
+      "schema": "acme.native/greeting.v1"
+    }
+  ],
+  "capabilities": ["cluster.read"]
+}

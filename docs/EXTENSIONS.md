@@ -174,9 +174,12 @@ BYOK 能力和「模型请求不可撤回」的 external effect，代码仍是�
 - `capabilities` 与 `external_effects` 供加载时审查。对外部系统的写操作属于 §6.1 的
   **emission**，运行库不追踪、不撤回。若组件需要恢复语义，必须自己声明并提供
   **补偿动作**（compensation），按 LIFO 参与卸载。
-- **P1 的组件是完全受信任的进程内代码。** 一次 panic 或 UB 可以毁掉整个 IDE，
-  语言级能力检查挡不住恶意代码（§6.3 原文）。生产开放生态必须进入 P2 的
-  WASM / 独立进程沙箱，届时桥接层仍是普通 fiber，只是多了执行边界。
+- **Every component in this build runs in-process with full trust**, whether it is a
+  host-compiled factory or a native module opened by the P2 loader. A panic or UB in
+  any of them can take the IDE down, and the language-level capability check does not
+  stop malicious code (paper §6.3). A production open ecosystem needs the WASM runtime
+  or a separate process; the bridge stays an ordinary fiber either way, it merely gains
+  an execution boundary.
 
 ## 7. 依赖与组合
 
@@ -188,39 +191,81 @@ BYOK 能力和「模型请求不可撤回」的 external effect，代码仍是�
 - 声明式配置由 `Loader::render` 协调，`Loader::hot_swap` 提供事务性热替换：
   新版本加载失败会回滚到运行中的旧配置，不会停在半替换状态（算法 10 的进程内版本）。
 
-## 8. ABI 与分期
+## 8. ABI and loaders
 
-| | P1（当前） | P2（规划） |
-|---|---|---|
-| 代码形态 | 进程内 `Extension` trait，宿主静态注册工厂 | `cdylib` 或 WASM 模块 |
-| 装载 | 注册表按 `entry` 查找 | `LoadLibrary`/`dlopen` 或 wasmtime instantiate |
-| 卸载 | 调用 `on_unload` | `FreeLibrary` / drop instance，同样登记为 `ctx.effect` 的逆操作 |
-| 契约 | 本文档全部内容不变 | 不变；只换加载器 |
+| | P1 in-process | P2 native (this build) | P2 WASM (not in this build) |
+|---|---|---|---|
+| Code form | `Extension` trait, factory registered at compile time | `cdylib` exporting `cairn_extension_v1` | WASM module with the same exports |
+| Load | registry lookup by `entry` | `LoadLibraryExW` + `GetProcAddress` | wasmtime instantiate |
+| Unload | `on_unload` | inverses, then `on_unload`, then `FreeLibrary` | drop instance |
+| Contract | everything in this document | unchanged | unchanged |
 
-`abi.rs` 固定了 `HostVtableV1`、`ExtensionExportsV1`、`ABI_VERSION = 1`、
-入口符号 `cairn_extension_v1` 和错误码。P1 不调用它们，但外部作者现在就能按这个
-C 表示设计模块，不必等 P2 落地。§6.4 明确把原生代码的动态链接/卸载、WASM instance
-的释放都视为「装载是上下文上的一次效应，逆操作撤销模块引入的注册」——与现有
-`ctx.effect` 语义一致。
+`abi.rs` fixes `HostVtableV1`, `ExtensionExportsV1`, `ABI_VERSION = 1`, the entry
+symbol `cairn_extension_v1` and the status codes. The native loader in
+`crates/cairn-ext/src/native.rs` is their first real caller, which turned four
+previously implicit rules into explicit ones:
 
-## 9. 分发布局
+- **Size query.** `get` and `on_load` are called with `out_cap == 0` first. The
+  callee returns the number of bytes it needs and must write nothing and perform
+  no observable side effect. The host then calls again with exactly that
+  capacity; a second short buffer is an error, not a retry loop.
+- **Borrowed inputs.** `manifest_ptr` and key pointers are valid for the
+  duration of the call only, and are not NUL terminated. Copy what you keep.
+- **Inverses before unload.** Every callback registered through `track` runs,
+  newest first, before `on_unload`, and the library is unloaded only after
+  `on_unload` returns — so a callback never points into unmapped memory.
+- **No unwinding.** A panic must be caught inside the module. Unwinding across
+  `extern "C"` is undefined behaviour; Rust aborts instead.
+
+A working component lives in `crates/cairn-ext-sample`. Build it with
+`cargo build -p cairn-ext-sample`, then place the resulting DLL next to a
+manifest that names it:
+
+```json
+{
+  "name": "acme.native",
+  "version": "1.0.0",
+  "module": "cairn_ext_sample.dll",
+  "injects": [{"key": "cairn.host/cluster-snapshot@1", "schema": "cairn.host/cluster-snapshot.v1"}],
+  "provides": [{"key": "acme.native/greeting@1", "schema": "acme.native/greeting.v1"}]
+}
+```
+
+## 9. Layout
 
 ```
 Cairn.exe
 extensions/
-  acme.hello.json
-  acme.report.json
+  acme.hello.json          # P1: host-compiled factory named by `entry`
+  acme.native/             # P2: one directory per dynamic component
+    manifest.json          #     `module` names a file next to this manifest
+    module.dll
 ```
 
-启动顺序：可执行文件同级的 `extensions/` → 当前工作目录的 `extensions/`。
-两者都没有 manifest 时，回退到内置的示例组件，保证新装也能看到机制。
-目录里的文件按文件名排序，坏 manifest 只记错误、不影响其他组件。
-P2 会在 manifest 增加 `module` 字段指向 `.dll` / `.wasm` 并校验签名。
+Startup order: `extensions/` next to the executable, then `extensions/` in the
+working directory. If neither has a manifest, the bundled examples are used so
+a fresh checkout still shows the mechanism. Manifests are sorted by path; a bad
+one is reported and skipped without affecting the rest.
+
+`module` is a relative path inside the component's own directory. Absolute
+paths, drive letters, `..` segments and symlinks that resolve outside the
+directory are rejected at load time, before any code runs. The extension of the
+file selects the loader: `.dll` native, `.wasm` rejected with an explicit error
+in this build. A manifest sets either `module` or `entry`, never both.
+
+Signature verification is **not implemented**. The loader opens whatever the
+manifest names; there is no publisher identity and no allow list yet.
 
 ## 10. 不保证什么（必读）
 
-1. **不提供第三方代码动态加载**（P1）。要发布给不重编译宿主的外部开发者，需要 P2。
-2. **不沙箱**。进程内组件完全受信任（§6.3）。
+1. **Dynamic loading is native-only.** A `.wasm` manifest is rejected with an
+   explicit error; there is no wasmtime build here. WASM is the intended answer
+   for cross-language components and for an actual execution boundary.
+2. **No sandbox.** A native module runs in-process with the host's own trust
+   (paper §6.3). The ABI decides what the host *hands over*; it cannot stop
+   arbitrary machine code from opening a file or a socket. Real containment
+   needs a process boundary, which does not exist yet. Do not describe the
+   native loader as isolation.
 3. **不验证逆操作正确性**（§5.1.1），也不撤回已经发出的外部副作用（§6.1）。
 4. **不解决语义级接口兼容**（§6.6 明确列为开放问题），只做命名空间 + major + schema 检查。
 5. **不提供第三方自定义 GPUI 界面**。P1 只能通过 `panels.renderer` 引用宿主已编译的

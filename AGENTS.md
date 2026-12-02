@@ -186,9 +186,16 @@ correct.
 - `crates/cairn-kube/src/api.rs` 的动态 CRD 注册表是**进程全局**的，不是上下文绑定。
   这是现有代码的历史事实，测试必须放在独立二进制或合并测试以避免并行互相清空。
   新代码不得新增此类全局可变状态；改动此模块时须评估迁移到上下文绑定的方案。
-- 第三方组件当前处于 **P1**：进程内注册、完全受信任，不加载 dll/WASM、不沙箱、
-  不支持第三方自定义 GPUI 视图。这是工程阶段限制，不是设计目标的改变；
-  P2 换加载器时 manifest / 值协议 / 生命周期契约必须保持不变。
+- Third-party components now come in two shapes: in-process factories (P1) and native
+  `cdylib` modules opened by the P2 loader (`crates/cairn-ext/src/native.rs`). A native
+  module is **still in-process and fully trusted**: no sandbox, no signature
+  verification, and `.wasm` manifests are rejected with an explicit error rather than
+  accepted and ignored. Only a process boundary would provide isolation; do not describe
+  the native loader as one. The manifest, value protocol and lifecycle contract are
+  identical across both loaders — a loader change that would require altering them is a
+  design error, not a shortcut.
+- Third-party custom GPUI views remain impossible: `panels.renderer` may only name a
+  renderer compiled into the host. The declarative view protocol is not implemented.
 - `Loader::hot_swap` 目前只有 `cairn-core/tests/composability.rs` 与 `cairn-ext` 测试调用，
   尚未接入 UI 入口。
 - AI 助手（`cairn-ai`）是**第一方 P1 组件**：它有自己的 manifest、走 `Loader::render`、

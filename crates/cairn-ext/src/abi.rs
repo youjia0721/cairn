@@ -5,8 +5,31 @@
 //! third-party author can write against one contract today and have the same
 //! manifest, keys and byte protocol when dynamic loading arrives.
 //!
-//! Nothing here is called yet. The point is that the boundary has a *name and a
-//! version* rather than being an implicit Rust `dyn Any` handshake.
+//! The native loader in [`crate::native`] is the first real caller; the rules
+//! it relies on are written down here because they are part of the contract,
+//! not implementation details:
+//!
+//! * **Size query.** Both buffer-taking calls (`get`, `on_load`) are called
+//!   first with `out_cap == 0`. The callee must answer with the number of bytes
+//!   it needs and must not write anything or perform side effects. The host
+//!   then allocates exactly that much and calls again. A call with a non-zero
+//!   capacity that is still too small returns [`EXT_ERR_BUFFER_TOO_SMALL`].
+//! * **Borrowed inputs only.** `manifest_ptr` and the key pointer are valid for
+//!   the duration of the call, are not NUL terminated, and must be copied if
+//!   retained.
+//! * **Vtable lifetime.** `HostVtableV1` and its `host_ctx` are valid only for
+//!   the duration of `on_load`. A component that needs a value later must have
+//!   copied it during the call.
+//! * **Inverses before unload.** Every callback registered through `track` is
+//!   invoked, in reverse order, before the host calls `on_unload`, and the
+//!   library stays loaded until `on_unload` returns. The inverse's function
+//!   pointer is therefore always valid when it runs.
+//! * **No unwinding.** A panic must not cross the boundary; the module catches
+//!   its own panics. Unwinding out of an `extern "C"` function is undefined
+//!   behaviour.
+//!
+//! Nothing in this module allocates or owns memory: the host owns every buffer,
+//! and the component owns everything it puts inside them.
 
 use std::ffi::c_void;
 
@@ -32,7 +55,9 @@ pub const EXT_ERR_BUFFER_TOO_SMALL: i32 = -6;
 pub struct HostVtableV1 {
     pub abi_version: u32,
     pub host_ctx: *const c_void,
-    /// Read `key` into `out`. Returns byte count or a negative status.
+    /// Read `key` into `out`. With `out_cap == 0` this is a size query: return
+    /// the number of bytes required and write nothing. Otherwise return the
+    /// number of bytes written, or a negative status.
     pub get: extern "C" fn(
         host_ctx: *const c_void,
         key_ptr: *const u8,
@@ -60,6 +85,10 @@ pub struct ExtensionExportsV1 {
     /// `manifest_json` describes the desired configuration; the component
     /// returns its opaque handle in `out_handle` and the provided bindings as
     /// a JSON array of `{key, schema, payload}` in `out_ptr`.
+    ///
+    /// With `out_cap == 0` this is a size query: set `out_handle`, return the
+    /// required byte count, write nothing and perform no side effects. The host
+    /// calls again with a buffer of exactly that size.
     pub on_load: extern "C" fn(
         host: *const HostVtableV1,
         manifest_ptr: *const u8,

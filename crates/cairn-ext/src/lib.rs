@@ -21,16 +21,19 @@
 //!
 //! ## What this crate deliberately does not do
 //!
-//! It does not load code dynamically. P1 uses an in-process factory registry;
-//! [`abi`] fixes the C ABI that a P2 `cdylib` / WASM loader will speak, so the
-//! manifest and value protocol below stay valid when the loader changes. Nor
-//! does it sandbox: an in-process component is fully trusted (paper §6.3).
+//! It does not sandbox. An in-process component — linked into the host or
+//! opened as a `.dll` by [`native`] — is fully trusted (paper §6.3). The ABI
+//! mediates what the *host* hands over; it cannot constrain what machine code
+//! does on its own. Real containment needs a process boundary or a WASM
+//! runtime, and neither exists in this build. WASM manifests are rejected with
+//! an explicit error rather than silently skipped.
 
 pub mod abi;
 pub mod bridge;
 pub mod host;
 pub mod keys;
 pub mod manifest;
+pub mod native;
 pub mod registry;
 pub mod sample;
 pub mod value;
@@ -38,6 +41,7 @@ pub mod value;
 pub use bridge::bridge_component;
 pub use host::{ExtError, Extension, ExtensionHandle, HostApi, LoadOutcome, Provided};
 pub use keys::{HOST_SNAPSHOT_KEY, HOST_SNAPSHOT_SCHEMA, intern_key, validate_key};
-pub use manifest::{ExtensionManifest, KeySpec, PanelSpec};
+pub use manifest::{ExtensionManifest, KeySpec, ModuleKind, PanelSpec};
+pub use native::NativeExtension;
 pub use registry::{ExtensionSet, ExtensionSpec, PanelEntry, ScanReport, default_factories};
 pub use value::{ExtValue, HostBinding};

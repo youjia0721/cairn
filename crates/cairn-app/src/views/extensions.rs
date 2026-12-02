@@ -6,7 +6,8 @@
 //! the rest.
 
 use cairn_core::Context as CoreContext;
-use cairn_ui::theme::{FONT_MONO, palette};
+use cairn_ext::{ExtensionManifest, ModuleKind};
+use cairn_ui::theme::{FONT_MONO, Palette, palette};
 use cairn_ui::widget::{badge, dot, icon};
 use gpui_kit::assets::IconName;
 use gpui_kit::{
@@ -14,6 +15,20 @@ use gpui_kit::{
 };
 
 use crate::app::Cairn;
+
+/// How this component reaches the process: a host-compiled factory, a native
+/// library, or a WASM module.
+///
+/// Native code carries the host's own trust level, so the badge says `native`
+/// rather than implying isolation that does not exist.
+fn loader_badge(manifest: &ExtensionManifest, p: &Palette) -> AnyElement {
+    let (text, color) = match manifest.module_kind() {
+        ModuleKind::InProcess => ("in-process".to_string(), p.text_faint),
+        ModuleKind::Native => (format!("native · {}", manifest.module), p.warning),
+        ModuleKind::Wasm => (format!("wasm · {}", manifest.module), p.info),
+    };
+    badge(text, color, Some(p.elevated)).into_any_element()
+}
 
 pub struct ExtensionsView {
     workbench: WeakEntity<Cairn>,
@@ -149,6 +164,7 @@ impl Render for ExtensionsView {
                                 p.text_muted,
                                 None,
                             ))
+                            .child(loader_badge(manifest, &p))
                             .child(badge(status, color, None))
                             .child(div().flex_1())
                             .child(toggle),
@@ -228,6 +244,14 @@ impl Render for ExtensionsView {
                     .text_color(p.text_faint)
                     .child(
                         "Spec: docs/EXTENSIONS.md · disable a provider and watch its dependents deactivate in Composition",
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.text_faint)
+                    .child(
+                        "Native modules run in-process with the host's own trust; there is no sandbox yet, and WASM is rejected in this build.",
                     ),
             )
             .children(report.errors.iter().take(3).map(|error| {

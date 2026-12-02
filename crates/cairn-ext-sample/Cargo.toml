@@ -1,0 +1,21 @@
+[package]
+name = "cairn-ext-sample"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Example native component for Cairn: a cdylib exporting the v1 ABI"
+
+[lib]
+# `rlib` as well as `cdylib` so this package can carry an integration test that
+# loads its own artifact. Cargo builds every lib crate-type for the package, so
+# `cargo test -p cairn-ext-sample` (and `--workspace`) always produces the DLL
+# before the test runs.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cairn-ext = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+cairn-core = { workspace = true }
+serde_json = { workspace = true }
