@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod composition;
 pub mod create;
+pub mod declarative;
 pub mod detail;
 pub mod exec;
 pub mod extensions;
@@ -83,6 +84,18 @@ pub fn create(
             // extension that declares `cairn.chat` gets this surface.
             "cairn.chat" => cx
                 .new(|cx| assistant::AssistantView::new(workbench, core, cx))
+                .into(),
+            // `cairn.view` is the host's declarative interpreter: one surface
+            // for every component that describes its panel as data.
+            "cairn.view" => cx
+                .new(|cx| {
+                    declarative::DeclarativeView::new(
+                        workbench,
+                        core,
+                        extension.clone(),
+                        panel.clone(),
+                    )
+                })
                 .into(),
             other => cx
                 .new(|cx| {

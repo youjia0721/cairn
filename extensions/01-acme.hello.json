@@ -1,12 +1,16 @@
 {
   "name": "acme.hello",
   "version": "1.0.0",
-  "description": "Example third-party component: reads the host's cluster snapshot and publishes a greeting.",
+  "description": "Example third-party component: reads the host's cluster snapshot, publishes a greeting and a declarative panel.",
   "provides": [
-    { "key": "acme.hello/greeting@1", "schema": "acme.hello/greeting.v1" }
+    { "key": "acme.hello/greeting@1", "schema": "acme.hello/greeting.v1" },
+    { "key": "acme.hello/board@1", "schema": "cairn.view/panel.v1" }
   ],
   "injects": [
     { "key": "cairn.host/cluster-snapshot@1", "schema": "cairn.host/cluster-snapshot.v1" }
+  ],
+  "panels": [
+    { "id": "board", "title": "Component status", "icon": "blocks", "view": "acme.hello/board@1" }
   ],
   "capabilities": ["cluster.read"],
   "external_effects": [],

@@ -15,19 +15,30 @@ use crate::bridge::bridge_component;
 use crate::host::ExtensionRef;
 use crate::manifest::{ExtensionManifest, ModuleKind};
 use crate::native::NativeExtension;
+use crate::trust::TrustPolicy;
 use crate::sample;
+use crate::wasm::WasmExtension;
 
 pub struct ExtensionSpec {
     pub manifest: ExtensionManifest,
     /// Cached so repeated reconciliation keeps the same component identity.
     pub component: Component,
     pub enabled: bool,
+    /// How the loader authenticated the code, as a short label for the panel.
+    /// `None` for host-compiled components, which have no file to sign.
+    pub trust: Option<String>,
 }
 
 impl ExtensionSpec {
     pub fn new(manifest: ExtensionManifest, ext: ExtensionRef) -> ExtensionSpec {
+        let trust = ext.trust().map(|verdict| verdict.label());
         let component = bridge_component(ext, &manifest);
-        ExtensionSpec::from_parts(manifest, component, true)
+        ExtensionSpec {
+            enabled: !manifest.disabled,
+            manifest,
+            component,
+            trust,
+        }
     }
 
     /// Used by first-party components that follow the manifest but are compiled
@@ -42,6 +53,7 @@ impl ExtensionSpec {
             enabled: enabled && !manifest.disabled,
             manifest,
             component,
+            trust: None,
         }
     }
 
@@ -108,6 +120,16 @@ impl ExtensionSet {
             directory: Some(dir.to_path_buf()),
             ..ScanReport::default()
         };
+        // The policy belongs to the directory, like the manifests it governs.
+        // A malformed trust.json is reported and the strict policy is used, so
+        // a typo can only make loading more restrictive, never less.
+        let policy = match TrustPolicy::load(dir) {
+            Ok(policy) => policy,
+            Err(error) => {
+                report.errors.push(error);
+                TrustPolicy::strict()
+            }
+        };
         let mut specs = Vec::new();
         let paths = match manifest_paths(dir) {
             Ok(paths) => paths,
@@ -151,11 +173,10 @@ impl ExtensionSet {
                     // never relative to the working directory.
                     let base = path.parent().unwrap_or(dir);
                     let opened = match kind {
-                        ModuleKind::Native => NativeExtension::open(manifest.clone(), base),
-                        ModuleKind::Wasm => Err(crate::host::ExtError::Failed(format!(
-                            "{}: WASM is not loadable in this build",
-                            manifest.name
-                        ))),
+                        ModuleKind::Native => {
+                            NativeExtension::open(manifest.clone(), base, &policy)
+                        }
+                        ModuleKind::Wasm => WasmExtension::open(manifest.clone(), base, &policy),
                         ModuleKind::InProcess => unreachable!(),
                     };
                     opened.map_err(|error| format!("{}: {error}", path.display()))
@@ -307,13 +328,20 @@ fn has_manifest(dir: &Path) -> bool {
 }
 
 /// Every manifest in `dir`, sorted for deterministic reconciliation: flat
-/// `*.json` files (P1) plus one level of `name/manifest.json` directories (P2).
+/// `*.json` files plus one level of `name/manifest.json` directories.
+/// `trust.json` is excluded — it is the policy that governs these manifests.
 fn manifest_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = fs::read_dir(dir)
         .map_err(|error| format!("{}: cannot read directory: {error}", dir.display()))?;
     let mut paths = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
+        // `trust.json` sits in the same directory and is a policy, not a
+        // component. Reading it as a manifest would report a broken extension
+        // on every scan of a directory that has a policy.
+        if path.file_name().is_some_and(|name| name == "trust.json") {
+            continue;
+        }
         if path.extension().is_some_and(|ext| ext == "json") {
             paths.push(path);
         } else if path.is_dir() {

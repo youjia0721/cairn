@@ -346,14 +346,40 @@ Cairn 允许外部开发者按 [docs/EXTENSIONS.md](docs/EXTENSIONS.md) 接入�
 [停用 provider 之后](docs/screens/extensions-cascade.png)（依赖者转为 `pending`、
 fiber 数 7→6，进程未重启）。
 
-原生组件现在可以真正加载了（**P2 加载器**）：manifest 里的 `module` 指向同目录下的
-`.dll`，宿主在组件自己的目录内解析该文件，调用它的 `cairn_extension_v1` 导出；卸载时
-先跑组件登记的逆操作，再 `on_unload`，最后 `FreeLibrary`——与核心处理其他一切东西的
-「装载是效应、卸载是逆操作」形状一致。`cargo build -p cairn-ext-sample` 会产出一个可用的
-示例，`crates/cairn-ext/tests/native_loader.rs` 断言模块确实离开了进程。两条边界如实说明：
-原生代码仍**在进程内、拥有宿主同等信任**——没有沙箱，只有进程边界才能提供；`.wasm`
-在这个构建里会被明确拒绝，而不是假装支持。第三方仍不能自带 GPUI 界面，只能声明宿主编译
-的通用 renderer（如 `cairn.chat`）。
+组件现在可以从宿主从未编译过的代码里加载，有两条路。
+
+manifest 的 `module` 指向同目录的 `.dll` 时走**原生加载器**：宿主在组件自己的目录内解析
+该文件，调用它的 `cairn_extension_v1` 导出；卸载时先跑组件登记的逆操作，再 `on_unload`，
+最后 `FreeLibrary`——与核心处理其他一切东西的「装载是效应、卸载是逆操作」形状一致。
+`cargo build -p cairn-ext-sample` 会产出一个可用的示例，`crates/cairn-ext/tests/native_loader.rs`
+断言模块确实离开了进程。原生代码**在进程内、拥有宿主同等信任**，它不是沙箱。
+
+manifest 指向 `.wasm` 时走 **WASM 加载器**，那个是。链接器只提供两个 import：
+`cairn.host_get`（读取已声明的 key，同样两趟 size query）与 `cairn.host_log`——没有 WASI、
+没有时钟、没有随机数、没有线程。导入 `wasi_snapshot_preview1` 的模块不是被策略拒绝，而是
+根本无法实例化：宿主没有这个函数可以交出去。每次激活都是新实例，因此卸载就是 `drop`，
+什么都不会留下：没有句柄表、不会泄漏、失败后也没有半装载状态。两个预算限制伤害范围：
+64 MiB 线性内存，以及每次「宿主→组件」调用 2 亿条指令，`loop (br 0)` 会 trap 而不是挂住
+界面。`examples/wasm-component` 是一份零依赖的 ABI 实现（用
+`rustup target add wasm32-unknown-unknown` 构建），`crates/cairn-ext/tests/wasm_loader.rs`
+真的加载它：已声明的 key 能读到，未声明的被拒绝，WASI 导入者和死循环都失败。
+
+两种加载器都不会「文件在那儿就运行」。`extensions/trust.json` 是该目录的策略：没有这个
+文件时，动态组件必须有操作系统信任的 Authenticode 签名（`.dll`）或固定下来的 SHA-256
+（`.wasm`——WebAssembly 没有系统级签名），`"allow_unsigned": true` 是针对该目录的显式例外。
+校验发生在 `LoadLibraryExW` 之前、编译之前；代码已经进了进程再去看签名，那只是报告，不是闸门。
+`trust.json` 写坏了会回退到严格策略，打错字只会更难加载，不会更容易。
+
+隔离也不等于背书：签名正确的组件照样可以返回错误的值，写得糟的组件每次调用都能耗尽自己的
+指令预算。
+
+第三方仍然不提供 GPUI 代码，但可以提供一个真正的面板：manifest 的面板要么指向宿主渲染器
+（`cairn.chat`），要么指向一个 `view` key，其值是一棵很小的 JSON 树——`heading`、`text`、
+`badge`、`divider`、`column`、`row`、`list`、`key_value`、`group`，每个都可以带 `tone`
+与 `gap` token，由宿主解释渲染。是 token 不是像素：组件说「这是警告」，宿主决定警告长什么样，
+这既让第三方面板和应用其余部分一致，也让这棵树安全可渲染。`cairn_ext::view::parse` 限制
+深度、节点数与文本长度，并且没有事件处理器——面板是当前绑定值的纯函数。内置的 `acme.hello`
+就带一个：打开 **Extend → Component status**。
 
 ## AI 助手（BYOK）
 
@@ -409,11 +435,13 @@ Helm install/upgrade/rollback/uninstall（本机 `helm` CLI，DEMO 只读）。
 - **内置 SPDY / Helm 模板引擎**：端口转发与 Helm 写操作都委托本机 CLI（`kubectl` / `helm`），
   功能真实可用、缺失时如实报错，但 Cairn 自己没有实现 SPDY 多通道复用，也没有 Helm 的
   chart 渲染与三路合并语义；DEMO 集群上二者一律禁用，不模拟成功。
-- **沙箱**：原生组件能真正装载与卸载了（P2 加载器），但仍然在进程内、拥有宿主同等信任。
-  `.wasm` 会被明确拒绝而不是假装支持；真正的执行边界需要 wasmtime 或独立进程，两者都还没有。
-  也还没有签名校验：manifest 指向什么，加载器就打开什么。
-- **第三方自定义界面**：组件目前提供能力与数据，界面由宿主渲染；贡献自定义 GPUI 视图需要
-  声明式渲染器或 view factory 注册。
+- **沙箱**：`.wasm` 组件有真正的执行边界（无 WASI、两个经能力检查的 import、内存与指令
+  预算都有限），但 `.dll` 组件没有——它在进程内、拥有宿主同等信任，只有进程边界才能改变这点。
+  来源校验另算、也更弱：`.dll` 需要有效的 Authenticode 链或固定哈希，`.wasm` 只能固定哈希，
+  两者都不说明代码算得对不对。
+- **第三方自定义界面**：组件提供能力与数据，界面由宿主渲染。声明式面板已能覆盖大多数原先
+  需要自定义视图的场景；再往下的定制需要给 schema 加节点类型，或做受控的 view factory 注册
+  ——后者会把宿主变成插件运行时的宿主。
 
 这些都在既定的组件边界之内，接进来不需要改动 `cairn-core`——这正是分层的意义。
 

@@ -35,15 +35,27 @@ pub struct PanelSpec {
     /// Host renderer id. Defaults to `id` when omitted.
     #[serde(default)]
     pub renderer: String,
+    /// Key whose value is a [`crate::view::VIEW_SCHEMA`] tree. When set, the
+    /// host renders the panel with its declarative interpreter and `renderer`
+    /// must stay empty — a panel has exactly one surface.
+    #[serde(default)]
+    pub view: String,
 }
 
 impl PanelSpec {
     pub fn renderer_id(&self) -> &str {
-        if self.renderer.is_empty() {
+        if !self.view.is_empty() {
+            crate::view::VIEW_RENDERER
+        } else if self.renderer.is_empty() {
             &self.id
         } else {
             &self.renderer
         }
+    }
+
+    /// True when this panel is described as data rather than host code.
+    pub fn is_declarative(&self) -> bool {
+        !self.view.is_empty()
     }
 }
 
@@ -98,10 +110,23 @@ pub struct ExtensionManifest {
     pub disabled: bool,
 }
 
+/// Strip a leading UTF-8 byte-order mark.
+///
+/// Both manifests and `trust.json` are meant to be hand-edited, and the two
+/// editors a Windows user is most likely to reach for — Notepad and
+/// PowerShell's `Out-File` — prepend a BOM by default. `serde_json` rejects it
+/// as a syntax error, which would make a perfectly correct policy file look
+/// malformed and push the directory into the strict fallback. Tolerating the
+/// prefix costs nothing and removes a failure mode that has nothing to do with
+/// the content of the file.
+pub(crate) fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 impl ExtensionManifest {
     pub fn parse(json: &str) -> Result<ExtensionManifest, String> {
-        let manifest: ExtensionManifest =
-            serde_json::from_str(json).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+        let manifest: ExtensionManifest = serde_json::from_str(strip_bom(json))
+            .map_err(|e| format!("invalid manifest JSON: {e}"))?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -237,6 +262,23 @@ impl ExtensionManifest {
                     panel.id, panel.renderer
                 ));
             }
+            if !panel.view.is_empty() {
+                if !panel.renderer.is_empty() {
+                    return Err(format!(
+                        "panel `{}`: set either `view` or `renderer`, not both — \
+                         one panel, one surface",
+                        panel.id
+                    ));
+                }
+                if panel.view == crate::view::VIEW_RENDERER {
+                    return Err(format!(
+                        "panel `{}`: `view` takes a key, not the reserved renderer id",
+                        panel.id
+                    ));
+                }
+                validate_key(&panel.view)
+                    .map_err(|error| format!("panel `{}`: {error}", panel.id))?;
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for spec in &self.provides {
@@ -300,6 +342,15 @@ mod tests {
         let m = ExtensionManifest::parse(VALID).unwrap();
         assert_eq!(m.entry_id(), "acme.hello");
         assert_eq!(m.provides.len(), 1);
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_invalidate_a_manifest() {
+        // Both Notepad and PowerShell's `Out-File` write one by default, and a
+        // manifest is meant to be hand-edited.
+        let with_bom = format!("\u{feff}{VALID}");
+        let m = ExtensionManifest::parse(&with_bom).expect("BOM is a prefix, not syntax");
+        assert_eq!(m.name, "acme.hello");
     }
 
     #[test]
@@ -384,6 +435,32 @@ mod tests {
                 "module path `{bad}` must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn a_panel_is_either_declarative_or_a_host_renderer() {
+        let with_view = VALID.replace(
+            "\"injects\"",
+            "\"panels\": [{\"id\": \"board\", \"title\": \"Board\", \"view\": \"acme.hello/board@1\"}],\n        \"injects\"",
+        );
+        let manifest = ExtensionManifest::parse(&with_view).unwrap();
+        assert!(manifest.panels[0].is_declarative());
+        assert_eq!(manifest.panels[0].renderer_id(), crate::view::VIEW_RENDERER);
+
+        let both = with_view.replace(
+            "\"view\": \"acme.hello/board@1\"",
+            "\"view\": \"acme.hello/board@1\", \"renderer\": \"cairn.chat\"",
+        );
+        assert!(
+            ExtensionManifest::parse(&both).is_err(),
+            "one panel, one surface"
+        );
+
+        let reserved = with_view.replace("acme.hello/board@1", "cairn.view");
+        assert!(
+            ExtensionManifest::parse(&reserved).is_err(),
+            "the reserved renderer id is not a key"
+        );
     }
 
     #[test]

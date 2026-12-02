@@ -1,25 +1,28 @@
-# Cairn 第三方组件接入规范 v1
+# Cairn third-party component specification v1
 
-> 适用版本：`cairn-ext` 0.1 / ABI v1
-> 依据：*A Programming Paradigm for Spatiotemporal Composability* §5.3、§6.1、§6.3、§6.4、§6.6
+> Applies to: `cairn-ext` 0.1 / ABI v1
+> Basis: *A Programming Paradigm for Spatiotemporal Composability* §5.3, §6.1, §6.3, §6.4, §6.6
 
-## 0. 这套规范承诺什么
+## 0. What this specification promises
 
-Cairn 的运行库 `cairn-core` 把「组件」定义为 `(依赖声明, 提供的键, 带逆操作的效应函数)`。
-你写的组件接入后，**和内置的 `kube:cluster`、`kube:catalog` 完全平权**：同样是 fiber，
-同样按 `inject` 决定激活/退场，同样用 `ctx.set` 安装绑定，同样在 `retire()` 时被 LIFO 撤回。
-宿主不提供任何特权扩展点，只提供领域词汇。这正是论文 §6.3 所说的：
+The runtime, `cairn-core`, defines a component as `(dependency declarations, provided keys,
+an effect function with inverses)`. Once your component is installed, it is **fully equal** to
+the built-in `kube:cluster` and `kube:catalog`: it is the same kind of fiber, it activates and
+retires by the same `inject` rules, it installs bindings through the same `ctx.set`, and it is
+withdrawn LIFO by the same `retire()`. The host offers no privileged extension point, only
+domain vocabulary. This is what paper §6.3 states:
 
 > On the host side, the bridge is an ordinary fiber whose capabilities can be attenuated.
 
-本规范**不修改 `cairn-core` 的任何语义**。新增的只是边界层 `cairn-ext`：把外部声明
-（manifest）和外部值（schema + 字节）翻译成核心已有的 `Component` / `HostBinding`。
+This specification **changes no semantics of `cairn-core`**. It adds only a boundary layer,
+`cairn-ext`, which translates external declarations (manifests) and external values
+(schema + bytes) into the `Component` and `HostBinding` the core already has.
 
-## 1. 快速开始
+## 1. Quick start
 
-一个组件由两样东西构成：一个 JSON manifest，一段实现 `Extension` 的代码。
+A component is two things: a JSON manifest, and code implementing `Extension`.
 
-`extensions/acme.hello.json`：
+`extensions/acme.hello.json`:
 
 ```json
 {
@@ -51,10 +54,10 @@ impl Extension for Hello {
     fn manifest(&self) -> &ExtensionManifest { &self.manifest }
 
     fn on_load(&self, host: &HostApi) -> Result<LoadOutcome, ExtError> {
-        let snapshot = host.get("cairn.host/cluster-snapshot@1")?;   // 只能读声明过的键
+        let snapshot = host.get("cairn.host/cluster-snapshot@1")?;   // declared keys only
         let objects = snapshot.payload.get("objects").and_then(|v| v.as_u64()).unwrap_or(0);
         Ok(LoadOutcome {
-            handle: 1,                                                // 你自己管理的句柄
+            handle: 1,                                                // a handle you own
             provided: vec![Provided {
                 key: "acme.hello/greeting@1".into(),
                 value: ExtValue::new("acme.hello/greeting.v1",
@@ -64,66 +67,75 @@ impl Extension for Hello {
     }
 
     fn on_unload(&self, handle: ExtensionHandle) {
-        // 释放 handle 指向的线程、连接、注册项。必须幂等，且不得抛错。
+        // Release whatever `handle` names: threads, connections, registrations.
+        // Must be idempotent and must not raise.
     }
 }
 ```
 
-宿主把 `entry` 与实现配对，生成 `Entry`，交给 `Loader::render`。之后无需任何额外代码：
-提供者消失时依赖者自动退场，重新出现时自动重装，进程不重启。
+The host pairs `entry` with the implementation, produces an `Entry`, and hands it to
+`Loader::render`. Nothing else is required: when a provider disappears its dependents retire,
+when it returns they are reinstalled, and the process never restarts.
 
-## 2. Manifest 字段
+## 2. Manifest fields
 
-| 字段 | 必填 | 含义 |
+| field | required | meaning |
 |---|---|---|
-| `name` | 是 | 点分小写标识，至少两段，如 `acme.hello`。作为 `ext/<name>` 的装载器 id |
-| `version` | 是 | `major.minor.patch`。参与 `ConfigValue` 指纹，变化会触发重建 |
-| `description` | 否 | 界面说明 |
-| `provides` | 否 | 本组件要安装的键及 schema |
-| `injects` | 否 | 本组件依赖的键及期望 schema；等价于核心的 `inject`，也是能力请求 |
-| `panels` | 否 | 贡献给工作台的面板；`id` / `title` / `icon` / `renderer`，见 §4.1 |
-| `capabilities` | 否 | 供编排器加载时审查的附加能力标签 |
-| `external_effects` | 否 | 跨越系统边界、不可自动撤回的副作用说明（§6.1） |
-| `entry` | 否 | 实现标识；缺省等于 `name` |
-| `disabled` | 否 | 管理性停用；值为 `true` 时不创建 fiber |
+| `name` | yes | Dot-separated lowercase identifier, at least two segments, e.g. `acme.hello`. Becomes the loader id `ext/<name>` |
+| `version` | yes | `major.minor.patch`. Part of the `ConfigValue` fingerprint; a change triggers a rebuild |
+| `description` | no | Text shown in the interface |
+| `provides` | no | Keys this component installs, with their schemas |
+| `injects` | no | Keys this component depends on, with expected schemas; equivalent to the core's `inject`, and simultaneously a capability request |
+| `panels` | no | Panels contributed to the workbench; `id` / `title` / `icon` / `renderer` (§4.1) |
+| `capabilities` | no | Extra capability labels for the orchestrator to review at load time |
+| `external_effects` | no | Side effects that cross the system boundary and cannot be retracted automatically (§6.1) |
+| `entry` | no | Implementation identifier; defaults to `name` |
+| `disabled` | no | Administrative stop; `true` creates no fiber |
 
-校验在**运行前**完成：名称与版本格式、key 命名、schema 与 `@major` 一致、
-`provides` 去重、禁止自依赖。校验失败只记录一条错误，不影响其他组件或宿主。
+Validation happens **before anything runs**: name and version shape, key naming, schema
+agreement with `@major`, duplicate `provides`, and self-dependency. A failure records one error
+and affects neither the other components nor the host.
 
-## 3. Key 命名与版本
+## 3. Key naming and versioning
 
-格式固定为 `<vendor.package>/<name>@<major>`，例如 `acme.telemetry/metrics@2`。
+The format is fixed: `<vendor.package>/<name>@<major>`, for example `acme.telemetry/metrics@2`.
 
-- 命名空间至少含一个点，全部小写；`name` 段允许小写字母、数字、`_`、`-`。
-- **禁止无命名空间的短名**（`cluster`、`catalog`、`ui/pane` 为宿主保留）。
-- `@major` 是兼容性标记；对应的 schema 必须以 `.v<major>` 结尾。
-- 键名一经注册会驻留进程（`Box::leak`），因为核心的 `Key = &'static str` 无法回收。
-  这是 P1 唯一不能完整撤回的「符号注册」，如实声明，不假装可逆。
+- The namespace contains at least one dot and is entirely lowercase; the `name` segment allows
+  lowercase letters, digits, `_` and `-`.
+- **Un-namespaced short names are rejected** (`cluster`, `catalog` and `ui/pane` are reserved
+  for the host).
+- `@major` is the compatibility marker; the corresponding schema must end in `.v<major>`.
+- A key that is registered stays resident for the life of the process (`Box::leak`), because
+  the core's `Key = &'static str` cannot be reclaimed. This is the one "symbol registration"
+  that P1 cannot fully retract. It is declared honestly rather than presented as reversible.
 
-命名空间的必要性直接来自论文 §6.6：只有名义链接（按 key 名）会产生
-**接口漂移**（同 key 换了接口）和 **key 碰撞**（两个作者用同名表达不同东西）。
-本规范用命名空间 + major + schema 校验在工程上缓解，但论文也指出统一的
-结构兼容模型仍是开放问题——因此**不要依赖运行库替你做语义兼容判断**。
+The need for namespaces follows directly from paper §6.6: nominal linking (by key name alone)
+produces both **interface drift** — the same key with a different interface — and **key
+collision** — two authors using one name for different things. This specification mitigates
+both in engineering terms with namespaces, majors and schema checks, but the paper also notes
+that a unified structural compatibility model remains an open problem. **Do not rely on the
+runtime to make semantic compatibility judgements for you.**
 
-## 4. 值协议
+## 4. Value protocol
 
-跨边界的值一律是 `ExtValue { schema: String, payload: serde_json::Value }`。
+Every value that crosses the boundary is `ExtValue { schema: String, payload: serde_json::Value }`.
 
-- 禁止把 Rust 类型、`Arc<dyn Any>`、`TypeId` 或 GPUI 实体传给宿主。
-  这些没有稳定的 C 表示，跨动态库时 `downcast` 不可靠。
-- 宿主把 `ExtValue` 包装成具体类型 `HostBinding` 存入核心的 store；
-  组件侧永远只看得到 `ExtValue`。
-- 消费者声明的 schema 与提供者实际 schema 必须**逐字相等**，否则桥接层拒绝激活，
-  而不是把错误的形状传进组件。
-- ABI 预留的是字节缓冲区（`abi::HostVtableV1::get`），所以将来换成 CBOR / 自定义编码
-  不需要修改 manifest 或生命周期契约。
+- Do not pass Rust types, `Arc<dyn Any>`, `TypeId` or GPUI entities to the host. They have no
+  stable C representation, and `downcast` across a dynamic library is not reliable.
+- The host wraps an `ExtValue` in a concrete `HostBinding` and stores it in the core's store;
+  the component side only ever sees `ExtValue`.
+- The schema a consumer declares must be **byte-for-byte equal** to the one the provider
+  supplies. The bridge refuses to activate rather than hand a wrong shape to a component.
+- The ABI reserves byte buffers (`abi::HostVtableV1::get`), so switching to CBOR or a custom
+  encoding later requires no change to manifests or to the lifecycle contract.
 
-宿主自己提供的 `cairn.host/cluster-snapshot@1` 也走同一协议，由 `cairn-app` 里一个
-**普通组件**（`inject(["cluster"])`）发布。第三方不需要任何特殊 API 就能读集群快照。
+The host's own `cairn.host/cluster-snapshot@1` follows the same protocol: it is published by an
+**ordinary component** in `cairn-app` (`inject(["cluster"])`). A third party needs no special
+API to read the cluster snapshot.
 
-### 4.1 面板贡献（P1）
+### 4.1 Panel contributions (P1)
 
-组件可以在 manifest 里声明工作台面板：
+A component may declare workbench panels in its manifest:
 
 ```json
 "panels": [
@@ -131,95 +143,142 @@ impl Extension for Hello {
 ]
 ```
 
-- `id` 在组件内唯一；`title` 是导航与标签页的标题；`icon` 是 Lucide 图标名（可省略）。
-- `renderer` 是**宿主已编译的通用渲染器**，不是厂商名。当前只有 `cairn.chat`；
-  任何声明它的扩展都会得到同一个聊天面板。未注册的 renderer 会显示一个明确的占位页，
-  而不是假装面板存在。
-- 面板仍然由 manifest 声明、出现在 Extensions 面板里，并随 `Entry::disabled` 一起启停。
-  宿主没有为某个扩展名写分支；`views::create` 只看 renderer id。
-- **P1 的限制如实说明**：renderer 必须编进宿主，第三方无法只丢一个 JSON 就新增任意界面。
-  P2 会用声明式视图协议替代，`panels` 字段与生命周期契约保持不变。
+- `id` is unique within the component; `title` is the navigator and tab title; `icon` is a
+  Lucide icon name and may be omitted.
+- `renderer` names a **generic renderer already compiled into the host**, not a vendor. Today
+  only `cairn.chat` exists; every extension that declares it gets the same chat panel. An
+  unregistered renderer shows an explicit placeholder rather than pretending the panel exists.
+- A panel is still declared by the manifest, still appears in the Extensions panel, and still
+  starts and stops with `Entry::disabled`. The host has no branch for any particular extension
+  name; `views::create` looks only at the renderer id.
+- **Declarative panels (recommended)**: replace `renderer` with `view`, pointing at a key whose
+  schema is `cairn.view/panel.v1`. The host draws it with its own interpreter; a third party
+  neither needs nor can supply GPUI code. `view` and `renderer` are mutually exclusive: one
+  panel has exactly one surface.
 
-一个完整的例子是 `extensions/cairn.ai.assistant.json` 与 `crates/cairn-ai`：它声明面板、
-BYOK 能力和「模型请求不可撤回」的 external effect，代码仍是普通组件（见 `docs/AI.md`）。
+```json
+"panels": [
+  { "id": "board", "title": "Component status", "icon": "blocks", "view": "acme.hello/board@1" }
+]
+```
 
-## 5. 生命周期契约
+```json
+"provides": [
+  { "key": "acme.hello/board@1", "schema": "cairn.view/panel.v1" }
+]
+```
 
-| 阶段 | 触发 | 你要做 |
+The tree itself is a small set of nodes — `heading`, `text`, `badge`, `divider`, `column`, `row`,
+`list`, `key_value`, `group` — each optionally carrying a `tone`
+(`default`/`muted`/`faint`/`accent`/`success`/`warning`/`danger`/`info`) and a `gap`
+(`none`/`sm`/`md`/`lg`). **Semantic tokens only: no pixels, no CSS, no markup language.** The
+component says "this is a warning"; the host decides what a warning looks like in the current
+theme. That is both why it looks consistent and why it is safe — no string in this tree is ever
+evaluated as code.
+
+`cairn_ext::view::parse` checks depth (8), node count (400) and single-text length (4096 bytes),
+and the renderer only walks a validated tree. **There are no event handlers**: a panel is a pure
+function of the currently bound value, so to change what is shown a component changes the value
+it provides. Sending a click back across the boundary would need a reverse channel and a matching
+capability model, and this version does not have one. A missing key, a schema major mismatch and
+an invalid tree each produce a distinct message; a blank panel is never a state.
+- **P1's limitation, stated plainly**: a `renderer` must still be compiled into the host. When
+  you need a surface the host does not have, use `view`; do not expect the host to load view
+  code on the fly.
+
+A complete example is `extensions/cairn.ai.assistant.json` together with `crates/cairn-ai`: it
+declares a panel, a BYOK capability and the "model requests cannot be retracted" external
+effect, and its code is still an ordinary component (see `docs/AI.md`).
+
+## 5. Lifecycle contract
+
+| phase | triggered by | what you do |
 |---|---|---|
-| `on_load` | 所有 `injects` 都解析到提供者之后 | 返回一个 `u64` handle 和要安装的 `provided` 列表 |
-| `on_unload` | `retire()` / 配置变更 / 提供者消失 / 进程退出 | 释放 handle 指向的全部资源 |
+| `on_load` | all `injects` have resolved to providers | return a `u64` handle and the `provided` list to install |
+| `on_unload` | `retire()` / a config change / a provider disappearing / process exit | release everything the handle names |
 
-硬规则：
+Hard rules:
 
-1. **不要自己持有 `Context`，也不要自己注册绑定。** 返回 `provided`，由桥接层用
-   `ctx.set` 安装——`set` 本身是可回滚效应，卸载时自动 withdraw 并还原被覆盖的旧绑定。
-2. **所有资源都要能被 `on_unload` 撤回**：线程、定时器、文件句柄、订阅、全局表项。
-   论文 §5.1.1 与本项目的 `docs/ARCHITECTURE.md` §5 都写明：逆操作的**正确性由作者负责**，
-   运行库只保证「一定执行、按 LIFO、只执行一次」。漏掉一个线程，「卸载即归零」就失效。
-3. `on_unload` 必须**幂等**，不得 panic、不得抛错、不得阻塞。它运行在组件卸载的逆操作栈里。
-4. 依赖者先于提供者退场（论文 Theorem 70）：提供者卸载时先 `notify`，此时它的绑定仍在，
-   你的组件在退场过程中仍能读到装载时的那份值。
-5. 加载失败分两种：`on_load` 返回 `Err` 时还没有 handle，**组件必须在返回前自行释放**
-   已分配的资源；若 `provided` 校验失败（越权或 schema 不符），桥接层会调用一次
-   `on_unload(handle)`，再由核心 `drain()` 清掉所有已安装绑定。两种路径都不会留下
-   半装载状态。
-6. `retire()` 过的 fiber 永不复活：重新启用会创建**新 fiber** 和新 handle。
+1. **Do not hold a `Context` and do not register bindings yourself.** Return `provided` and let
+   the bridge install it with `ctx.set` — `set` is itself a reversible effect that withdraws and
+   restores the overwritten binding on unload.
+2. **Every resource must be retractable by `on_unload`**: threads, timers, file handles,
+   subscriptions, global table entries. Paper §5.1.1 and `docs/ARCHITECTURE.md` §5 both state
+   that the **correctness of the inverse is the author's responsibility**; the runtime only
+   guarantees that it runs, LIFO, exactly once. Miss one thread and "unload means zero" fails.
+3. `on_unload` must be **idempotent**, and must not panic, raise or block. It runs on the
+   component's inverse stack.
+4. Dependents retire before providers (paper Theorem 70): when a provider unloads it notifies
+   first, while its binding is still installed, so your component can still read the value it
+   was loaded with during its own retirement.
+5. There are two failure paths. When `on_load` returns `Err` there is no handle yet, so the
+   **component must release what it allocated before returning**. When the `provided` list fails
+   validation (over-reach or schema mismatch), the bridge calls `on_unload(handle)` once and the
+   core's `drain()` then clears every installed binding. Neither path leaves a half-loaded state.
+6. A retired fiber never comes back: re-enabling creates a **new fiber** with a new handle.
 
-## 6. 能力与安全
+## 6. Capabilities and safety
 
-- `inject` 声明即能力请求（§6.3）。`HostApi::get` 对未声明的键返回 `ExtError::Denied`，
-  对声明但无提供者的键返回 `Missing`。组件拿不到 `Context`，因此无法绕过。
-- `provides` 是能力授予：提供 manifest 未声明的键会被桥接层判为越权并让加载失败。
-- `capabilities` 与 `external_effects` 供加载时审查。对外部系统的写操作属于 §6.1 的
-  **emission**，运行库不追踪、不撤回。若组件需要恢复语义，必须自己声明并提供
-  **补偿动作**（compensation），按 LIFO 参与卸载。
-- **Every component in this build runs in-process with full trust**, whether it is a
-  host-compiled factory or a native module opened by the P2 loader. A panic or UB in
-  any of them can take the IDE down, and the language-level capability check does not
-  stop malicious code (paper §6.3). A production open ecosystem needs the WASM runtime
-  or a separate process; the bridge stays an ordinary fiber either way, it merely gains
-  an execution boundary.
+- Declaring `inject` is the capability request (§6.3). `HostApi::get` returns `ExtError::Denied`
+  for an undeclared key and `Missing` for a declared one with no provider. A component never
+  receives a `Context`, so it cannot route around this.
+- `provides` is a capability grant: providing a key the manifest did not declare is treated by
+  the bridge as over-reach and fails the load.
+- `capabilities` and `external_effects` exist for review at load time. A write to an external
+  system is an §6.1 **emission**: the runtime neither tracks nor retracts it. If a component
+  needs recovery semantics it must declare and supply a **compensation** of its own, which takes
+  part in the LIFO unload.
+- **A host-compiled factory or a native module runs in-process with full trust.** A panic or UB
+  in either can take the IDE down, and the language-level capability check does not stop
+  malicious code (paper §6.3). Only the WASM loader has an execution boundary, and only because
+  the module has no ambient authority to begin with. The bridge stays an ordinary fiber in all
+  three cases; containment is a property of the loader, not a privilege the host grants or
+  withholds at load time.
 
-## 7. 依赖与组合
+## 7. Dependencies and composition
 
-- 组件的 `injects` 直接成为核心的 `inject`，所以依赖图、激活顺序、级联退场、
-  按提供者身份比较（`FiberId` 单调、值相同也算换人）全部由核心负责。
-- 互依赖环会让相关组件永久 `Inactive`（§6.5）。运行时对依赖链深度设了上限 48，
-  超过时记一条 `Notice` 而不是死锁。请在 manifest 里避免环。
-- 多提供者共用一个 key 时，后安装者覆盖；卸载时会还原此前仍存活的绑定。
-- 声明式配置由 `Loader::render` 协调，`Loader::hot_swap` 提供事务性热替换：
-  新版本加载失败会回滚到运行中的旧配置，不会停在半替换状态（算法 10 的进程内版本）。
+- A component's `injects` become the core's `inject` directly, so the dependency graph,
+  activation order, cascading retirement and provider-identity comparison (`FiberId` is
+  monotonic, so an equal value from a new provider still counts as a new provider) are all the
+  core's responsibility.
+- A dependency cycle leaves the components involved permanently `Inactive` (§6.5). The runtime
+  caps dependency depth at 48 and records a `Notice` instead of deadlocking. Avoid cycles in
+  your manifest.
+- When several providers share one key the latest installed wins; on unload the previously
+  installed binding that is still alive is restored.
+- Declarative configuration is reconciled by `Loader::render`, and `Loader::hot_swap` provides a
+  transactional swap: a new version that fails to load rolls back to the running configuration
+  rather than stopping half-replaced (the in-process version of Algorithm 10).
 
 ## 8. ABI and loaders
 
-| | P1 in-process | P2 native (this build) | P2 WASM (not in this build) |
+| | in-process | native | WASM |
 |---|---|---|---|
-| Code form | `Extension` trait, factory registered at compile time | `cdylib` exporting `cairn_extension_v1` | WASM module with the same exports |
-| Load | registry lookup by `entry` | `LoadLibraryExW` + `GetProcAddress` | wasmtime instantiate |
-| Unload | `on_unload` | inverses, then `on_unload`, then `FreeLibrary` | drop instance |
+| Code form | `Extension` trait, factory registered at compile time | `cdylib` exporting `cairn_extension_v1` | `.wasm` exporting the four functions below |
+| Load | registry lookup by `entry` | `LoadLibraryExW` + `GetProcAddress` | wasmtime: compiled at scan time, one instance per activation |
+| Unload | `on_unload` | inverses, then `on_unload`, then `FreeLibrary` | `cairn_on_unload` if exported, then the instance is dropped |
+| Containment | none — it *is* the host | none — it has the host's authority | linear memory and the import list |
+| Authenticity | not applicable | Authenticode, or a pinned SHA-256 | SHA-256 pin (no Authenticode for `.wasm`) |
 | Contract | everything in this document | unchanged | unchanged |
 
-`abi.rs` fixes `HostVtableV1`, `ExtensionExportsV1`, `ABI_VERSION = 1`, the entry
-symbol `cairn_extension_v1` and the status codes. The native loader in
-`crates/cairn-ext/src/native.rs` is their first real caller, which turned four
-previously implicit rules into explicit ones:
+`abi.rs` fixes `HostVtableV1`, `ExtensionExportsV1`, `ABI_VERSION = 1`, the entry symbol
+`cairn_extension_v1` and the status codes. The native loader in
+`crates/cairn-ext/src/native.rs` is their first real caller, which turned four previously
+implicit rules into explicit ones:
 
-- **Size query.** `get` and `on_load` are called with `out_cap == 0` first. The
-  callee returns the number of bytes it needs and must write nothing and perform
-  no observable side effect. The host then calls again with exactly that
-  capacity; a second short buffer is an error, not a retry loop.
-- **Borrowed inputs.** `manifest_ptr` and key pointers are valid for the
-  duration of the call only, and are not NUL terminated. Copy what you keep.
-- **Inverses before unload.** Every callback registered through `track` runs,
-  newest first, before `on_unload`, and the library is unloaded only after
-  `on_unload` returns — so a callback never points into unmapped memory.
-- **No unwinding.** A panic must be caught inside the module. Unwinding across
-  `extern "C"` is undefined behaviour; Rust aborts instead.
+- **Size query.** `get` and `on_load` are called with `out_cap == 0` first. The callee returns the
+  number of bytes it needs and must write nothing and perform no observable side effect. The host
+  then calls again with exactly that capacity; a second short buffer is an error, not a retry loop.
+- **Borrowed inputs.** `manifest_ptr` and key pointers are valid for the duration of the call
+  only, and are not NUL terminated. Copy what you keep.
+- **Inverses before unload.** Every callback registered through `track` runs, newest first,
+  before `on_unload`, and the library is unloaded only after `on_unload` returns — so a callback
+  never points into unmapped memory.
+- **No unwinding.** A panic must be caught inside the module. Unwinding across `extern "C"` is
+  undefined behaviour; Rust aborts instead.
 
 A working component lives in `crates/cairn-ext-sample`. Build it with
-`cargo build -p cairn-ext-sample`, then place the resulting DLL next to a
-manifest that names it:
+`cargo build -p cairn-ext-sample`, then place the resulting DLL next to a manifest that names it:
 
 ```json
 {
@@ -236,51 +295,126 @@ manifest that names it:
 ```
 Cairn.exe
 extensions/
-  acme.hello.json          # P1: host-compiled factory named by `entry`
-  acme.native/             # P2: one directory per dynamic component
-    manifest.json          #     `module` names a file next to this manifest
+  acme.hello.json          # host-compiled factory named by `entry`
+  acme.native/             # one directory per dynamic component
+    manifest.json          # `module` names a file next to this manifest
     module.dll
+  acme.wasm-hello/
+    manifest.json
+    component.wasm
 ```
 
-Startup order: `extensions/` next to the executable, then `extensions/` in the
-working directory. If neither has a manifest, the bundled examples are used so
-a fresh checkout still shows the mechanism. Manifests are sorted by path; a bad
-one is reported and skipped without affecting the rest.
+Startup order: `extensions/` next to the executable, then `extensions/` in the working
+directory. If neither has a manifest, the bundled examples are used so a fresh checkout still
+shows the mechanism. Manifests are sorted by path; a bad one is reported and skipped without
+affecting the rest.
 
-`module` is a relative path inside the component's own directory. Absolute
-paths, drive letters, `..` segments and symlinks that resolve outside the
-directory are rejected at load time, before any code runs. The extension of the
-file selects the loader: `.dll` native, `.wasm` rejected with an explicit error
-in this build. A manifest sets either `module` or `entry`, never both.
+`module` is a relative path inside the component's own directory. Absolute paths, drive letters,
+`..` segments and symlinks that resolve outside the directory are rejected at load time, before
+any code runs. The extension of the file selects the loader: `.dll` native, `.wasm` sandboxed. A
+manifest sets either `module` or `entry`, never both, because a manifest names exactly one source
+of implementation.
 
-Signature verification is **not implemented**. The loader opens whatever the
-manifest names; there is no publisher identity and no allow list yet.
+### The WASM ABI
 
-## 10. 不保证什么（必读）
+A WASM component keeps the manifest, the keys, the schemas and the lifecycle, and replaces
+pointers with offsets into its own linear memory:
 
-1. **Dynamic loading is native-only.** A `.wasm` manifest is rejected with an
-   explicit error; there is no wasmtime build here. WASM is the intended answer
-   for cross-language components and for an actual execution boundary.
-2. **No sandbox.** A native module runs in-process with the host's own trust
-   (paper §6.3). The ABI decides what the host *hands over*; it cannot stop
-   arbitrary machine code from opening a file or a socket. Real containment
-   needs a process boundary, which does not exist yet. Do not describe the
-   native loader as isolation.
-3. **不验证逆操作正确性**（§5.1.1），也不撤回已经发出的外部副作用（§6.1）。
-4. **不解决语义级接口兼容**（§6.6 明确列为开放问题），只做命名空间 + major + schema 检查。
-5. **不提供第三方自定义 GPUI 界面**。P1 只能通过 `panels.renderer` 引用宿主已编译的
-   通用渲染器（当前 `cairn.chat`），不能加载扩展自带的视图代码。要贡献全新的界面类型，
-   需要 P2 的声明式视图协议或受控的 view factory 注册。
-6. **不回收已驻留的 key 字符串**。见 §3。
+| export | signature | meaning |
+|---|---|---|
+| `memory` | linear memory | the only address space the module has |
+| `cairn_abi_version` | `() -> i32` | must equal `ABI_VERSION` (1) |
+| `cairn_alloc` | `(len: i32) -> i32` | reserve `len` bytes, return the offset; `0` means refusal |
+| `cairn_on_load` | `(manifest_ptr, manifest_len, out_ptr, out_cap: i32) -> i32` | two-pass, as above |
+| `cairn_on_unload` | `(handle: i32)` | optional; runs before the instance is dropped |
 
-## 11. 提交前检查清单
+| import | signature | meaning |
+|---|---|---|
+| `cairn.host_get` | `(key_ptr, key_len, out_ptr, out_cap) -> i32` | read a declared key, same size-query protocol |
+| `cairn.host_log` | `(level, ptr, len)` | one diagnostic line |
 
-- [ ] `name` 点分小写；`version` 为 `x.y.z`
-- [ ] 所有 key 符合 `<vendor.pkg>/<name>@<major>`，schema 以 `.v<major>` 结尾
-- [ ] `provides` / `injects` 无交集、无重复
-- [ ] `on_load` 只通过 `HostApi::get` 读声明过的键
-- [ ] `provided` 里的每个键都在 manifest 中声明且 schema 一致
-- [ ] `on_unload` 幂等、不 panic、释放全部资源
-- [ ] `panels[].id` 唯一、`renderer` 是宿主已注册的通用渲染器
-- [ ] 所有跨边界副作用都写进 `external_effects` 并给出补偿说明
-- [ ] 用 `Loader::render` 的停用/启用、`hot_swap` 的失败回滚各验证一次
+Two imports, both already capability-checked by `HostApi`. There is **no WASI**, no clock, no
+randomness and no threads in the linker: a module that imports `wasi_snapshot_preview1` does not
+fail a policy check, it fails to instantiate because there is no such function to give it.
+
+Per activation the loader creates a fresh `Store`, so two fibers of the same component never
+share memory, and unloading is `drop` — there is nothing to leak, including after a bad load. Two
+budgets bound the damage: 64 MiB of linear memory, and `FUEL_PER_CALL` (200M instructions,
+roughly 0.4 s) per host→guest call, so a `loop (br 0)` traps instead of hanging the UI thread. It
+is a budget, not a scheduler: a component that needs more fails, it is not resumed.
+
+Because `cairn_on_load` is called twice, whatever it reports must be deterministic across the two
+calls; defer real side effects to the pass with a non-zero `out_cap`. `examples/wasm-component` is
+a dependency-free implementation of all of this, and `crates/cairn-ext/tests/wasm_loader.rs`
+loads it, reads a declared key, is refused an undeclared one, and checks that a WASI importer and
+an endless loop both fail.
+
+### Trust policy
+
+`extensions/trust.json` decides which modules may run at all:
+
+```json
+{
+  "allow_unsigned": false,
+  "publishers": ["Acme Software Ltd"],
+  "sha256": ["3f0c…"]
+}
+```
+
+- **No file means strict.** A module must carry an Authenticode signature whose chain the OS
+  trusts (`.dll` only), or a pinned SHA-256.
+- `sha256` pins exact bytes. It is the only mechanism available for `.wasm`, because WebAssembly
+  has neither Authenticode nor an OS-level publisher identity. A pin says "this file, not another
+  one" and must be updated whenever the component is.
+- `publishers` narrows "any trusted signer" to a set of certificate display names. It is a
+  convenience, not a boundary: display names are not unique. Pin hashes when that matters.
+- `allow_unsigned: true` accepts anything in this directory. That is a decision the user makes
+  deliberately; the Extensions panel keeps showing `unsigned (allowed by trust.json)` afterwards
+  so it does not become invisible.
+- A **malformed** `trust.json` is a scan error and the strict policy is used. A typo can only
+  make loading more restrictive, never less.
+- The check runs **before** `LoadLibraryExW` and before compilation. Authenticode is verified
+  with `WinVerifyTrust` against the local chain cache (`WTD_CACHE_ONLY_URL_RETRIEVAL`), so an
+  offline machine cannot turn a component load into a network timeout. A PE that is only
+  catalog-signed — several inbox Windows binaries are — reads as unsigned, because the question
+  asked is about the file, and a component signed the normal way is embedded.
+- A leading UTF-8 byte-order mark is ignored in both `trust.json` and manifests. Notepad and
+  Windows PowerShell's `Out-File` add one by default, and the file is meant to be hand-edited;
+  rejecting it would turn a correct policy into the strict fallback and make a readable file look
+  like an untrusted component.
+
+The policy belongs to the directory, not to the process: it governs the manifests beside it. That
+is what makes "I trust this folder" expressible without a global switch that would apply to every
+component a user ever installs.
+
+## 10. What is not guaranteed (read this)
+
+1. **Native code is not isolated.** A `.dll` runs in-process with the host's own trust (paper
+   §6.3). The ABI decides what the host *hands over*; it cannot stop arbitrary machine code from
+   opening a file or a socket. Do not describe the native loader as a sandbox.
+2. **Containment is not authenticity.** A pinned hash or a valid signature says where the bytes
+   came from; it says nothing about what they compute. A correctly signed component can still
+   return wrong values for the keys it provides, and a buggy one can burn its whole instruction
+   budget on every call. Only the WASM loader bounds what a *malicious* module can reach.
+3. **Inverse correctness is not verified** (§5.1.1), and emitted external side effects are not
+   retracted (§6.1).
+4. **Semantic interface compatibility is not solved** (§6.6 lists it as an open problem). Only
+   namespaces, majors and schema checks are performed.
+5. **Third parties do not supply GPUI code.** A panel either declares a `renderer` (a generic
+   renderer already compiled into the host; currently `cairn.chat`) or provides a declarative
+   tree through `view`, which the host interpreter renders. There is no path that loads view
+   code, and no controlled view-factory registration — the latter would turn the host into a host
+   for a plugin runtime rather than a front end that renders data by schema.
+6. **Resident key strings are not reclaimed.** See §3.
+
+## 11. Pre-submission checklist
+
+- [ ] `name` is dot-separated lowercase; `version` is `x.y.z`
+- [ ] Every key matches `<vendor.pkg>/<name>@<major>`, and every schema ends in `.v<major>`
+- [ ] `provides` and `injects` do not intersect and contain no duplicates
+- [ ] `on_load` reads declared keys only, through `HostApi::get`
+- [ ] Every key in `provided` is declared in the manifest with a matching schema
+- [ ] `on_unload` is idempotent, cannot panic, and releases all resources
+- [ ] `panels[].id` values are unique and `renderer` names a registered generic renderer
+- [ ] Every cross-boundary side effect is listed in `external_effects` with a compensation note
+- [ ] Disable/enable through `Loader::render` and a failed `hot_swap` rollback are each verified once

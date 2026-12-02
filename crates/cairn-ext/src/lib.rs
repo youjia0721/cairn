@@ -19,14 +19,22 @@
 //! bridge arrangement of the paper's §6.3: "On the host side, the bridge is an
 //! ordinary fiber whose capabilities can be attenuated."
 //!
-//! ## What this crate deliberately does not do
+//! ## Three loaders, one contract
 //!
-//! It does not sandbox. An in-process component — linked into the host or
-//! opened as a `.dll` by [`native`] — is fully trusted (paper §6.3). The ABI
-//! mediates what the *host* hands over; it cannot constrain what machine code
-//! does on its own. Real containment needs a process boundary or a WASM
-//! runtime, and neither exists in this build. WASM manifests are rejected with
-//! an explicit error rather than silently skipped.
+//! The manifest, the keys, the value schema and the lifecycle are identical
+//! whichever loader opens a component; only the containment differs:
+//!
+//! | loader | opened by | containment | unload |
+//! |---|---|---|---|
+//! | in-process | `entry` factory | none — the code is the host | `on_unload` |
+//! | [`native`] | `.dll` | none — the module shares the host's authority | inverses, then `on_unload`, then `FreeLibrary` |
+//! | [`wasm`] | `.wasm` | linear memory only; no WASI, no imports but `cairn.*` | the instance is dropped |
+//!
+//! Only the WASM loader is a boundary. A `.dll` in a component directory is
+//! still arbitrary machine code running as the user (paper §6.3): the ABI
+//! mediates what the *host* hands over, not what the code does on its own. Do
+//! not describe that loader as a sandbox, and do not treat the WASM loader as
+//! an authenticity check — it bounds the damage, it does not vouch for intent.
 
 pub mod abi;
 pub mod bridge;
@@ -36,7 +44,10 @@ pub mod manifest;
 pub mod native;
 pub mod registry;
 pub mod sample;
+pub mod trust;
+pub mod view;
 pub mod value;
+pub mod wasm;
 
 pub use bridge::bridge_component;
 pub use host::{ExtError, Extension, ExtensionHandle, HostApi, LoadOutcome, Provided};
@@ -44,4 +55,7 @@ pub use keys::{HOST_SNAPSHOT_KEY, HOST_SNAPSHOT_SCHEMA, intern_key, validate_key
 pub use manifest::{ExtensionManifest, KeySpec, ModuleKind, PanelSpec};
 pub use native::NativeExtension;
 pub use registry::{ExtensionSet, ExtensionSpec, PanelEntry, ScanReport, default_factories};
+pub use trust::{Signature, TrustKind, TrustPolicy, TrustVerdict};
 pub use value::{ExtValue, HostBinding};
+pub use view::{VIEW_RENDERER, VIEW_SCHEMA, ViewNode};
+pub use wasm::WasmExtension;

@@ -462,6 +462,29 @@ impl Cairn {
                 return;
             }
         }
+        // A declarative panel's title lives in its manifest, not in the link
+        // that opened it: `CAIRN_PANE=panel:ext/id` and a palette entry both
+        // arrive with at best the panel id. One lookup keeps the tab strip and
+        // the navigator saying the same thing.
+        let mut kind = kind;
+        if let TabKind::ExtensionPanel {
+            extension,
+            panel,
+            title,
+            ..
+        } = &mut kind
+        {
+            if let Some(declared) = self
+                .workspace
+                .extensions
+                .specs
+                .iter()
+                .find(|spec| &spec.manifest.name == extension)
+                .and_then(|spec| spec.manifest.panels.iter().find(|p| &p.id == panel))
+            {
+                *title = declared.title.clone();
+            }
+        }
         // Keep the navigator in step with what was opened, the way an IDE does.
         self.section = match &kind {
             TabKind::Overview

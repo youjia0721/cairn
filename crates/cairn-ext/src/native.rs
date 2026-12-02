@@ -46,6 +46,7 @@ use crate::host::{
     ExtError, Extension, ExtensionHandle, ExtensionRef, HostApi, LoadOutcome, Provided,
 };
 use crate::manifest::{ExtensionManifest, ModuleKind};
+use crate::trust::{TrustPolicy, TrustVerdict};
 use crate::value::ExtValue;
 
 /// A `*const ExtensionExportsV1` that may cross threads. The pointee is static
@@ -74,6 +75,7 @@ struct ProvidedJson {
 pub struct NativeExtension {
     manifest: ExtensionManifest,
     path: PathBuf,
+    trust: TrustVerdict,
     /// One entry per live activation. Re-enabling a component creates a new
     /// fiber with a new handle, so this is a list, not a slot.
     loaded: Mutex<Vec<(ExtensionHandle, Loaded)>>,
@@ -84,7 +86,11 @@ impl NativeExtension {
     ///
     /// The path is canonicalised *and* checked against the canonical directory,
     /// so a symlink inside the directory cannot be used to step outside it.
-    pub fn open(manifest: ExtensionManifest, dir: &Path) -> Result<ExtensionRef, ExtError> {
+    pub fn open(
+        manifest: ExtensionManifest,
+        dir: &Path,
+        trust: &TrustPolicy,
+    ) -> Result<ExtensionRef, ExtError> {
         if manifest.module_kind() == ModuleKind::Wasm {
             return Err(ExtError::Failed(format!(
                 "{}: WASM modules are not loadable yet; this build only opens native libraries",
@@ -113,9 +119,16 @@ impl NativeExtension {
                 path.display()
             )));
         }
+        // Before LoadLibraryExW, because that call *is* the moment the code
+        // gains the host's authority. A signature check after the load would be
+        // a report, not a gate.
+        let verdict = trust.check_native(&path).map_err(|error| {
+            ExtError::Failed(format!("{}: {error}", manifest.name))
+        })?;
         Ok(Arc::new(NativeExtension {
             manifest,
             path,
+            trust: verdict,
             loaded: Mutex::new(Vec::new()),
         }))
     }
@@ -212,6 +225,10 @@ impl Extension for NativeExtension {
                 })
                 .collect(),
         })
+    }
+
+    fn trust(&self) -> Option<&TrustVerdict> {
+        Some(&self.trust)
     }
 
     fn on_unload(&self, handle: ExtensionHandle) {

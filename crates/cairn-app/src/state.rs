@@ -111,6 +111,19 @@ impl TabKind {
             }
             _ => {}
         }
+        // `panel:<extension>/<panel-id>` opens a declarative extension panel
+        // directly. Deep links and screenshot scripts need a way to name a
+        // panel without going through the navigator, and the manifest remains
+        // the only place the title and the view key are defined.
+        if let Some(rest) = spec.strip_prefix("panel:") {
+            let (extension, panel) = rest.split_once('/')?;
+            return Some(TabKind::ExtensionPanel {
+                extension: extension.to_string(),
+                panel: panel.to_string(),
+                title: panel.to_string(),
+                renderer: cairn_ext::VIEW_RENDERER.to_string(),
+            });
+        }
         if let Some(rest) = spec.strip_prefix("logs:") {
             let (namespace, pod) = rest.split_once('/')?;
             return Some(TabKind::Logs {

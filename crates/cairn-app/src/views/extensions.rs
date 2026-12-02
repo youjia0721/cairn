@@ -25,7 +25,9 @@ fn loader_badge(manifest: &ExtensionManifest, p: &Palette) -> AnyElement {
     let (text, color) = match manifest.module_kind() {
         ModuleKind::InProcess => ("in-process".to_string(), p.text_faint),
         ModuleKind::Native => (format!("native · {}", manifest.module), p.warning),
-        ModuleKind::Wasm => (format!("wasm · {}", manifest.module), p.info),
+        // The extra word matters: this is the only loader with a boundary, and
+        // the panel should not make the reader infer that from the file suffix.
+        ModuleKind::Wasm => (format!("wasm · sandboxed · {}", manifest.module), p.info),
     };
     badge(text, color, Some(p.elevated)).into_any_element()
 }
@@ -165,6 +167,19 @@ impl Render for ExtensionsView {
                                 None,
                             ))
                             .child(loader_badge(manifest, &p))
+                            .when(spec.trust.is_some(), |el| {
+                                let label = spec.trust.clone().unwrap_or_default();
+                                // Colour is about the strength of the claim:
+                                // a pin or a signature is evidence, an
+                                // unsigned exception is a decision the user
+                                // made and should keep seeing.
+                                let tone = if label.starts_with("unsigned") {
+                                    p.warning
+                                } else {
+                                    p.success
+                                };
+                                el.child(badge(label, tone, None))
+                            })
                             .child(badge(status, color, None))
                             .child(div().flex_1())
                             .child(toggle),
@@ -251,7 +266,7 @@ impl Render for ExtensionsView {
                     .text_size(px(10.5))
                     .text_color(p.text_faint)
                     .child(
-                        "Native modules run in-process with the host's own trust; there is no sandbox yet, and WASM is rejected in this build.",
+                        "A .dll runs in-process with the host's own trust: it is not sandboxed. A .wasm module can only touch its own linear memory — the host links no WASI, so file, network and clock imports have nothing to resolve to.",
                     ),
             )
             .children(report.errors.iter().take(3).map(|error| {

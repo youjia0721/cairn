@@ -9,6 +9,10 @@ members = [
     "crates/cairn-ai",
     "crates/cairn-app",
 ]
+# Example components are standalone crates on purpose: they are built for a
+# different target than the workspace and must not drag their dependencies into
+# the host's build graph.
+exclude = ["examples/wasm-component"]
 
 [workspace.package]
 version = "0.1.1"
@@ -25,9 +29,14 @@ cairn-ai = { path = "crates/cairn-ai" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+# WASM component runtime. Only the pieces needed to compile and run a module:
+# no WASI preview1/preview2, no component model, no async. A component that
+# imports `wasi_snapshot_preview1` therefore cannot even instantiate.
+wasmtime = { version = "51.0.0", default-features = false, features = ["std", "cranelift", "runtime"] }
 anyhow = "1"
 thiserror = "2"
 parking_lot = "0.12"
+sha2 = "0.10"
 
 [profile.dev]
 opt-level = 1

@@ -22,7 +22,11 @@ pub const PROVIDER_MANIFEST: &str = r#"{
   "version": "1.0.0",
   "description": "Publishes a greeting built from the host's cluster snapshot.",
   "provides": [
-    {"key": "acme.hello/greeting@1", "schema": "acme.hello/greeting.v1"}
+    {"key": "acme.hello/greeting@1", "schema": "acme.hello/greeting.v1"},
+    {"key": "acme.hello/board@1", "schema": "cairn.view/panel.v1"}
+  ],
+  "panels": [
+    {"id": "board", "title": "Component status", "icon": "blocks", "view": "acme.hello/board@1"}
   ],
   "injects": [
     {"key": "cairn.host/cluster-snapshot@1", "schema": "cairn.host/cluster-snapshot.v1"}
@@ -94,15 +98,71 @@ impl Extension for SampleProvider {
         };
         host.log(1, "hello: composed with the host snapshot");
         self.counters.provider_loads.fetch_add(1, Ordering::SeqCst);
+        // The panel is data, not code: this component has no idea what a
+        // widget is, and the host needs no code from it to draw one.
+        let board = json!({
+            "type": "column",
+            "gap": "md",
+            "children": [
+                {"type": "heading", "text": "What this component publishes"},
+                {
+                    "type": "text",
+                    "text": "Rendered from acme.hello/board@1. This panel is a JSON tree — the host has no code for it.",
+                    "tone": "muted"
+                },
+                {"type": "divider"},
+                {
+                    "type": "key_value",
+                    "title": "Snapshot",
+                    "rows": [
+                        {"label": "Objects", "value": objects.to_string()},
+                        {"label": "Schema", "value": "cairn.view/panel.v1", "tone": "faint"}
+                    ]
+                },
+                {
+                    "type": "group",
+                    "title": "What this proves",
+                    "tone": "accent",
+                    "children": [
+                        {
+                            "type": "row",
+                            "gap": "sm",
+                            "children": [
+                                {"type": "badge", "text": "declarative", "tone": "success"},
+                                {"type": "badge", "text": "no host code", "tone": "info"}
+                            ]
+                        },
+                        {
+                            "type": "list",
+                            "items": [
+                                "a panel is a key with a schema, like any other value",
+                                "tokens, not pixels: the host owns typography and colour",
+                                "no event handlers — the view is a function of what is bound"
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        // Reject our own tree at load time rather than letting the panel render
+        // an error the author will only see later.
+        crate::view::parse(&board).map_err(ExtError::Failed)?;
+
         Ok(LoadOutcome {
             handle: next_handle(),
-            provided: vec![Provided {
-                key: "acme.hello/greeting@1".into(),
-                value: ExtValue::new(
-                    "acme.hello/greeting.v1",
-                    json!({ "message": "hello from a third-party component", "objects": objects }),
-                ),
-            }],
+            provided: vec![
+                Provided {
+                    key: "acme.hello/greeting@1".into(),
+                    value: ExtValue::new(
+                        "acme.hello/greeting.v1",
+                        json!({ "message": "hello from a third-party component", "objects": objects }),
+                    ),
+                },
+                Provided {
+                    key: "acme.hello/board@1".into(),
+                    value: ExtValue::new(crate::view::VIEW_SCHEMA, board),
+                },
+            ],
         })
     }
 
@@ -183,5 +243,17 @@ mod tests {
                 validate_key(&spec.key).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn the_declarative_panel_names_a_key_it_actually_provides() {
+        let manifest = ExtensionManifest::parse(PROVIDER_MANIFEST).unwrap();
+        let panel = &manifest.panels[0];
+        assert!(panel.is_declarative());
+        assert_eq!(panel.renderer_id(), crate::view::VIEW_RENDERER);
+        let spec = manifest
+            .provided_spec(&panel.view)
+            .expect("a panel must name a key this component provides");
+        assert_eq!(spec.schema, crate::view::VIEW_SCHEMA);
     }
 }

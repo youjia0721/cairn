@@ -1,13 +1,13 @@
 //! The stable ABI contract (specification §7).
 //!
-//! P1 loads components in-process through [`crate::host::Extension`]. These
-//! types fix the C representation a P2 `cdylib` / WASM loader will use, so a
-//! third-party author can write against one contract today and have the same
-//! manifest, keys and byte protocol when dynamic loading arrives.
+//! This is the C representation shared by every component that is not compiled
+//! into the host. [`crate::native`] calls it across a `.dll` boundary; the WASM
+//! loader in [`crate::wasm`] keeps the same manifest, keys and byte protocol but
+//! passes them through linear memory instead of pointers, because a WASM module
+//! has no address space in common with the host. A third-party author therefore
+//! writes against one contract and chooses the containment they need.
 //!
-//! The native loader in [`crate::native`] is the first real caller; the rules
-//! it relies on are written down here because they are part of the contract,
-//! not implementation details:
+//! The rules below are part of the contract, not implementation details:
 //!
 //! * **Size query.** Both buffer-taking calls (`get`, `on_load`) are called
 //!   first with `out_cap == 0`. The callee must answer with the number of bytes

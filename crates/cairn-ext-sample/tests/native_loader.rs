@@ -97,7 +97,18 @@ struct Fixture {
 impl Fixture {
     /// `build_manifest` receives the unique module file name, so the manifest
     /// and the copied file can never disagree.
+    ///
+    /// The sample DLL is not Authenticode-signed — it is built on the spot —
+    /// so the fixture has to opt in explicitly, which is exactly what a user
+    /// would do for an unsigned component.
     fn new(build_manifest: impl FnOnce(&str) -> String) -> Fixture {
+        Fixture::new_with_policy(build_manifest, Some(r#"{"allow_unsigned": true}"#))
+    }
+
+    fn new_with_policy(
+        build_manifest: impl FnOnce(&str) -> String,
+        trust_json: Option<&str>,
+    ) -> Fixture {
         let index = UNIQUE.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!(
             "cairn-native-test-{}-{index}",
@@ -110,6 +121,9 @@ impl Fixture {
         fs::copy(sample_dll(), component.join(&dll_name)).expect("copy module");
         fs::write(component.join("manifest.json"), build_manifest(&dll_name))
             .expect("write manifest");
+        if let Some(policy) = trust_json {
+            fs::write(root.join("trust.json"), policy).expect("write trust policy");
+        }
         Fixture {
             root,
             component,
@@ -244,6 +258,7 @@ fn the_abi_capability_check_still_applies_to_native_code() {
     let ext = cairn_ext::NativeExtension::open(
         set.specs[0].manifest.clone(),
         &fixture.component,
+        &cairn_ext::TrustPolicy::allow_all(),
     )
     .expect("open the module");
     let host = carve_out::empty_host();
@@ -277,4 +292,27 @@ mod carve_out {
     pub fn empty_host() -> HostApi {
         HostApi::new(BTreeMap::new(), BTreeMap::new())
     }
+}
+
+#[test]
+fn an_unsigned_module_is_refused_until_the_directory_allows_it() {
+    // No trust.json: the default policy is strict. A .dll is arbitrary code
+    // with the user's rights, so the host refuses it before LoadLibraryExW and
+    // says what to write if the user really means it.
+    let fixture = Fixture::new_with_policy(|dll| manifest(dll, true), None);
+    let set = ExtensionSet::from_dir(&fixture.root, &HashMap::new());
+    assert_eq!(set.len(), 0, "an unsigned module must not load");
+    let errors = set.report.errors.join("\n");
+    assert!(
+        errors.contains("unsigned"),
+        "the error says why: {errors}"
+    );
+    assert!(
+        errors.contains("trust.json"),
+        "the error says what to do: {errors}"
+    );
+    assert!(
+        !module_mapped(&fixture.dll_name),
+        "a refused module is never mapped into the process"
+    );
 }

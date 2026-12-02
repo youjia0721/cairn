@@ -186,16 +186,41 @@ correct.
 - `crates/cairn-kube/src/api.rs` 的动态 CRD 注册表是**进程全局**的，不是上下文绑定。
   这是现有代码的历史事实，测试必须放在独立二进制或合并测试以避免并行互相清空。
   新代码不得新增此类全局可变状态；改动此模块时须评估迁移到上下文绑定的方案。
-- Third-party components now come in two shapes: in-process factories (P1) and native
-  `cdylib` modules opened by the P2 loader (`crates/cairn-ext/src/native.rs`). A native
-  module is **still in-process and fully trusted**: no sandbox, no signature
-  verification, and `.wasm` manifests are rejected with an explicit error rather than
-  accepted and ignored. Only a process boundary would provide isolation; do not describe
-  the native loader as one. The manifest, value protocol and lifecycle contract are
-  identical across both loaders — a loader change that would require altering them is a
+- Third-party components come in three shapes: in-process factories, native `cdylib`
+  modules (`crates/cairn-ext/src/native.rs`) and WebAssembly modules
+  (`crates/cairn-ext/src/wasm.rs`). The manifest, value protocol and lifecycle contract
+  are identical across all three — a loader change that would require altering them is a
   design error, not a shortcut.
-- Third-party custom GPUI views remain impossible: `panels.renderer` may only name a
-  renderer compiled into the host. The declarative view protocol is not implemented.
+  - Only the **WASM** loader is a boundary: no WASI, two capability-checked imports, a
+    fresh instance per activation, 64 MiB of linear memory, and an instruction budget per
+    host→guest call. Do not weaken any of those budgets to make a component "just work";
+    a component that cannot fit is a component that needs a different shape.
+  - The **native** loader is **still in-process and fully trusted**. Do not describe it as
+    a sandbox, and do not let the existence of the WASM loader imply it is one.
+  - Authenticity is a third, separate property (`crates/cairn-ext/src/trust.rs`). A `.dll`
+    needs an Authenticode chain the OS trusts or a pinned SHA-256; a `.wasm` can only be
+    pinned, since WebAssembly has no OS-level signature. `extensions/trust.json` is
+    per-directory policy, and no file means strict. Do not weaken the default to
+    `allow_unsigned` because a component "just needs to work" — the exception is the
+    user's decision to record, and the panel must keep showing it afterwards.
+  - Never check a signature after the code is loaded. `WinVerifyTrust` runs before
+    `LoadLibraryExW`; a check that happens later is a log line, not a gate.
+  - `.wasm` used to be rejected with an explicit error and that error was the honest
+    answer at the time; it is not a precedent for rejecting a format silently.
+- Third-party UI is data. A panel either names a host renderer (`cairn.chat`) or a `view`
+  key carrying a `cairn.view/panel.v1` tree, which the host interprets
+  (`crates/cairn-app/src/views/declarative.rs`). There is no view-factory registration and
+  no path that loads third-party view code — that would make the host a plugin runtime
+  instead of a renderer of schemas.
+  - Nodes carry semantic tokens (`tone`, `gap`), never pixels, colours, or markup. Adding
+    a node type or renaming a tag is a schema-major change; renaming silently breaks every
+    component already published.
+  - The tree is untrusted input: `cairn_ext::view::parse` bounds depth, node count and text
+    length, and the renderer walks only a validated tree. Do not raise those limits to make
+    one panel "work".
+  - No event handlers exist. A panel is a function of what is bound in the context; making
+    it interactive needs a reverse channel with its own capability story, which is not in
+    this build. Do not fake it by polling host state from the renderer.
 - `Loader::hot_swap` 目前只有 `cairn-core/tests/composability.rs` 与 `cairn-ext` 测试调用，
   尚未接入 UI 入口。
 - AI 助手（`cairn-ai`）是**第一方 P1 组件**：它有自己的 manifest、走 `Loader::render`、

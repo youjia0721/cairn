@@ -1,0 +1,22 @@
+[package]
+name = "cairn-wasm-hello"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Example Cairn component compiled to WebAssembly: one provided key, one declared inject"
+
+[lib]
+crate-type = ["cdylib"]
+
+# Deliberately dependency-free: a component author should be able to build
+# this with nothing but `rustup target add wasm32-unknown-unknown`. The host
+# ABI is four exported functions and two imported ones, and none of them need
+# a library.
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

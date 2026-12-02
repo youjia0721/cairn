@@ -411,17 +411,49 @@ Screenshots: [Extensions panel](docs/screens/extensions.png) (both active),
 [after disabling the provider](docs/screens/extensions-cascade.png) (the dependent goes
 `pending`, fibers 7→6, no restart).
 
-Native components are loadable now (**P2 loader**): a manifest with `module` names a
-`.dll` beside it, the host resolves the file inside the component's own directory, calls
-its `cairn_extension_v1` export, and on unload runs the component's inverses, then
-`on_unload`, then `FreeLibrary` — the same load-effect/unload-inverse shape the core uses
-for everything else. `cargo build -p cairn-ext-sample` produces a working example, and
-`crates/cairn-ext/tests/native_loader.rs` asserts that the module really leaves the
-process afterwards. Two limits are real and stated wherever they matter: native code
-still runs **in-process with the host's trust** — there is no sandbox, and only a process
-boundary would give one — and `.wasm` manifests are rejected with an explicit error in
-this build. Third parties still cannot bring their own GPUI interface; they can only
-reference a host-compiled renderer such as `cairn.chat`.
+Components now load from code the host never compiled, in two flavours.
+
+A manifest with `module` naming a `.dll` beside it goes through the **native loader**: the
+file is resolved inside the component's own directory, its `cairn_extension_v1` export is
+called, and on unload the component's inverses run, then `on_unload`, then `FreeLibrary` —
+the same load-effect/unload-inverse shape the core uses for everything else.
+`cargo build -p cairn-ext-sample` produces a working example, and
+`crates/cairn-ext/tests/native_loader.rs` asserts the module really leaves the process
+afterwards. Native code runs **in-process with the host's trust**; it is not a sandbox.
+
+A manifest naming a `.wasm` goes through the **WASM loader**, which is one. The linker
+exposes exactly two imports, `cairn.host_get` (a declared key, same size-query protocol)
+and `cairn.host_log` — no WASI, no clock, no randomness, no threads. A module that imports
+`wasi_snapshot_preview1` does not fail a policy check; it cannot instantiate, because the
+host has no such function to hand over. Each activation gets a fresh instance, so unload
+is `drop` and nothing survives it: no handle table, no leak, no half-loaded state after a
+failure. Two budgets bound the blast radius: 64 MiB of linear memory and 200M
+instructions per host→guest call, so `loop (br 0)` traps instead of hanging the UI.
+`examples/wasm-component` is a dependency-free implementation of the ABI (build it with
+`rustup target add wasm32-unknown-unknown`), and `crates/cairn-ext/tests/wasm_loader.rs`
+loads it for real: the declared key resolves, an undeclared one comes back denied, a WASI
+importer and an endless loop both fail.
+
+Neither loader runs code just because it is there. `extensions/trust.json` is the policy
+for that directory: with no file, a dynamic component must carry an Authenticode signature
+the OS trusts (`.dll`) or a pinned SHA-256 (`.wasm` — WebAssembly has no OS-level
+signature), and `"allow_unsigned": true` is the explicit, per-directory exception. The
+check runs *before* `LoadLibraryExW` and before compilation; a signature inspected after
+the code is already in the process would be a report, not a gate. A malformed
+`trust.json` falls back to strict, so a typo can only make loading harder.
+
+Containment is still not authenticity: a correctly signed component can return wrong
+values, and a buggy one can burn its instruction budget on every call.
+
+A third party still does not ship GPUI code, but it can ship a real panel. A manifest
+panel either names a host renderer (`cairn.chat`) or a `view` key whose value is a small
+JSON tree — `heading`, `text`, `badge`, `divider`, `column`, `row`, `list`, `key_value`,
+`group`, each with a `tone` token and a `gap` — and the host interprets it. Tokens, not
+pixels: the component says "warning", the host decides what warning looks like, which is
+both why third-party panels match the rest of the app and why the tree is safe to render.
+`cairn_ext::view::parse` bounds depth, node count and text length, and there are no event
+handlers: a panel is a pure function of what is currently bound. The bundled
+`acme.hello` component ships one — open **Extend → Component status**.
 
 ## AI assistant (BYOK)
 
@@ -489,13 +521,16 @@ Not implemented, stated honestly:
   the local `kubectl` / `helm` CLIs. They are genuinely functional and fail honestly when
   the CLI is missing, but Cairn implements neither SPDY multiplexing nor Helm's chart
   rendering and three-way merge. Both are disabled on DEMO rather than simulated.
-- **Sandboxing**: native components load and unload for real (P2 loader), but they run
-  in-process with the host's trust. `.wasm` manifests are rejected rather than faked; an
-  execution boundary needs wasmtime or a separate process, neither of which is here.
-  There is also no signature verification yet: the loader opens what the manifest names.
+- **Sandboxing**: `.wasm` components get a real execution boundary (no WASI, two
+  capability-checked imports, bounded memory and instruction budget), but `.dll`
+  components do not: they run in-process with the host's trust, and only a process
+  boundary would change that. Authenticity is separate and weaker: a `.dll` needs a valid
+  Authenticode chain or a pinned hash, a `.wasm` can only be pinned, and neither says
+  anything about what the code computes.
 - **Third-party custom interfaces**: components provide capabilities and data; the host
-  renders the UI. Contributing a new GPUI view needs a declarative renderer or a
-  controlled view-factory registration.
+  renders the UI. A declarative panel covers most of what a custom view was wanted for;
+  anything beyond that still needs either a new node type in the schema or a controlled
+  view-factory registration, and the latter would make the host a plugin runtime.
 
 All of these sit inside the component boundary: adding them does not require changing
 `cairn-core`. That is the point of the layering.

@@ -128,6 +128,15 @@ pub trait Extension: Send + Sync {
     /// `ctx.effect(...).on_dispose(...)`, so the core guarantees it runs once,
     /// in LIFO order, before the component's bindings are withdrawn.
     fn on_unload(&self, handle: ExtensionHandle);
+
+    /// How the loader authenticated this component's code, when it did.
+    ///
+    /// `None` means "this question does not apply": a host-compiled component
+    /// has no file to sign. `Some` is evidence, not a promise — see
+    /// [`crate::trust`] for what each verdict actually establishes.
+    fn trust(&self) -> Option<&crate::trust::TrustVerdict> {
+        None
+    }
 }
 
 /// A convenience alias for registries.

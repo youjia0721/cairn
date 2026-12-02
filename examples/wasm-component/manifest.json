@@ -1,0 +1,14 @@
+{
+  "name": "acme.wasm-hello",
+  "version": "1.0.0",
+  "description": "Example sandboxed component: reads one declared key, is denied an undeclared one, and reports both.",
+  "module": "component.wasm",
+  "provides": [
+    { "key": "acme.wasm-hello/greeting@1", "schema": "acme.wasm-hello/greeting.v1" }
+  ],
+  "injects": [
+    { "key": "cairn.host/cluster-snapshot@1", "schema": "cairn.host/cluster-snapshot.v1" }
+  ],
+  "capabilities": ["cluster.read"],
+  "external_effects": []
+}
