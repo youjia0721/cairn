@@ -82,9 +82,12 @@ enum Menu {
     None,
     Cluster,
     Namespace,
+    /// Pick a context to open in a *new* session, leaving the current one alone.
+    AddSession,
 }
 
 pub struct Cairn {
+    /// The active session's workspace. Parks live in `sessions`.
     pub workspace: Workspace,
     focus: FocusHandle,
     section: Section,
@@ -101,6 +104,9 @@ pub struct Cairn {
     counter: usize,
     /// Kubeconfig contexts, refreshed whenever the cluster menu opens.
     contexts: Vec<cairn_kube::kubeconfig::KubeContext>,
+    /// Every open cluster session, including the active one.
+    sessions: Vec<SessionSlot>,
+    active_session: usize,
     _ticker: gpui_kit::Task<()>,
 }
 
@@ -119,6 +125,24 @@ enum MenuAction {
     Demo,
     Context(String),
     Namespace(Option<String>),
+    /// Open this source in a new session instead of replacing the current one.
+    NewSession(String),
+}
+
+/// One cluster session. Exactly one slot — the active one — has `workspace:
+/// None`, because its workspace is mounted in `Cairn::workspace`. Everything
+/// else is parked but alive: its context, fibers, watches and tabs keep their
+/// state, which is what makes switching instant and lossless.
+struct SessionSlot {
+    title: String,
+    workspace: Option<Workspace>,
+    detail: Option<Entity<views::detail::DetailView>>,
+    ai_view: Option<Entity<views::assistant::AssistantView>>,
+    ai_open: bool,
+    /// Which navigator group was open in this session, so switching back lands
+    /// where the operator left off instead of on another cluster's section.
+    section: Section,
+    last_version: u64,
 }
 
 /// One row of the command palette. Commands open a pane; objects open the pane
@@ -189,6 +213,7 @@ impl Cairn {
                 }
             }
         };
+        let session_title = source.label();
         let workspace = Workspace::new(source);
         let palette_input = cx.new(|cx| TextBox::new("Type a command, resource or object…", cx));
 
@@ -250,6 +275,16 @@ impl Cairn {
             last_version: 0,
             counter: 0,
             contexts,
+            sessions: vec![SessionSlot {
+                title: session_title,
+                workspace: None,
+                detail: None,
+                ai_view: None,
+                ai_open: false,
+                section: Section::Cluster,
+                last_version: 0,
+            }],
+            active_session: 0,
             _ticker: ticker,
         };
         // The palette owns a list, so it owns the arrow keys and Enter. Wiring
@@ -295,6 +330,49 @@ impl Cairn {
                 view.palette_input
                     .update(cx, |input, cx| input.set_text(query, cx));
                 view.focus_palette(window, cx);
+            }
+        }
+        // Debug hook: open a second session at startup (`demo` or a context
+        // name), so the hotbar can be exercised in screenshots.
+        if let Ok(spec) = std::env::var("CAIRN_EXTRA_SESSION") {
+            let spec = spec.trim().to_string();
+            if !spec.is_empty() {
+                let source = if spec.eq_ignore_ascii_case("demo") {
+                    Some(cairn_kube::ClusterSource::Demo)
+                } else {
+                    view.contexts
+                        .iter()
+                        .find(|context| context.name == spec)
+                        .map(cairn_kube::ClusterSource::from_context)
+                };
+                if let Some(source) = source {
+                    view.open_session(source, window, cx);
+                    // Optional pane in the *new* session, so a screenshot can
+                    // prove that switching carries each session's own tabs.
+                    if let Ok(spec) = std::env::var("CAIRN_EXTRA_PANE") {
+                        if let Some(kind) = TabKind::parse(&spec) {
+                            view.open(kind, window, cx);
+                        }
+                    }
+                    view.switch_session(0, cx);
+                }
+            }
+        }
+        // Debug hook: switch to a session after a delay, to exercise the swap
+        // in a real window (screenshots, smoke tests).
+        if let Ok(index) = std::env::var("CAIRN_SWITCH_SESSION") {
+            if let Ok(index) = index.trim().parse::<usize>() {
+                let delay = std::env::var("CAIRN_SWITCH_DELAY_MS")
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .unwrap_or(1500);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay))
+                        .await;
+                    let _ = this.update(cx, |this, cx| this.switch_session(index, cx));
+                })
+                .detach();
             }
         }
         // Only an explicit request that matched nothing needs a word: the
@@ -450,11 +528,109 @@ impl Cairn {
         cx.notify();
     }
 
+    /// Mount another session. Nothing is torn down: the outgoing workspace is
+    /// parked with its fibers, tabs, drawer and assistant intact, and the
+    /// incoming one resumes exactly where it was.
+    fn switch_session(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index == self.active_session || index >= self.sessions.len() {
+            return;
+        }
+        let Some(incoming) = self.sessions[index].workspace.take() else {
+            return;
+        };
+        let outgoing = std::mem::replace(&mut self.workspace, incoming);
+
+        let old = self.active_session;
+        let old_detail = self.detail.take();
+        let old_ai = self.ai_view.take();
+        self.sessions[old].workspace = Some(outgoing);
+        self.sessions[old].last_version = self.last_version;
+        self.sessions[old].detail = old_detail;
+        self.sessions[old].ai_view = old_ai;
+        self.sessions[old].ai_open = self.ai_open;
+        self.sessions[old].section = self.section;
+
+        self.last_version = self.sessions[index].last_version;
+        self.detail = self.sessions[index].detail.take();
+        self.ai_view = self.sessions[index].ai_view.take();
+        self.ai_open = self.sessions[index].ai_open;
+        self.section = self.sessions[index].section;
+        self.active_session = index;
+        self.menu = Menu::None;
+        cx.notify();
+    }
+
+    /// Session chips are the only place a cluster is named, so two sessions on
+    /// the same context must not read as one. Append an ordinal only when the
+    /// base name is already taken.
+    fn unique_session_title(&self, base: &str, skip_active: bool) -> String {
+        let existing: Vec<String> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !(skip_active && *index == self.active_session))
+            .map(|(_, slot)| slot.title.clone())
+            .collect();
+        dedupe_session_title(&existing, base)
+    }
+
+    /// Open a cluster in its own session, next to whatever is already open.
+    fn open_session(
+        &mut self,
+        source: cairn_kube::ClusterSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self.unique_session_title(&source.label(), false);
+        let workspace = Workspace::new(source);
+        self.sessions.push(SessionSlot {
+            title,
+            workspace: Some(workspace),
+            detail: None,
+            ai_view: None,
+            ai_open: false,
+            section: Section::Cluster,
+            last_version: 0,
+        });
+        let index = self.sessions.len() - 1;
+        self.switch_session(index, cx);
+        if self.workspace.tabs.is_empty() {
+            self.open(TabKind::Overview, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_session(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.sessions.len() <= 1 || index >= self.sessions.len() {
+            return;
+        }
+        if index == self.active_session {
+            let next = if index + 1 < self.sessions.len() {
+                index + 1
+            } else {
+                index - 1
+            };
+            self.switch_session(next, cx);
+        }
+        let mut slot = self.sessions.remove(index);
+        if index < self.active_session {
+            self.active_session -= 1;
+        }
+        if let Some(mut workspace) = slot.workspace.take() {
+            // Closing a session is an unload: every pane, watch and extension
+            // it installed is reverted before the context goes away.
+            workspace.shutdown();
+        }
+        cx.notify();
+    }
+
     /// Switch the cluster component's configuration. The loader rebuilds the
     /// fiber, every pane reacts, and nothing else in the process is disturbed.
     pub fn connect(&mut self, source: cairn_kube::ClusterSource, cx: &mut Context<Self>) {
         let label = source.label();
         self.workspace.set_cluster_source(source);
+        let title = self.unique_session_title(&label, true);
+        self.sessions[self.active_session].title = title;
         match self.workspace.cluster_failure() {
             Some(error) => self.toast(format!("{label}: {error}"), 2, cx),
             None => self.toast(format!("connected to {label}"), 1, cx),
@@ -931,8 +1107,23 @@ fn panel_icon(name: &str) -> IconName {
     }
 }
 
-/// How well one object matches a palette query. Lower scores sort first;
-/// `None` means it does not match at all. Kept pure so the ranking can be
+/// Give a session a title that is unique among the ones already open. Two
+/// connections to the same context must be distinguishable in the hotbar.
+fn dedupe_session_title(existing: &[String], base: &str) -> String {
+    if !existing.iter().any(|title| title == base) {
+        return base.to_string();
+    }
+    let mut ordinal = 2;
+    loop {
+        let candidate = format!("{base} ({ordinal})");
+        if !existing.iter().any(|title| title == &candidate) {
+            return candidate;
+        }
+        ordinal += 1;
+    }
+}
+
+/// How well one object matches a palette query. Lower scores sort first;/// `None` means it does not match at all. Kept pure so the ranking can be
 /// tested without a window.
 fn palette_match_score(
     name: &str,
@@ -1100,6 +1291,7 @@ impl Render for Cairn {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
+                            .child(self.session_bar(cx))
                             .child(self.tabstrip(cx))
                             .child(
                                 div()
@@ -1349,8 +1541,35 @@ impl Cairn {
                 }
                 rows
             }
-            Menu::Namespace => {
+            Menu::AddSession => {
                 let mut rows = vec![MenuRow {
+                    label: "cairn-demo".into(),
+                    detail: Some("simulated cluster · in memory".into()),
+                    active: false,
+                    icon: IconName::Play,
+                    action: MenuAction::NewSession("demo".into()),
+                }];
+                for context in &self.contexts {
+                    rows.push(MenuRow {
+                        label: context.name.clone(),
+                        detail: Some(context.server.clone()),
+                        active: false,
+                        icon: IconName::Server,
+                        action: MenuAction::NewSession(context.name.clone()),
+                    });
+                }
+                if self.contexts.is_empty() {
+                    rows.push(MenuRow {
+                        label: "No kubeconfig contexts found".into(),
+                        detail: Some("set KUBECONFIG or add ~/.kube/config".into()),
+                        active: false,
+                        icon: IconName::Server,
+                        action: MenuAction::None,
+                    });
+                }
+                rows
+            }
+            Menu::Namespace => {                let mut rows = vec![MenuRow {
                     label: "All namespaces".into(),
                     detail: None,
                     active: self.workspace.namespace.is_none(),
@@ -1408,12 +1627,33 @@ impl Cairn {
                     .cursor_pointer()
                     .when(active, |el| el.bg(p.accent_soft))
                     .hover(|s| s.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _window, cx| {
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                         this.menu = Menu::None;
                         match &action {
                             MenuAction::None => {}
                             MenuAction::Demo => {
                                 this.connect(cairn_kube::ClusterSource::Demo, cx);
+                            }
+                            MenuAction::NewSession(name) => {
+                                let name = name.clone();
+                                let source = if name.eq_ignore_ascii_case("demo") {
+                                    Some(cairn_kube::ClusterSource::Demo)
+                                } else {
+                                    cairn_kube::kubeconfig::discover()
+                                        .into_iter()
+                                        .find(|candidate| candidate.name == name)
+                                        .map(|context| {
+                                            cairn_kube::ClusterSource::from_context(&context)
+                                        })
+                                };
+                                match source {
+                                    Some(source) => this.open_session(source, window, cx),
+                                    None => this.toast(
+                                        format!("context {name} is no longer available"),
+                                        2,
+                                        cx,
+                                    ),
+                                }
                             }
                             MenuAction::Context(name) => {
                                 let name = name.clone();
@@ -1653,6 +1893,106 @@ impl Cairn {
                                 0.0
                             }),
                     ),
+            )
+    }
+
+    /// The cluster hotbar: one chip per open session, plus a way to open more.
+    /// A chip is a whole context kept alive, not a filter over one connection.
+    fn session_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let count = self.sessions.len();
+        let chips: Vec<AnyElement> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                let active = index == self.active_session;
+                let weak_switch = cx.entity().downgrade();
+                let weak_close = cx.entity().downgrade();
+                let title = slot.title.clone();
+                div()
+                    .id(SharedString::from(format!("session-{index}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(p.elevated))
+                    .hover(|style| style.bg(p.hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ =
+                            weak_switch.update(cx, |this, cx| this.switch_session(index, cx));
+                    })
+                    .child(dot(if active { p.success } else { p.text_faint }, 5.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(if active { p.text } else { p.text_muted })
+                            .child(title),
+                    )
+                    .when(count > 1, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("session-close-{index}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(3.0))
+                                .text_size(px(11.0))
+                                .text_color(p.text_faint)
+                                .hover(|style| {
+                                    style.bg(p.danger).text_color(gpui_kit::rgb(0x0b0e13))
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = weak_close
+                                        .update(cx, |this, cx| this.close_session(index, cx));
+                                })
+                                .child("×"),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(28.0))
+            .px(px(8.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.border_soft)
+            .children(chips)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("session-add")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.menu = if this.menu == Menu::AddSession {
+                            Menu::None
+                        } else {
+                            Menu::AddSession
+                        };
+                        if this.menu == Menu::AddSession {
+                            this.contexts = cairn_kube::kubeconfig::discover();
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon(IconName::Plus, 12.0, p.text_faint)),
             )
     }
 
@@ -2015,8 +2355,21 @@ fn kind_color_for(kind: &TabKind, p: cairn_ui::Palette) -> gpui_kit::Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::palette_match_score;
+    use super::{dedupe_session_title, palette_match_score};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn duplicate_session_titles_get_an_ordinal() {
+        assert_eq!(dedupe_session_title(&[], "docker-desktop"), "docker-desktop");
+        assert_eq!(
+            dedupe_session_title(&["docker-desktop".to_string()], "docker-desktop"),
+            "docker-desktop (2)"
+        );
+        assert_eq!(
+            dedupe_session_title(&["a".to_string(), "a (2)".to_string()], "a"),
+            "a (3)"
+        );
+    }
 
     fn score(name: &str, kind: &str, namespace: &str, query: &str) -> Option<u8> {
         palette_match_score(name, kind, namespace, &BTreeMap::new(), query)

@@ -421,6 +421,21 @@ impl Workspace {
             level,
         });
     }
+
+    /// Tear a session down when it is closed. Panes are retired first, then the
+    /// loader is rendered against an empty configuration (which unloads the
+    /// cluster, catalog and every extension through their own inverses), and
+    /// only then is the root context disposed. Nothing is left watching or
+    /// polling a cluster nobody is looking at.
+    pub fn shutdown(&mut self) {
+        for tab in self.tabs.drain(..) {
+            if let Some(fiber) = tab.fiber {
+                fiber.retire();
+            }
+        }
+        self.loader.render(&[]);
+        self.ctx.dispose();
+    }
 }
 
 pub fn base_entries(source: &ClusterSource) -> Vec<Entry> {
