@@ -101,6 +101,9 @@ pub struct Cairn {
     ai_view: Option<Entity<views::assistant::AssistantView>>,
     toast: Option<(String, u8, Instant)>,
     last_version: u64,
+    /// Last connection-status revision seen, so a connection that succeeds or
+    /// fails without moving an object still repaints.
+    last_status: u64,
     counter: usize,
     /// Kubeconfig contexts, refreshed whenever the cluster menu opens.
     contexts: Vec<cairn_kube::kubeconfig::KubeContext>,
@@ -143,6 +146,7 @@ struct SessionSlot {
     /// where the operator left off instead of on another cluster's section.
     section: Section,
     last_version: u64,
+    last_status: u64,
 }
 
 /// One row of the command palette. Commands open a pane; objects open the pane
@@ -260,9 +264,18 @@ impl Cairn {
                     .await;
                 let alive = this
                     .update(cx, |view, cx| {
+                        // Two revisions, because a connection can change state
+                        // without any object moving: it can fail, or come up on
+                        // an empty cluster.
                         let version = view.workspace.store_version();
-                        if version != view.last_version {
+                        let status = view
+                            .workspace
+                            .cluster()
+                            .map(|handle| handle.status_rev())
+                            .unwrap_or(0);
+                        if version != view.last_version || status != view.last_status {
                             view.last_version = version;
+                            view.last_status = status;
                             cx.notify();
                         }
                         if let Some((_, _, at)) = &view.toast {
@@ -293,6 +306,7 @@ impl Cairn {
             ai_view: None,
             toast: None,
             last_version: 0,
+            last_status: 0,
             counter: 0,
             contexts,
             sessions: vec![SessionSlot {
@@ -303,6 +317,7 @@ impl Cairn {
                 ai_open: false,
                 section: Section::Cluster,
                 last_version: 0,
+                last_status: 0,
             }],
             active_session: 0,
             _ticker: ticker,
@@ -588,12 +603,14 @@ impl Cairn {
         let old_ai = self.ai_view.take();
         self.sessions[old].workspace = Some(outgoing);
         self.sessions[old].last_version = self.last_version;
+        self.sessions[old].last_status = self.last_status;
         self.sessions[old].detail = old_detail;
         self.sessions[old].ai_view = old_ai;
         self.sessions[old].ai_open = self.ai_open;
         self.sessions[old].section = self.section;
 
         self.last_version = self.sessions[index].last_version;
+        self.last_status = self.sessions[index].last_status;
         self.detail = self.sessions[index].detail.take();
         self.ai_view = self.sessions[index].ai_view.take();
         self.ai_open = self.sessions[index].ai_open;
@@ -634,6 +651,7 @@ impl Cairn {
             ai_open: false,
             section: Section::Cluster,
             last_version: 0,
+            last_status: 0,
         });
         let index = self.sessions.len() - 1;
         self.switch_session(index, cx);
@@ -674,11 +692,26 @@ impl Cairn {
         self.workspace.set_cluster_source(source);
         let title = self.unique_session_title(&label, true);
         self.sessions[self.active_session].title = title;
-        match self.workspace.cluster_failure() {
-            Some(error) => self.toast(format!("{label}: {error}"), 2, cx),
-            None => self.toast(format!("connected to {label}"), 1, cx),
-        }
+        // The connection is started on a worker, so the handle exists before it
+        // knows anything. Report what it is doing right now rather than
+        // claiming success the first request has not earned yet.
+        let message = match self.workspace.cluster() {
+            Some(handle) => {
+                let status = handle.status();
+                match (status.connected, status.error) {
+                    (_, Some(error)) => (format!("{label}: {error}"), 2),
+                    (true, None) => (format!("connected to {label}"), 1),
+                    (false, None) => (format!("connecting to {label}…"), 1),
+                }
+            }
+            None => match self.workspace.cluster_failure() {
+                Some(error) => (format!("{label}: {error}"), 2),
+                None => (format!("connected to {label}"), 1),
+            },
+        };
+        self.toast(message.0, message.1, cx);
         self.last_version = 0;
+        self.last_status = 0;
         cx.notify();
     }
 
@@ -1408,7 +1441,7 @@ impl Render for Cairn {
                         this.sidebar_open = !this.sidebar_open;
                         cx.notify();
                     }))
-            .child(self.topbar(info.as_ref(), ns.as_deref(), status.connected, cx))
+            .child(self.topbar(info.as_ref(), ns.as_deref(), status, cx))
             .child(
                 div()
                     .flex()
@@ -1453,11 +1486,15 @@ impl Cairn {
         &self,
         info: Option<&cairn_kube::ClusterInfo>,
         ns: Option<&str>,
-        connected: bool,
+        status: cairn_kube::ConnectionStatus,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = palette(cx);
-        let connected = connected && info.is_some();
+        let connected = status.connected && info.is_some();
+        // A handle that exists but has neither connected nor failed is still
+        // trying: the first pass is on a worker, and calling that "disconnected"
+        // would be wrong for as long as a slow cluster takes to answer.
+        let connecting = info.is_some() && status.is_connecting();
         let name = info.map(|i| i.name.clone()).unwrap_or_else(|| "disconnected".into());
         let server = info.map(|i| i.server.clone()).unwrap_or_default();
         let namespace = ns.unwrap_or("All namespaces").to_string();
@@ -1526,7 +1563,16 @@ impl Cairn {
                         }
                         cx.notify();
                     }))
-                    .child(dot(if connected { p.success } else { p.danger }, 7.0))
+                    .child(dot(
+                        if connected {
+                            p.success
+                        } else if connecting {
+                            p.warning
+                        } else {
+                            p.danger
+                        },
+                        7.0,
+                    ))
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -2275,19 +2321,17 @@ impl Cairn {
             .text_size(px(10.5))
             .text_color(p.text_muted)
             .child(dot(
-                if self
-                    .workspace
-                    .connection_status()
-                    .map(|s| s.connected)
-                    .unwrap_or(false)
-                {
-                    p.success
-                } else {
-                    p.danger
+                match self.workspace.connection_status() {
+                    Some(status) if status.connected => p.success,
+                    Some(status) if status.is_connecting() => p.warning,
+                    _ => p.danger,
                 },
                 6.0,
             ))
-            .child(div().child(info.map(|i| i.version).unwrap_or_else(|| "—".into())))
+            .child(div().child(
+                info.map(|i| if i.version.is_empty() { "connecting…".to_string() } else { i.version })
+                    .unwrap_or_else(|| "—".into()),
+            ))
             .child(vdivider())
             .child(div().child(format!(
                 "{} nodes · {} pods · {} namespaces",

@@ -87,10 +87,47 @@ fn record_sample(handle: &ClusterHandle, store: &Store, available: bool) {
     );
 }
 
-/// Connect and start syncing. The returned handle stops the loop when it is
-/// dropped, which is what unloading the cluster component does.
-pub fn spawn(info: ClusterInfo, context: &KubeContext) -> Result<ClusterHandle, String> {
-    let client = Arc::new(KubeClient::from_context(context).map_err(|e| e.to_string())?);
+/// Start a connection and return at once.
+///
+/// Everything expensive happens on the worker: resolving credentials (which can
+/// mean running an `exec` plugin and waiting for a cloud token), discovery, and
+/// the first full pass over every kind. Doing that on the caller's thread — as
+/// this function used to — meant the window stopped painting for as long as the
+/// API server took, and forever if the server never answered, because each
+/// request carries its own 30 s read timeout. Progress and failure land on the
+/// handle's status, which the status bar already renders.
+pub fn spawn(info: ClusterInfo, context: KubeContext) -> ClusterHandle {
+    let store = Store::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let handle = ClusterHandle::new(info, store.clone(), move || {
+        stop.store(true, Ordering::Relaxed);
+    });
+    let thread_handle = handle.clone();
+    let spawned = thread::Builder::new()
+        .name("cairn-live-cluster".into())
+        .spawn(move || connect(thread_handle, context, store, flag));
+    if let Err(error) = spawned {
+        handle.mark_failed(format!("cannot start the connection thread: {error}"), 0);
+    }
+    handle
+}
+
+fn connect(handle: ClusterHandle, context: KubeContext, store: Arc<Store>, stop: Arc<AtomicBool>) {
+    let client = match KubeClient::from_context(&context) {
+        Ok(client) => Arc::new(client),
+        Err(error) => {
+            // A local failure: no credential, a certificate that will not parse,
+            // a plugin that refused. Retrying cannot change it, so the thread
+            // ends here and the reason stays on the handle.
+            handle.mark_failed(error.to_string(), 0);
+            return;
+        }
+    };
+    handle.attach_client(client.clone());
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
 
     // Ask the server what it serves before the first pass, so custom resources
     // are part of the very first sync instead of appearing a pass later.
@@ -117,71 +154,48 @@ pub fn spawn(info: ClusterInfo, context: &KubeContext) -> Result<ClusterHandle, 
             // cannot read them still gets the built-in kinds.
         }
     }
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
 
-    // A first pass runs before the handle is returned, so the first frame has
-    // data instead of an empty table.
     let probe = client.version();
-    let store = Store::new();
     let (synced, error) = sync_once(&client, &store);
-    match (&probe, &error) {
-        (_, Some(error)) if synced == 0 => {
-            return Err(format!("cannot reach {}: {error}", info.server));
-        }
-        _ => {}
+    if stop.load(Ordering::Relaxed) {
+        return;
     }
-
-    let mut info = info;
     if let Some(version) = probe {
-        info.version = version;
+        handle.set_version(version);
     }
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
-    let thread_store = store.clone();
-
-    let handle = ClusterHandle::new(info, store.clone(), move || {
-        stop.store(true, Ordering::Relaxed);
-    });
-
-    handle.attach_client(client.clone());
-
     let metrics = sync_metrics(&client, &store);
     record_sample(&handle, &store, metrics.is_some());
-
-    if let Some(error) = &error {
-        handle.mark_failed(error.clone(), synced);
-    } else {
-        handle.mark_connected(synced);
+    match &error {
+        Some(error) if synced == 0 => {
+            handle.mark_failed(format!("cannot reach {}: {error}", handle.info().server), 0);
+        }
+        Some(error) => handle.mark_failed(error.clone(), synced),
+        None => handle.mark_connected(synced),
     }
 
-    let thread_handle = handle.clone();
-    thread::Builder::new()
-        .name("cairn-live-cluster".into())
-        .spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                thread::sleep(INTERVAL);
-                if flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let (synced, error) = sync_once(&client, &thread_store);
-                let metrics = sync_metrics(&client, &thread_store);
-                record_sample(&thread_handle, &thread_store, metrics.is_some());
-                match error {
-                    None => thread_handle.mark_connected(synced),
-                    Some(error) => {
-                        thread_handle.mark_failed(error, synced);
-                        // Back off a little longer when the cluster is unhappy.
-                        for _ in 0..(BACKOFF.as_secs() / INTERVAL.as_secs()) {
-                            if flag.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            thread::sleep(INTERVAL);
-                        }
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(INTERVAL);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let (synced, error) = sync_once(&client, &store);
+        let metrics = sync_metrics(&client, &store);
+        record_sample(&handle, &store, metrics.is_some());
+        match error {
+            None => handle.mark_connected(synced),
+            Some(error) => {
+                handle.mark_failed(error, synced);
+                // Back off a little longer when the cluster is unhappy.
+                for _ in 0..(BACKOFF.as_secs() / INTERVAL.as_secs()) {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
                     }
+                    thread::sleep(INTERVAL);
                 }
             }
-        })
-        .map_err(|e| format!("cannot start sync thread: {e}"))?;
-
-    Ok(handle)
+        }
+    }
 }

@@ -355,6 +355,23 @@ impl Render for ResourceListView {
                 .child(empty(IconName::CloudOff, title, hint))
                 .into_any_element();
         };
+        if !cluster.status().connected && cluster.store().version() == 0 {
+            // No rows have ever arrived: either the first pass is still running
+            // or it failed. An empty table would read as a cluster with nothing
+            // in it, so show the reason instead.
+            let (title, hint) = self
+                .workbench
+                .upgrade()
+                .map(|wb| wb.read(cx).workspace.disconnected_message())
+                .unwrap_or_else(|| ("Connecting".into(), String::new()));
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .p(px(24.0))
+                .child(empty(IconName::CloudOff, title, hint))
+                .into_any_element();
+        }
         let store = cluster.store();
         let namespace = self.namespace(cx);
         let query = self.filter.read(cx).text().to_string();

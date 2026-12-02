@@ -188,7 +188,7 @@ pub fn cluster_component() -> Component {
                         user: found.user.clone(),
                         namespace: namespace.clone(),
                     };
-                    live::spawn(info, &found).map_err(|e| e.to_string())?
+                    live::spawn(info, found)
                 }
                 ClusterSource::Url { server } => {
                     return Err(format!(

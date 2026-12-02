@@ -1,6 +1,7 @@
 //! The cluster handle every view depends on.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -44,6 +45,15 @@ pub struct ConnectionStatus {
     pub error: Option<String>,
 }
 
+impl ConnectionStatus {
+    /// A handle that exists but has neither connected nor failed is still
+    /// connecting: the first pass runs off the UI thread, and saying
+    /// "disconnected" during it would be a lie in the other direction.
+    pub fn is_connecting(&self) -> bool {
+        !self.connected && self.error.is_none()
+    }
+}
+
 /// One sample of cluster-wide usage, in percent.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MetricPoint {
@@ -65,9 +75,14 @@ impl MetricsHistory {
 }
 
 pub struct HandleInner {
-    pub info: ClusterInfo,
+    /// Mutable only for the server version, which arrives from the first
+    /// background probe rather than from the kubeconfig.
+    pub info: Mutex<ClusterInfo>,
     pub store: Arc<Store>,
     status: Mutex<ConnectionStatus>,
+    /// Bumped on every status change so the window can repaint when a
+    /// connection succeeds or fails without any object having moved.
+    status_rev: AtomicU64,
     /// Present for live clusters: the actions that write need a real endpoint.
     client: Mutex<Option<Arc<crate::client::KubeClient>>>,
     history: Mutex<MetricsHistory>,
@@ -92,17 +107,25 @@ pub struct ClusterHandle(Arc<HandleInner>);
 impl ClusterHandle {
     pub fn new(info: ClusterInfo, store: Arc<Store>, stop: impl FnOnce() + Send + Sync + 'static) -> ClusterHandle {
         ClusterHandle(Arc::new(HandleInner {
-            info,
+            info: Mutex::new(info),
             store,
             status: Mutex::new(ConnectionStatus::default()),
+            status_rev: AtomicU64::new(0),
             client: Mutex::new(None),
             history: Mutex::new(MetricsHistory::default()),
             stop: Mutex::new(Some(Box::new(stop))),
         }))
     }
 
-    pub fn info(&self) -> &ClusterInfo {
-        &self.0.info
+    pub fn info(&self) -> ClusterInfo {
+        self.0.info.lock().clone()
+    }
+
+    /// Fill in the server version once the first probe answered. Separate from
+    /// `info` because it is the only field learned after the handle exists.
+    pub fn set_version(&self, version: String) {
+        self.0.info.lock().version = version;
+        self.0.status_rev.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn store(&self) -> Arc<Store> {
@@ -142,8 +165,15 @@ impl ClusterHandle {
         self.0.status.lock().clone()
     }
 
+    /// Monotonic counter over status changes, cheap enough to poll at the
+    /// window's 220 ms tick.
+    pub fn status_rev(&self) -> u64 {
+        self.0.status_rev.load(Ordering::Relaxed)
+    }
+
     pub fn set_status(&self, status: ConnectionStatus) {
         *self.0.status.lock() = status;
+        self.0.status_rev.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Mark the connection as ready with `synced` objects.
@@ -153,6 +183,7 @@ impl ClusterHandle {
             synced,
             error: None,
         };
+        self.0.status_rev.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Mark the connection as broken, keeping the reason.
@@ -162,6 +193,7 @@ impl ClusterHandle {
             synced,
             error: Some(error.into()),
         };
+        self.0.status_rev.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn shutdown(&self) {

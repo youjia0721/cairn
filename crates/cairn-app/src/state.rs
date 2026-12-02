@@ -329,9 +329,9 @@ impl Workspace {
         }
     }
 
-    /// What to say when there is no cluster handle. Two different situations
+    /// What to say when there is no cluster data. Two different situations
     /// look alike from the outside and must not share one sentence: nothing is
-    /// configured at all, or a configured context could not be reached.
+    /// configured at all, or a configured context has not produced data yet.
     pub fn disconnected_message(&self) -> (String, String) {
         match &self.cluster_source {
             ClusterSource::None => (
@@ -341,11 +341,27 @@ impl Workspace {
                  cluster — from the menu in the title bar."
                     .to_string(),
             ),
-            source => (
-                format!("Cannot reach {}", source.label()),
-                self.cluster_failure()
-                    .unwrap_or_else(|| "the connection failed, and no reason was reported".into()),
-            ),
+            source => {
+                let status = self.connection_status().unwrap_or_default();
+                if status.is_connecting() {
+                    // A handle exists and the first pass is in flight: this is
+                    // not a failure, and showing an error here would teach the
+                    // operator to ignore the real one.
+                    return (
+                        format!("Connecting to {}", source.label()),
+                        "The first request is on its way; the window stays responsive while it \
+                         is answered."
+                            .to_string(),
+                    );
+                }
+                (
+                    format!("Cannot reach {}", source.label()),
+                    status
+                        .error
+                        .or_else(|| self.cluster_failure())
+                        .unwrap_or_else(|| "the connection failed, and no reason was reported".into()),
+                )
+            }
         }
     }
 

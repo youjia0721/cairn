@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
@@ -71,6 +72,11 @@ fn context_for(server: String) -> KubeContext {
         key_path: None,
         key_data: None,
         insecure: false,
+        username: None,
+        password: None,
+        exec: None,
+        auth_provider: None,
+        base_dir: PathBuf::from("."),
     }
 }
 

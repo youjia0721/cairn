@@ -50,6 +50,19 @@ impl Render for OverviewView {
                 .child(empty(IconName::CloudOff, title, hint))
                 .into_any_element();
         };
+        if !cluster.status().connected && cluster.store().version() == 0 {
+            // Either the first pass is in flight, or it came back empty-handed.
+            // Zeroed counters with "all ready" underneath them describe a
+            // healthy empty cluster, which is the one thing this is not. A
+            // cluster that *had* data keeps showing it: a stale snapshot beats
+            // a blank screen, and the status bar carries the error.
+            let (title, hint) = wb.read(cx).workspace.disconnected_message();
+            return div()
+                .flex()
+                .flex_1()
+                .child(empty(IconName::CloudOff, title, hint))
+                .into_any_element();
+        }
         let store = cluster.store();
         let summary: Summary = store.summary();
         let history = cluster.metrics_history();

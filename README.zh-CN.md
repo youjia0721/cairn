@@ -162,10 +162,17 @@ Cairn.exe --diagnose
 
 `cairn-kube` 现在带一个真正的 API 客户端（`client.rs` / `live.rs`）：
 
-- 读同一份 kubeconfig，用其中的 CA、客户端证书/私钥或 bearer token 建 TLS；
+- 读同一份 kubeconfig，认证方式与 `kubectl` 对齐：客户端证书（内联或文件，相对路径按
+  kubeconfig 所在目录解析）、bearer token（内联或 `tokenFile`）、basic auth、
+  `auth-provider` 里存着的 token，以及 **`exec` 凭据插件**——`aws eks get-token`、
+  `gke-gcloud-auth-plugin`、`kubelogin`、`oidc-login` 等按厂商的方式真实执行，token
+  过期时自动重新获取；
 - 按 `api/v1` 与 `apis/<group>/<version>` 的路径列取 22 种资源；
 - 每 3 秒做一次全量快照（列取 → 替换该类型的本地快照），连不上时退避到 6 秒并把错误
-  一路显示到状态栏、集群胶囊和设置页。
+  一路显示到状态栏、集群胶囊和设置页；
+- 连接不再阻塞窗口：凭据解析、discovery 与首次快照都在工作线程上，数据到达前面板显示
+  「连接中」；被拒绝的请求会写明用的是哪种凭据——`credentials: bearer token · the
+  kubeconfig token may have expired`——而不是一个孤零零的 `401`。
 
 在顶栏点开**集群胶囊** → 直接选一个 context 即可连接；或 Settings → Cluster → **Connect**。
 启动时默认连接 kubeconfig 的 `current-context`（与 `kubectl` 一致）。机器上完全没有

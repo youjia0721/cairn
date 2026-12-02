@@ -5,6 +5,7 @@ pub mod api;
 pub mod client;
 pub mod cluster;
 pub mod component;
+pub mod exec;
 pub mod helm;
 pub mod kubeconfig;
 pub mod live;

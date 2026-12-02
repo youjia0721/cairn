@@ -197,12 +197,20 @@ whose fiber count is live — you can watch every panel be a fiber.
 
 `cairn-kube` contains a real API client (`client.rs` / `live.rs`):
 
-- it reads the same kubeconfig and builds TLS from its CA and client certificate/key, or a
-  bearer token;
+- it reads the same kubeconfig and authenticates the way `kubectl` does: a client
+  certificate (inline or from a file, with relative paths resolved against the kubeconfig
+  that contains them), a bearer token (inline or from `tokenFile`), basic auth, the stored
+  token of an `auth-provider` block, or an **`exec` credential plugin** — `aws eks
+  get-token`, `gke-gcloud-auth-plugin`, `kubelogin`, `oidc-login` and friends are run as
+  the vendor ships them, and their token is refreshed when it expires;
 - it lists 22 resource kinds through `api/v1` and `apis/<group>/<version>` paths;
 - every 3 seconds it takes a full snapshot (list, then replace that kind's snapshot). When
   the server is unreachable it backs off to 6 seconds and surfaces the error in the status
-  bar, the cluster chip and the settings page.
+  bar, the cluster chip and the settings page;
+- connecting never blocks the window: credential resolution, discovery and the first
+  snapshot run on a worker, and the pane says *connecting* until data arrives. A refused
+  request names the credential that was sent — `credentials: bearer token · the kubeconfig
+  token may have expired` — instead of a bare `401`.
 
 Click the **cluster chip** in the top bar and pick a context, or use Settings → Cluster →
 **Connect**. At startup Cairn uses the kubeconfig's `current-context`, like `kubectl`.

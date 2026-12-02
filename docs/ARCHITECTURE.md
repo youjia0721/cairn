@@ -182,7 +182,7 @@ This chain is the desktop-IDE equivalent of Koishi's "disable a plugin" in paper
 
 | | simulated cluster `mock.rs` | real cluster `client.rs` + `live.rs` |
 |---|---|---|
-| source | generated in-process, drifts every 1.2 s | kubeconfig → rustls (mTLS) → API server |
+| source | generated in-process, drifts every 1.2 s | kubeconfig → credential (certificate / token / `exec` plugin) → rustls (mTLS) → API server |
 | sync | writes the store directly | a full snapshot per 3 s round (`replace_kind`), backing off 6 s on failure |
 | types | 22 built in | built-ins plus CRDs discovered from `/api` and `/apis` (`intern`ed into `&'static str`) |
 | writes | mutate the local snapshot (Apply/Create go through `store.upsert`) | DELETE / `/scale` merge-patch / `restartedAt` annotation / rollout undo PUT / `pods/log` GET / create POST / replace PUT |
@@ -191,6 +191,22 @@ This chain is the desktop-IDE equivalent of Koishi's "disable a plugin" in paper
 
 Both paths are exposed through the same `ClusterHandle` (store + status + optional client), so
 panels, Catalog and the Composition inspector distinguish them in not one line of code.
+
+Credentials are resolved once, before the first request, from whatever the kubeconfig declares:
+a client certificate (relative paths resolved against the kubeconfig's own directory), a bearer
+token, basic auth, an `auth-provider`'s stored token, or an `exec` plugin run as a child process
+with `KUBERNETES_EXEC_INFO` and a 20 s deadline. The plugin's token is cached with its
+`expirationTimestamp` and re-fetched when it expires or when the server answers 401, which is
+retried once. A 401 that survives the retry carries the mechanism that was used, so the next
+step is visible: the message says `credentials: exec plugin \`aws\``, not `HTTP 401`.
+
+`live::spawn` returns before any of that happens. Credential resolution, discovery and the first
+snapshot run on the `cairn-live-cluster` thread; the component publishes the handle immediately
+with status "connecting", and the status bar, the cluster pill and the empty-state screen all
+render from `ConnectionStatus` (connected / connecting / failed, plus the last error). Doing that
+work on the caller's thread — which is the UI thread when the chip is clicked — froze the window
+for as long as the API server took, and for the full read timeout of every request when it never
+answered at all.
 
 The Exec panel knows which backend it has: with a client it delegates to `kubectl exec`,
 without one it uses a simulated shell — because SPDY multiplexing should not pretend to have

@@ -6,14 +6,16 @@
 //! which is honest about what it does and keeps the failure modes simple.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
+use parking_lot::Mutex;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::Value;
 
-use crate::kubeconfig::KubeContext;
+use crate::exec::{self, ExecCredential};
+use crate::kubeconfig::{CredentialKind, ExecSpec, KubeContext};
 
 #[derive(Debug, Clone)]
 pub enum ClientError {
@@ -34,10 +36,138 @@ impl std::fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
+/// The credential a request carries, and where it came from.
+///
+/// The distinction is not bookkeeping: when the API server answers 401, the
+/// only useful sentence is one that names what was sent. `exec` is the one
+/// mechanism whose token can be refreshed mid-session, so it is also the only
+/// one with a retry path.
+struct Auth {
+    kind: CredentialKind,
+    token: Mutex<Option<String>>,
+    basic: Option<String>,
+    exec: Option<ExecSpec>,
+    expires: Mutex<Option<SystemTime>>,
+    /// Why the last refresh attempt failed, if it did. Kept so a 401 after a
+    /// failed plugin run can say what the plugin said.
+    last_error: Mutex<Option<String>>,
+}
+
+impl Auth {
+    fn new(context: &KubeContext, material: &Material) -> Auth {
+        Auth {
+            kind: context.credential_kind(),
+            token: Mutex::new(material.token.clone()),
+            basic: material.basic.clone(),
+            exec: material.exec.clone(),
+            expires: Mutex::new(material.expires),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    fn refreshable(&self) -> bool {
+        self.exec.is_some()
+    }
+
+    /// Re-run the plugin and adopt what it returned. Only tokens are refreshed:
+    /// a certificate baked into the TLS configuration would need a new agent,
+    /// so a rotated certificate is reported as "reconnect" rather than silently
+    /// keeping the old one.
+    fn refresh(&self) -> Result<(), ClientError> {
+        let Some(spec) = &self.exec else {
+            return Ok(());
+        };
+        match exec::run(spec) {
+            Ok(credential) => {
+                if let Some(token) = credential.token {
+                    *self.token.lock() = Some(token);
+                }
+                *self.expires.lock() = credential.expires;
+                *self.last_error.lock() = None;
+                Ok(())
+            }
+            Err(error) => {
+                *self.last_error.lock() = Some(error.clone());
+                Err(ClientError::Config(error))
+            }
+        }
+    }
+
+    /// Cheap check before spending a request: an expired certificate-based
+    /// credential cannot be fixed by refreshing, so only tokens are refreshed
+    /// here.
+    fn token(&self) -> Option<String> {
+        let expired = self
+            .expires
+            .lock()
+            .is_some_and(|at| credential_expired(at, SystemTime::now()));
+        if expired && self.exec.is_some() && self.token.lock().is_some() {
+            // Best effort: if the plugin fails, the request goes out with the
+            // stale token and the 401 path reports the plugin's own message.
+            let _ = self.refresh();
+        }
+        self.token.lock().clone()
+    }
+
+    fn header(&self) -> Option<String> {
+        if let Some(token) = self.token() {
+            return Some(format!("Bearer {token}"));
+        }
+        self.basic.as_ref().map(|basic| format!("Basic {basic}"))
+    }
+
+    fn describe(&self) -> String {
+        match &self.kind {
+            CredentialKind::AuthProvider(name) => {
+                format!("auth-provider `{name}` (stored token, not refreshed)")
+            }
+            other => other.label(),
+        }
+    }
+
+    /// One sentence that turns "401 Unauthorized" into a next step.
+    fn hint(&self) -> &'static str {
+        match &self.kind {
+            CredentialKind::Exec(_) => {
+                "the plugin ran and its credential was rejected; run `kubectl get nodes` to see \
+                 the plugin's own error"
+            }
+            CredentialKind::AuthProvider(_) => {
+                "the stored token has probably expired; `kubectl get nodes` refreshes it in the \
+                 kubeconfig, then reconnect"
+            }
+            CredentialKind::BearerToken => {
+                "the kubeconfig token may have expired; refresh it and reconnect"
+            }
+            CredentialKind::ClientCertificate => {
+                "the client certificate may be expired or not trusted by this cluster"
+            }
+            CredentialKind::Basic(_) => "the username or password was rejected",
+            CredentialKind::None => {
+                "no credential was sent: the kubeconfig user entry declares none that Cairn can \
+                 use (token, client certificate, exec plugin, auth-provider or basic auth)"
+            }
+        }
+    }
+}
+
+fn credential_expired(at: SystemTime, now: SystemTime) -> bool {
+    now + Duration::from_secs(30) >= at
+}
+
+/// Everything the connection needs before the first request.
+struct Material {
+    token: Option<String>,
+    basic: Option<String>,
+    identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    exec: Option<ExecSpec>,
+    expires: Option<SystemTime>,
+}
+
 /// A connection to one API server.
 pub struct KubeClient {
     base: String,
-    token: Option<String>,
+    auth: Arc<Auth>,
     agent: ureq::Agent,
 }
 
@@ -55,6 +185,17 @@ impl KubeClient {
                     .into(),
             ));
         }
+        if let Some(problem) = context.credential_problem() {
+            return Err(ClientError::Config(format!(
+                "context `{}`: {problem}",
+                context.name
+            )));
+        }
+
+        let mut material = resolve_credentials(context)?;
+        // The identity goes into the TLS configuration; the rest stays in `Auth`
+        // so a rotated token can be adopted without rebuilding the agent.
+        let identity = material.identity.take();
 
         let mut builder = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(8))
@@ -63,18 +204,61 @@ impl KubeClient {
             .user_agent("cairn/0.1 (+gpui)");
 
         if context.server.starts_with("https://") {
-            builder = builder.tls_config(tls_config(context)?);
+            builder = builder.tls_config(tls_config(context, identity)?);
         }
 
         Ok(KubeClient {
             base: context.server.trim_end_matches('/').to_string(),
-            token: context.token.clone(),
+            auth: Arc::new(Auth::new(context, &material)),
             agent: builder.build(),
         })
     }
 
+    /// Which mechanism this connection authenticates with. Shown in the
+    /// Extensions/connection diagnostics and in 401 messages.
+    pub fn credentials(&self) -> String {
+        self.auth.describe()
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base, path)
+    }
+
+    fn authorize(&self, request: ureq::Request) -> ureq::Request {
+        match self.auth.header() {
+            Some(value) => request.set("Authorization", &value),
+            None => request,
+        }
+    }
+
+    /// Send a request; a 401 from a credential plugin whose token has rotated is
+    /// retried once with a fresh token. Everything else is returned untouched.
+    fn call(
+        &self,
+        attempt: impl Fn() -> Result<ureq::Response, ureq::Error>,
+    ) -> Result<ureq::Response, ureq::Error> {
+        match attempt() {
+            Err(ureq::Error::Status(401, _)) if self.auth.refreshable() => {
+                let _ = self.auth.refresh();
+                attempt()
+            }
+            other => other,
+        }
+    }
+
+    /// The error for a request the server refused, with the credential that was
+    /// used and what to do about it when the answer was 401.
+    fn api_error(&self, code: u16, path: &str, body: String) -> ClientError {
+        let mut message = format!("HTTP {code} on {path}: {body}");
+        if code == 401 {
+            message.push_str(&format!(" · credentials: {}", self.auth.describe()));
+            message.push_str(" · ");
+            message.push_str(self.auth.hint());
+            if let Some(error) = self.auth.last_error.lock().as_ref() {
+                message.push_str(&format!(" · the plugin said: {error}"));
+            }
+        }
+        ClientError::Api(message)
     }
 
     /// GET a document and parse it as JSON.
@@ -84,25 +268,16 @@ impl KubeClient {
     }
 
     pub fn get_text(&self, path: &str) -> Result<String, ClientError> {
-        let mut request = self
-            .agent
-            .get(&self.url(path))
-            .set("Accept", "application/json");
-        if let Some(token) = &self.token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
-        }
-        match request.call() {
+        let url = self.url(path);
+        match self.call(|| {
+            self.authorize(self.agent.get(&url).set("Accept", "application/json"))
+                .call()
+        }) {
             Ok(response) => response
                 .into_string()
                 .map_err(|e| ClientError::Transport(e.to_string())),
             Err(ureq::Error::Status(code, response)) => {
-                let body: String = response
-                    .into_string()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(240)
-                    .collect();
-                Err(ClientError::Api(format!("HTTP {code} on {path}: {body}")))
+                Err(self.api_error(code, path, snippet(response)))
             }
             Err(error) => Err(ClientError::Transport(format!("{path}: {error}"))),
         }
@@ -144,20 +319,11 @@ impl KubeClient {
 
     /// DELETE an object by path.
     pub fn delete(&self, path: &str) -> Result<(), ClientError> {
-        let mut request = self.agent.delete(&self.url(path));
-        if let Some(token) = &self.token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
-        }
-        match request.call() {
+        let url = self.url(path);
+        match self.call(|| self.authorize(self.agent.delete(&url)).call()) {
             Ok(_) => Ok(()),
             Err(ureq::Error::Status(code, response)) => {
-                let body: String = response
-                    .into_string()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(240)
-                    .collect();
-                Err(ClientError::Api(format!("HTTP {code} on DELETE {path}: {body}")))
+                Err(self.api_error(code, &format!("DELETE {path}"), snippet(response)))
             }
             Err(error) => Err(ClientError::Transport(format!("DELETE {path}: {error}"))),
         }
@@ -168,27 +334,22 @@ impl KubeClient {
     pub fn merge_patch(&self, path: &str, patch: &Value) -> Result<Value, ClientError> {
         let body = serde_json::to_string(patch)
             .map_err(|e| ClientError::Api(format!("cannot encode patch: {e}")))?;
-        let mut request = self
-            .agent
-            .patch(&self.url(path))
-            .set("Content-Type", "application/merge-patch+json")
-            .set("Accept", "application/json");
-        if let Some(token) = &self.token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
-        }
-        match request.send_string(&body) {
+        let url = self.url(path);
+        match self.call(|| {
+            self.authorize(
+                self.agent
+                    .patch(&url)
+                    .set("Content-Type", "application/merge-patch+json")
+                    .set("Accept", "application/json"),
+            )
+            .send_string(&body)
+        }) {
             Ok(response) => {
                 let text = response.into_string().unwrap_or_default();
                 serde_json::from_str(&text).map_err(|e| ClientError::Api(e.to_string()))
             }
             Err(ureq::Error::Status(code, response)) => {
-                let body: String = response
-                    .into_string()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(240)
-                    .collect();
-                Err(ClientError::Api(format!("HTTP {code} on PATCH {path}: {body}")))
+                Err(self.api_error(code, &format!("PATCH {path}"), snippet(response)))
             }
             Err(error) => Err(ClientError::Transport(format!("PATCH {path}: {error}"))),
         }
@@ -208,32 +369,29 @@ impl KubeClient {
     fn write_json(&self, method: &str, path: &str, body: &Value) -> Result<Value, ClientError> {
         let payload = serde_json::to_string(body)
             .map_err(|error| ClientError::Api(format!("cannot encode body: {error}")))?;
-        let mut request = match method {
-            "POST" => self.agent.post(&self.url(path)),
-            "PUT" => self.agent.put(&self.url(path)),
-            other => return Err(ClientError::Config(format!("unsupported method {other}"))),
+        if method != "POST" && method != "PUT" {
+            return Err(ClientError::Config(format!("unsupported method {method}")));
         }
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json");
-        if let Some(token) = &self.token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
-        }
-        match request.send_string(&payload) {
+        let url = self.url(path);
+        let send = || {
+            let builder = if method == "POST" {
+                self.agent.post(&url)
+            } else {
+                self.agent.put(&url)
+            };
+            let request = builder
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json");
+            self.authorize(request).send_string(&payload)
+        };
+        match self.call(send) {
             Ok(response) => {
                 let text = response.into_string().unwrap_or_default();
                 serde_json::from_str(&text)
                     .map_err(|error| ClientError::Api(format!("{method} {path}: {error}")))
             }
             Err(ureq::Error::Status(code, response)) => {
-                let body: String = response
-                    .into_string()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(400)
-                    .collect();
-                Err(ClientError::Api(format!(
-                    "HTTP {code} on {method} {path}: {body}"
-                )))
+                Err(self.api_error(code, &format!("{method} {path}"), snippet(response)))
             }
             Err(error) => Err(ClientError::Transport(format!("{method} {path}: {error}"))),
         }
@@ -366,7 +524,10 @@ fn collect_resources(client: &KubeClient, prefix: &str, out: &mut Vec<Discovered
     }
 }
 
-fn tls_config(context: &KubeContext) -> Result<Arc<rustls::ClientConfig>, ClientError> {
+fn tls_config(
+    context: &KubeContext,
+    identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+) -> Result<Arc<rustls::ClientConfig>, ClientError> {
     let mut roots = RootCertStore::empty();
 
     match ca_pem(context)? {
@@ -394,7 +555,7 @@ fn tls_config(context: &KubeContext) -> Result<Arc<rustls::ClientConfig>, Client
 
     let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
 
-    let config = match identity(context)? {
+    let config = match identity {
         Some((certs, key)) => builder
             .with_client_auth_cert(certs, key)
             .map_err(|e| ClientError::Config(format!("client certificate rejected: {e}")))?,
@@ -402,6 +563,74 @@ fn tls_config(context: &KubeContext) -> Result<Arc<rustls::ClientConfig>, Client
     };
 
     Ok(Arc::new(config))
+}
+
+/// Turn the context into the credential the connection will actually send.
+///
+/// Order follows `kubectl`: an `exec` block wins because a context that has one
+/// keeps no usable token in the file; otherwise a certificate pair, then a
+/// token (inline, from `tokenFile`, or left behind by an `auth-provider`), then
+/// basic auth. A context with none of these is allowed to try anonymously — the
+/// cluster may genuinely allow it — and a 401 then says exactly that.
+fn resolve_credentials(context: &KubeContext) -> Result<Material, ClientError> {
+    if let Some(spec) = &context.exec {
+        let credential = exec::run(spec)
+            .map_err(|error| ClientError::Config(format!("context `{}`: {error}", context.name)))?;
+        let identity = identity_from_exec(&credential, context)?;
+        return Ok(Material {
+            token: credential.token,
+            basic: None,
+            identity,
+            exec: Some(spec.clone()),
+            expires: credential.expires,
+        });
+    }
+
+    let identity = identity_from_context(context)?;
+    let basic = context
+        .username
+        .as_deref()
+        .filter(|user| !user.is_empty())
+        .map(|user| {
+            let joined = format!("{}:{}", user, context.password.clone().unwrap_or_default());
+            base64::engine::general_purpose::STANDARD.encode(joined)
+        });
+    let token = context
+        .token
+        .clone()
+        .filter(|token| !token.trim().is_empty())
+        .or_else(|| context.auth_provider_token().map(str::to_string));
+
+    Ok(Material {
+        token,
+        basic,
+        identity,
+        exec: None,
+        expires: None,
+    })
+}
+
+fn identity_from_exec(
+    credential: &ExecCredential,
+    context: &KubeContext,
+) -> Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>, ClientError> {
+    match (&credential.client_certificate, &credential.client_key) {
+        (Some(cert), Some(key)) => parse_identity(cert, key, "exec plugin"),
+        (Some(_), None) => Err(ClientError::Config(format!(
+            "context `{}`: the exec plugin returned a client certificate but no key",
+            context.name
+        ))),
+        (None, _) => Ok(None),
+    }
+}
+
+fn snippet(response: ureq::Response) -> String {
+    response
+        .into_string()
+        .unwrap_or_default()
+        .chars()
+        .take(240)
+        .collect()
 }
 
 fn decode_maybe_base64(data: &str) -> Vec<u8> {
@@ -428,7 +657,7 @@ fn ca_pem(context: &KubeContext) -> Result<Option<String>, ClientError> {
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-fn identity(
+fn identity_from_context(
     context: &KubeContext,
 ) -> Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>, ClientError> {
     let Some(cert_bytes) = read_file_or(&context.cert_path, &context.cert_data) else {
@@ -437,12 +666,26 @@ fn identity(
     let Some(key_bytes) = read_file_or(&context.key_path, &context.key_data) else {
         return Ok(None);
     };
+    parse_identity(&cert_bytes, &key_bytes, "kubeconfig")
+}
 
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_bytes.as_slice())
+fn parse_identity(
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+    source: &str,
+) -> Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>, ClientError> {
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut &cert_bytes[..])
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| ClientError::Config(format!("bad client certificate: {e}")))?;
-    let key = rustls_pemfile::private_key(&mut key_bytes.as_slice())
-        .map_err(|e| ClientError::Config(format!("bad client key: {e}")))?
-        .ok_or_else(|| ClientError::Config("client key contained no key".into()))?;
+        .map_err(|e| ClientError::Config(format!("bad client certificate from {source}: {e}")))?;
+    if certs.is_empty() {
+        return Err(ClientError::Config(format!(
+            "client certificate from {source} contained no certificate"
+        )));
+    }
+    let key = rustls_pemfile::private_key(&mut &key_bytes[..])
+        .map_err(|e| ClientError::Config(format!("bad client key from {source}: {e}")))?
+        .ok_or_else(|| {
+            ClientError::Config(format!("client key from {source} contained no key"))
+        })?;
     Ok(Some((certs, key)))
 }
