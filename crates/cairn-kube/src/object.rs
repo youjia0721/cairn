@@ -11,6 +11,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+/// Decode one value of a Secret's `data` map for display. The API stores these
+/// base64-encoded; a payload that is not valid UTF-8 has no text form, so the
+/// caller falls back to showing its size instead of guessing an encoding.
+pub fn decode_secret(value: &str) -> Option<String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(value.trim())
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// Read a dotted path out of a JSON document.
 pub fn jstr<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
     path_get(v, path).and_then(|v| v.as_str())

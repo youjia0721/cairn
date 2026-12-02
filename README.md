@@ -35,6 +35,9 @@ Cairn 不只是"又一个 k9s 界面"。它把论文里的两个机制当成产�
   **编辑后 Apply**（LIVE 走 `PUT`，DEMO 改本地快照），对象事件；
   Pod 的每个容器有独立卡片：状态/重启/镜像/端口/挂载/探针、requests/limits、CPU/内存实时值与 sparkline；
   Node 显示地址、系统信息、taints、capacity/allocatable、conditions、CPU/内存/Pods 用量与该节点 Pod 列表。
+  Workload 之外的常用类型也有专门视图：Job/CronJob 的完成数与调度、Service 的 selector 与匹配 Pod、
+  Ingress 的规则与 TLS、RBAC 的 rules/subjects、ConfigMap 的键值、Secret 的键（默认掩码，可在本地解码查看）、
+  PVC/PV 的容量与绑定、HPA 的目标与当前值。CronJob 可一键 Suspend / Resume（LIVE 走 `PATCH`）。
 - **日志面板**：LIVE 通过 `pods/log` 拉取真实容器日志（1 秒 tail 轮询）、容器选择、Previous、
   错误提示；DEMO 使用合成流。级别着色、文本过滤、跟随/暂停、行数统计。
 - **Create 资源**：`Ctrl+K → New resource`，YAML 模板 + 编辑器提交；LIVE 走 `POST` 到 API server，
@@ -49,7 +52,8 @@ Cairn 不只是"又一个 k9s 界面"。它把论文里的两个机制当成产�
 - **Catalog**：集群服务的全部资源类型，按类别分组，带对象计数——包括 API discovery 发现的 CRD。
 - **Composition**：运行时的 fiber 检查器——每个 fiber 的状态、声明的余效应、解析到的提供者、
   安装的绑定、以及一条事件流。这里可以一键停用/启用集群组件，观察整个界面如何响应。
-- **命令面板**：`Ctrl+K`，跳转到任意资源类型或面板。
+- **命令面板**：`Ctrl+K`，输入即搜——命令、资源类型，以及集群里真实对象的名字、命名空间、
+  标签（`svc`/`deploy`/`cm` 这类别名同样识别）。回车直接打开对象详情，`↑`/`↓` 选择。
 - **主题**：深色/浅色。
 - **可折叠侧栏**：`Ctrl+B`，窄屏时把空间还给表格。
 

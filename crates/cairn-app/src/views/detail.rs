@@ -33,6 +33,8 @@ pub struct DetailView {
     edit_state: Option<Entity<TextareaState>>,
     edit_error: Option<String>,
     applying: bool,
+    /// Secret values stay masked until the operator asks for them.
+    secret_revealed: bool,
     scroll: ScrollHandle,
     yaml_scroll: UniformListScrollHandle,
     /// Latest usage per pod/container key; the drawer keeps a small window so
@@ -83,6 +85,7 @@ impl DetailView {
             edit_state: None,
             edit_error: None,
             applying: false,
+            secret_revealed: false,
             scroll: ScrollHandle::new(),
             yaml_scroll: UniformListScrollHandle::new(),
             usage_history: HashMap::new(),
@@ -413,7 +416,7 @@ impl Render for DetailView {
                 }
             }
             2 => self.events(&resource, &cluster, cx),
-            _ => self.details(&resource, cx),
+            _ => self.details(&resource, &cluster, cx),
         };
 
         let tabs = segmented(
@@ -476,6 +479,16 @@ impl DetailView {
             resource.kind,
             "Deployment" | "StatefulSet" | "DaemonSet"
         );
+
+        // A CronJob's only reversible switch is `spec.suspend`: it stops future
+        // runs without touching the schedule or the history.
+        let suspendable = resource.kind == "CronJob";
+        let suspended = jbool(&resource.raw, "spec.suspend").unwrap_or(false);
+        let weak_suspend = self.workbench.clone();
+        let store_suspend = cluster.store();
+        let suspend_client = cluster.client();
+        let suspend_uid = resource.uid.clone();
+        let suspend_path = live_path(resource);
 
         let weak_logs = self.workbench.clone();
         let pod_namespace = resource.namespace.clone().unwrap_or_default();
@@ -653,6 +666,52 @@ impl DetailView {
                     },
                 ))
             })
+            .when(suspendable, |el| {
+                el.child(action_button(
+                    "cronjob-suspend",
+                    if suspended { IconName::Play } else { IconName::Pause },
+                    if suspended { "Resume" } else { "Suspend" },
+                    if suspended { p.success } else { p.warning },
+                    move |_, _, cx| {
+                        let target = !suspended;
+                        if let (Some(client), Some(path)) =
+                            (suspend_client.clone(), suspend_path.clone())
+                        {
+                            let _ = weak_suspend.update(cx, |_, cx| {
+                                cx.spawn(async move |workbench, cx| {
+                                    let patch = serde_json::json!({"spec": {"suspend": target}});
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move { client.merge_patch(&path, &patch) })
+                                        .await;
+                                    let _ = workbench.update(cx, |this, cx| match result {
+                                        Ok(_) => this.toast(
+                                            if target {
+                                                "CronJob suspended"
+                                            } else {
+                                                "CronJob resumed"
+                                            },
+                                            1,
+                                            cx,
+                                        ),
+                                        Err(error) => {
+                                            this.toast(format!("suspend failed: {error}"), 2, cx)
+                                        }
+                                    });
+                                })
+                                .detach();
+                            });
+                        } else if let Some(resource) = store_suspend.get(&suspend_uid) {
+                            let mut value = resource.raw.as_ref().clone();
+                            value["spec"]["suspend"] = serde_json::json!(target);
+                            if let Some(next) = Resource::parse(resource.kind, value) {
+                                store_suspend.upsert(next);
+                            }
+                            let _ = weak_suspend.update(cx, |_, cx| cx.notify());
+                        }
+                    },
+                ))
+            })
             .when(is_pod, |el| {
                 let namespace = pod_namespace.clone();
                 let pod = pod_name.clone();
@@ -714,7 +773,12 @@ impl DetailView {
             .into_any_element()
     }
 
-    fn details(&mut self, resource: &Resource, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+    fn details(
+        &mut self,
+        resource: &Resource,
+        cluster: &cairn_kube::ClusterHandle,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
         let p = palette(cx);
         let raw = resource.raw.as_ref();
         let mut sections: Vec<AnyElement> = Vec::new();
@@ -764,7 +828,19 @@ impl DetailView {
             "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => {
                 sections.push(self.workload_details(raw, cx))
             }
-            "Service" | "Ingress" => sections.push(self.network_details(raw, cx)),
+            "Job" => sections.push(self.job_details(raw, cx)),
+            "CronJob" => sections.push(self.cronjob_details(raw, cx)),
+            "Service" => sections.push(self.service_details(raw, cluster, cx)),
+            "Ingress" => sections.push(self.ingress_details(raw, cx)),
+            "EndpointSlice" => sections.push(self.endpoint_slice_details(raw, cx)),
+            "ConfigMap" => sections.push(self.config_map_details(raw, cx)),
+            "Secret" => sections.push(self.secret_details(raw, cx)),
+            "Role" | "ClusterRole" => sections.push(self.role_details(raw, cx)),
+            "RoleBinding" | "ClusterRoleBinding" => sections.push(self.binding_details(raw, cx)),
+            "ServiceAccount" => sections.push(self.service_account_details(raw, cx)),
+            "PersistentVolumeClaim" => sections.push(self.claim_details(raw, cx)),
+            "PersistentVolume" => sections.push(self.volume_details(raw, cx)),
+            "HorizontalPodAutoscaler" => sections.push(self.hpa_details(raw, cx)),
             _ => {}
         }
 
@@ -1280,7 +1356,186 @@ impl DetailView {
             .into_any_element()
     }
 
-    fn network_details(&self, raw: &serde_json::Value, _cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+    fn job_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let _ = palette(cx);
+        let conditions: Vec<AnyElement> = jarr(raw, "status.conditions")
+            .iter()
+            .map(|condition| {
+                mono_line(format!(
+                    "{}={}{}",
+                    jstr(condition, "type").unwrap_or("Condition"),
+                    jstr(condition, "status").unwrap_or("Unknown"),
+                    jstr(condition, "reason")
+                        .map(|reason| format!(" · {reason}"))
+                        .unwrap_or_default()
+                ))
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Job"))
+            .child(kv(
+                "Completions",
+                format!(
+                    "{} succeeded of {}",
+                    jint(raw, "status.succeeded").unwrap_or(0),
+                    jint(raw, "spec.completions")
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "—".to_string())
+                ),
+            ))
+            .child(kv(
+                "Pods",
+                format!(
+                    "{} active · {} failed",
+                    jint(raw, "status.active").unwrap_or(0),
+                    jint(raw, "status.failed").unwrap_or(0)
+                ),
+            ))
+            .child(kv(
+                "Parallelism",
+                jint(raw, "spec.parallelism")
+                    .unwrap_or(1)
+                    .to_string(),
+            ))
+            .child(kv(
+                "Backoff limit",
+                jint(raw, "spec.backoffLimit").unwrap_or(6).to_string(),
+            ))
+            .when_some(jint(raw, "spec.activeDeadlineSeconds"), |el, seconds| {
+                el.child(kv("Deadline", format!("{seconds}s")))
+            })
+            .when_some(jstr(raw, "status.startTime"), |el, start| {
+                el.child(kv("Started", start.to_string()))
+            })
+            .when_some(jstr(raw, "status.completionTime"), |el, end| {
+                el.child(kv("Completed", end.to_string()))
+            })
+            .when(!conditions.is_empty(), |el| {
+                el.child(div().mt(px(8.0)).child(section_title("Conditions")))
+                    .child(div().flex().flex_col().gap(px(2.0)).children(conditions))
+            })
+            .into_any_element()
+    }
+
+    fn cronjob_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let _ = palette(cx);
+        let suspended = jbool(raw, "spec.suspend").unwrap_or(false);
+        let active = jarr(raw, "status.active")
+            .iter()
+            .filter_map(|job| job.get("name").and_then(|name| name.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Schedule"))
+            .child(kv_mono(
+                "Cron",
+                jstr(raw, "spec.schedule").unwrap_or("—").to_string(),
+            ))
+            .when_some(jstr(raw, "spec.timeZone"), |el, zone| {
+                el.child(kv("Time zone", zone.to_string()))
+            })
+            .child(kv(
+                "Suspended",
+                if suspended { "yes — no new jobs" } else { "no" },
+            ))
+            .child(kv(
+                "Concurrency",
+                jstr(raw, "spec.concurrencyPolicy")
+                    .unwrap_or("Allow")
+                    .to_string(),
+            ))
+            .when_some(jint(raw, "spec.startingDeadlineSeconds"), |el, seconds| {
+                el.child(kv("Start deadline", format!("{seconds}s")))
+            })
+            .child(kv(
+                "History limits",
+                format!(
+                    "{} succeeded · {} failed",
+                    jint(raw, "spec.successfulJobsHistoryLimit").unwrap_or(3),
+                    jint(raw, "spec.failedJobsHistoryLimit").unwrap_or(1)
+                ),
+            ))
+            .when_some(jstr(raw, "status.lastScheduleTime"), |el, time| {
+                el.child(kv("Last scheduled", time.to_string()))
+            })
+            .when_some(jstr(raw, "status.lastSuccessfulTime"), |el, time| {
+                el.child(kv("Last success", time.to_string()))
+            })
+            .child(kv(
+                "Active jobs",
+                if active.is_empty() { "none".to_string() } else { active },
+            ))
+            .into_any_element()
+    }
+
+    fn service_details(
+        &self,
+        raw: &serde_json::Value,
+        cluster: &cairn_kube::ClusterHandle,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let selector = cairn_kube::object::path_get(raw, "spec.selector")
+            .and_then(|value| value.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let namespace = jstr(raw, "metadata.namespace");
+        // Pods matching the selector are shown as an approximation of the
+        // endpoints, and labelled as such: the authoritative answer is an
+        // EndpointSlice, which not every cluster exposes to every caller.
+        let matching: Vec<Resource> = if selector.is_empty() {
+            Vec::new()
+        } else {
+            cluster
+                .store()
+                .list("Pod", namespace)
+                .into_iter()
+                .filter(|pod| {
+                    selector.iter().all(|(key, wanted)| {
+                        wanted
+                            .as_str()
+                            .and_then(|wanted| {
+                                pod.labels
+                                    .get(key)
+                                    .map(|actual| actual.as_str() == wanted)
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .collect()
+        };
+        let ready = matching
+            .iter()
+            .filter(|pod| jstr(&pod.raw, "status.phase") == Some("Running"))
+            .count();
+        let selector_text = selector
+            .iter()
+            .map(|(key, value)| {
+                let text = value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value.to_string());
+                format!("{key}={text}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
         div()
             .flex()
             .flex_col()
@@ -1295,20 +1550,588 @@ impl DetailView {
                 "Cluster IP",
                 jstr(raw, "spec.clusterIP").unwrap_or("—").to_string(),
             ))
-            .child(kv(
-                "Ports",
-                jarr(raw, "spec.ports")
+            .when_some(jstr(raw, "spec.externalName"), |el, name| {
+                el.child(kv_mono("External name", name.to_string()))
+            })
+            .child(kv("Ports", service_ports(raw)))
+            .when(!selector_text.is_empty(), |el| {
+                el.child(kv(
+                    "Selector",
+                    if selector_text.is_empty() {
+                        "—".to_string()
+                    } else {
+                        selector_text.clone()
+                    },
+                ))
+                .child(kv(
+                    "Pods",
+                    format!("{ready}/{} matching pods ready", matching.len()),
+                ))
+                .when(!matching.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .mt(px(3.0))
+                            .children(matching.iter().take(8).map(|pod| {
+                                badge(
+                                    pod.name.clone(),
+                                    if jstr(&pod.raw, "status.phase") == Some("Running") {
+                                        p.success
+                                    } else {
+                                        p.text_muted
+                                    },
+                                    Some(p.elevated),
+                                )
+                            })),
+                    )
+                })
+            })
+            .when(jint(raw, "spec.sessionAffinityConfig.clientIP.timeoutSeconds").is_some(), |el| {
+                el.child(kv(
+                    "Session affinity",
+                    format!(
+                        "{} · {}s",
+                        jstr(raw, "spec.sessionAffinity").unwrap_or("ClientIP"),
+                        jint(raw, "spec.sessionAffinityConfig.clientIP.timeoutSeconds")
+                            .unwrap_or(0)
+                    ),
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn ingress_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let _ = palette(cx);
+        let mut routes: Vec<AnyElement> = Vec::new();
+        for rule in jarr(raw, "spec.rules") {
+            let host = jstr(rule, "host").unwrap_or("*");
+            let paths = jarr(rule, "http.paths");
+            if paths.is_empty() {
+                routes.push(mono_line(format!("{host} · no paths")));
+            }
+            for path in paths {
+                let service = jstr(path, "backend.service.name").unwrap_or("—");
+                let port = jstr(path, "backend.service.port.name")
+                    .map(str::to_string)
+                    .or_else(|| jint(path, "backend.service.port.number").map(|n| n.to_string()))
+                    .unwrap_or_else(|| "—".to_string());
+                routes.push(mono_line(format!(
+                    "{host}{} ({}) → {service}:{port}",
+                    jstr(path, "path").unwrap_or("/"),
+                    jstr(path, "pathType").unwrap_or("Prefix"),
+                )));
+            }
+        }
+        let tls: Vec<String> = jarr(raw, "spec.tls")
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{} → {}",
+                    jarr(entry, "hosts")
+                        .iter()
+                        .filter_map(|host| host.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    jstr(entry, "secretName").unwrap_or("—")
+                )
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Rules"))
+            .when_some(jstr(raw, "spec.ingressClassName"), |el, class| {
+                el.child(kv("Class", class.to_string()))
+            })
+            .when_some(jstr(raw, "spec.defaultBackend.service.name"), |el, name| {
+                el.child(kv_mono("Default backend", name.to_string()))
+            })
+            .when(routes.is_empty(), |el| el.child(kv("Routes", "—")))
+            .child(div().flex().flex_col().gap(px(3.0)).children(routes))
+            .when(!tls.is_empty(), |el| {
+                el.child(div().mt(px(8.0)).child(section_title("TLS")))
+                    .child(div().flex().flex_col().gap(px(3.0)).children(
+                        tls.into_iter().map(mono_line).collect::<Vec<_>>(),
+                    ))
+            })
+            .into_any_element()
+    }
+
+    fn endpoint_slice_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let _ = palette(cx);
+        let ports = jarr(raw, "ports")
+            .iter()
+            .map(|port| {
+                format!(
+                    "{} {}/{}",
+                    jstr(port, "name").unwrap_or(""),
+                    jint(port, "port").unwrap_or(0),
+                    jstr(port, "protocol").unwrap_or("TCP")
+                )
+                .trim()
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let endpoints: Vec<AnyElement> = jarr(raw, "endpoints")
+            .iter()
+            .map(|endpoint| {
+                let addresses = jarr(endpoint, "addresses")
                     .iter()
-                    .map(|port| {
-                        format!(
-                            "{}→{}",
-                            jint(port, "port").unwrap_or(0),
-                            jint(port, "targetPort").unwrap_or(0)
-                        )
-                    })
+                    .filter_map(|address| address.as_str())
                     .collect::<Vec<_>>()
-                    .join(", "),
+                    .join(", ");
+                let ready = cairn_kube::object::jbool(endpoint, "conditions.ready")
+                    .map(|ready| if ready { "ready" } else { "not ready" })
+                    .unwrap_or("ready unknown");
+                mono_line(format!("{addresses} · {ready}"))
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Endpoints"))
+            .child(kv(
+                "Address type",
+                jstr(raw, "addressType").unwrap_or("IPv4").to_string(),
             ))
+            .when(!ports.is_empty(), |el| el.child(kv("Ports", ports)))
+            .child(kv("Endpoints", format!("{}", endpoints.len())))
+            .child(div().flex().flex_col().gap(px(3.0)).children(endpoints))
+            .into_any_element()
+    }
+
+    fn config_map_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let _ = palette(cx);
+        let data = cairn_kube::object::path_get(raw, "data")
+            .and_then(|value| value.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let binary = cairn_kube::object::path_get(raw, "binaryData")
+            .and_then(|value| value.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let rows: Vec<AnyElement> = data
+            .iter()
+            .map(|(key, value)| {
+                let text = value.as_str().unwrap_or("");
+                // A ConfigMap value is usually a file; a bare newline would
+                // break the row, so line breaks become a visible marker.
+                let flat = text.replace("\r\n", "\n").replace('\n', "⏎");
+                let preview: String = flat.chars().take(48).collect();
+                let suffix = if flat.chars().count() > 48 { "…" } else { "" };
+                kv_mono(
+                    key.clone(),
+                    format!("{preview}{suffix}  · {} B", text.len()),
+                )
+                .into_any_element()
+            })
+            .chain(binary.iter().map(|(key, value)| {
+                let size = value.as_str().map(|encoded| encoded.len() * 3 / 4).unwrap_or(0);
+                kv_mono(key.clone(), format!("binary · {size} B")).into_any_element()
+            }))
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title(format!(
+                "Data · {} keys",
+                rows.len()
+            )))
+            .when(rows.is_empty(), |el| el.child(kv("Keys", "—")))
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn secret_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let data = cairn_kube::object::path_get(raw, "data")
+            .and_then(|value| value.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let revealed = self.secret_revealed;
+        let rows: Vec<AnyElement> = data
+            .iter()
+            .map(|(key, value)| {
+                let encoded = value.as_str().unwrap_or("");
+                let bytes = encoded.len() * 3 / 4;
+                let shown = if revealed {
+                    match cairn_kube::object::decode_secret(encoded) {
+                        Some(text) => {
+                            let preview: String = text.chars().take(64).collect();
+                            let suffix = if text.chars().count() > 64 { "…" } else { "" };
+                            format!("{preview}{suffix}  · {bytes} B")
+                        }
+                        None => format!("<binary> · {bytes} B"),
+                    }
+                } else {
+                    format!("••••••••  · {bytes} B")
+                };
+                kv_mono(key.clone(), shown).into_any_element()
+            })
+            .collect();
+
+        let toggle = div()
+            .id("secret-reveal")
+            .flex_shrink_0()
+            .cursor_pointer()
+            .text_size(px(10.0))
+            .font_family(FONT_MONO)
+            .text_color(if revealed { p.warning } else { p.cyan })
+            .hover(|style| style.text_color(p.text))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.secret_revealed = !this.secret_revealed;
+                    cx.notify();
+                }),
+            )
+            .child(if revealed { "hide values" } else { "reveal values" });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(section_title(format!("Data · {} keys", rows.len())))
+                    .child(div().flex_1())
+                    .child(toggle),
+            )
+            .child(kv(
+                "Type",
+                jstr(raw, "type").unwrap_or("Opaque").to_string(),
+            ))
+            .when(revealed, |el| {
+                el.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(p.warning)
+                        .child("Values are decoded locally; nothing leaves this machine."),
+                )
+            })
+            .when(rows.is_empty(), |el| el.child(kv("Keys", "—")))
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn role_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let rules: Vec<AnyElement> = jarr(raw, "rules")
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| {
+                let groups = jarr(rule, "apiGroups")
+                    .iter()
+                    .filter_map(|group| group.as_str())
+                    .map(|group| if group.is_empty() { "\"\"" } else { group })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let resources = jarr(rule, "resources")
+                    .iter()
+                    .filter_map(|resource| resource.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let verbs = jarr(rule, "verbs")
+                    .iter()
+                    .filter_map(|verb| verb.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let names = jarr(rule, "resourceNames")
+                    .iter()
+                    .filter_map(|name| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(7.0))
+                    .mb(px(4.0))
+                    .rounded(px(RADIUS))
+                    .bg(p.elevated)
+                    .child(mono_line(format!("rule {index} · verbs {verbs}")))
+                    .child(mono_line(format!("resources {resources}")))
+                    .when(!groups.is_empty(), |el| {
+                        el.child(mono_line(format!("apiGroups {groups}")))
+                    })
+                    .when(!names.is_empty(), |el| {
+                        el.child(mono_line(format!("names {names}")))
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title(format!("Rules · {}", rules.len())))
+            .when(rules.is_empty(), |el| {
+                el.child(kv("Rules", "none — this role grants nothing"))
+            })
+            .child(div().flex().flex_col().children(rules))
+            .into_any_element()
+    }
+
+    fn binding_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let _ = palette(cx);
+        let role = format!(
+            "{} {}",
+            jstr(raw, "roleRef.kind").unwrap_or("Role"),
+            jstr(raw, "roleRef.name").unwrap_or("—")
+        );
+        let subjects: Vec<AnyElement> = jarr(raw, "subjects")
+            .iter()
+            .map(|subject| {
+                let namespace = jstr(subject, "namespace")
+                    .map(|namespace| format!(" @ {namespace}"))
+                    .unwrap_or_default();
+                mono_line(format!(
+                    "{} {}{namespace}",
+                    jstr(subject, "kind").unwrap_or("Subject"),
+                    jstr(subject, "name").unwrap_or("—")
+                ))
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Binding"))
+            .child(kv("Role", role))
+            .child(kv("Subjects", format!("{}", subjects.len())))
+            .child(div().flex().flex_col().gap(px(3.0)).children(subjects))
+            .into_any_element()
+    }
+
+    fn service_account_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let _ = palette(cx);
+        let names = |path: &str| {
+            jarr(raw, path)
+                .iter()
+                .filter_map(|entry| entry.get("name").and_then(|name| name.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let secrets = names("secrets");
+        let pull = names("imagePullSecrets");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Service account"))
+            .child(kv(
+                "Automount token",
+                jbool(raw, "automountServiceAccountToken")
+                    .map(|value| if value { "true" } else { "false" })
+                    .unwrap_or("inherits from pod"),
+            ))
+            .child(kv(
+                "Secrets",
+                if secrets.is_empty() { "—".to_string() } else { secrets },
+            ))
+            .when(!pull.is_empty(), |el| el.child(kv("Image pull secrets", pull)))
+            .into_any_element()
+    }
+
+    fn claim_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let _ = palette(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Claim"))
+            .child(kv(
+                "Phase",
+                jstr(raw, "status.phase").unwrap_or("Pending").to_string(),
+            ))
+            .child(kv(
+                "Requested",
+                jstr(raw, "spec.resources.requests.storage")
+                    .unwrap_or("—")
+                    .to_string(),
+            ))
+            .child(kv(
+                "Capacity",
+                jstr(raw, "status.capacity.storage")
+                    .unwrap_or("—")
+                    .to_string(),
+            ))
+            .child(kv_mono(
+                "Volume",
+                jstr(raw, "spec.volumeName").unwrap_or("unbound").to_string(),
+            ))
+            .child(kv(
+                "Class",
+                jstr(raw, "spec.storageClassName")
+                    .unwrap_or("—")
+                    .to_string(),
+            ))
+            .child(kv(
+                "Access modes",
+                joined_strings(raw, "spec.accessModes"),
+            ))
+            .child(kv(
+                "Volume mode",
+                jstr(raw, "spec.volumeMode").unwrap_or("Filesystem").to_string(),
+            ))
+            .into_any_element()
+    }
+
+    fn volume_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let _ = palette(cx);
+        let claim = match (
+            jstr(raw, "spec.claimRef.namespace"),
+            jstr(raw, "spec.claimRef.name"),
+        ) {
+            (Some(namespace), Some(name)) => format!("{namespace}/{name}"),
+            (None, Some(name)) => name.to_string(),
+            _ => "—".to_string(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Volume"))
+            .child(kv(
+                "Phase",
+                jstr(raw, "status.phase").unwrap_or("Pending").to_string(),
+            ))
+            .child(kv(
+                "Capacity",
+                jstr(raw, "spec.capacity.storage").unwrap_or("—").to_string(),
+            ))
+            .child(kv(
+                "Reclaim policy",
+                jstr(raw, "spec.persistentVolumeReclaimPolicy")
+                    .unwrap_or("Retain")
+                    .to_string(),
+            ))
+            .child(kv(
+                "Class",
+                jstr(raw, "spec.storageClassName")
+                    .unwrap_or("—")
+                    .to_string(),
+            ))
+            .child(kv_mono("Claim", claim))
+            .child(kv(
+                "Access modes",
+                joined_strings(raw, "spec.accessModes"),
+            ))
+            .into_any_element()
+    }
+
+    fn hpa_details(
+        &self,
+        raw: &serde_json::Value,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let _ = palette(cx);
+        let targets: Vec<AnyElement> = jarr(raw, "spec.metrics")
+            .iter()
+            .map(|metric| {
+                let kind = jstr(metric, "type").unwrap_or("Resource");
+                if kind == "Resource" {
+                    let name = jstr(metric, "resource.name").unwrap_or("—");
+                    let wanted = jint(metric, "resource.target.averageUtilization")
+                        .map(|value| format!("{value}%"))
+                        .or_else(|| jint(metric, "resource.target.averageValue").map(|v| v.to_string()))
+                        .unwrap_or_else(|| "—".to_string());
+                    let current = jint(metric, "resource.current.averageUtilization")
+                        .map(|value| format!("{value}%"))
+                        .unwrap_or_else(|| "—".to_string());
+                    mono_line(format!("{name}: {current} now · target {wanted}"))
+                } else {
+                    mono_line(format!("{kind}: {}", jstr(metric, "external.metric.name").unwrap_or("—")))
+                }
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mt(px(12.0))
+            .child(section_title("Autoscaling"))
+            .child(kv(
+                "Replicas",
+                format!(
+                    "{} current · {} desired · min {} / max {}",
+                    jint(raw, "status.currentReplicas").unwrap_or(0),
+                    jint(raw, "status.desiredReplicas").unwrap_or(0),
+                    jint(raw, "spec.minReplicas").unwrap_or(1),
+                    jint(raw, "spec.maxReplicas").unwrap_or(0),
+                ),
+            ))
+            .child(kv_mono(
+                "Target",
+                format!(
+                    "{} {}",
+                    jstr(raw, "spec.scaleTargetRef.kind").unwrap_or("Deployment"),
+                    jstr(raw, "spec.scaleTargetRef.name").unwrap_or("—")
+                ),
+            ))
+            .child(kv("Metrics", format!("{}", targets.len())))
+            .child(div().flex().flex_col().gap(px(3.0)).children(targets))
             .into_any_element()
     }
 
@@ -2085,6 +2908,60 @@ fn short_uid(uid: &str) -> String {
         format!("{head}…{tail}")
     } else {
         uid.to_string()
+    }
+}
+
+/// One structured fact, in the monospaced form used by rules, routes and
+/// endpoints. Colour is inherited so the same line works in either theme.
+fn mono_line(text: impl Into<SharedString>) -> AnyElement {
+    div()
+        .text_size(px(10.5))
+        .font_family(FONT_MONO)
+        .child(text.into())
+        .into_any_element()
+}
+
+fn joined_strings(raw: &serde_json::Value, path: &str) -> String {
+    let values: Vec<&str> = jarr(raw, path)
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    if values.is_empty() {
+        "—".to_string()
+    } else {
+        values.join(", ")
+    }
+}
+
+/// `name: 80→8080/TCP (node 30080)` — the shape `kubectl get svc` prints, plus
+/// the node port when the Service is exposed on one.
+fn service_ports(raw: &serde_json::Value) -> String {
+    let ports: Vec<String> = jarr(raw, "spec.ports")
+        .iter()
+        .map(|port| {
+            let name = jstr(port, "name")
+                .filter(|name| !name.is_empty())
+                .map(|name| format!("{name}: "))
+                .unwrap_or_default();
+            let target = jstr(port, "targetPort")
+                .map(str::to_string)
+                .or_else(|| jint(port, "targetPort").map(|value| value.to_string()))
+                .unwrap_or_else(|| jint(port, "port").unwrap_or(0).to_string());
+            let node = jint(port, "nodePort")
+                .map(|value| format!(" (node {value})"))
+                .unwrap_or_default();
+            format!(
+                "{name}{}→{}/{}{node}",
+                jint(port, "port").unwrap_or(0),
+                target,
+                jstr(port, "protocol").unwrap_or("TCP")
+            )
+        })
+        .collect();
+    if ports.is_empty() {
+        "—".to_string()
+    } else {
+        ports.join(" · ")
     }
 }
 

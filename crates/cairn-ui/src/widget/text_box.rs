@@ -23,6 +23,10 @@ pub struct TextBox {
     on_change: Option<Box<dyn Fn(&str, &mut Window, &mut App) + 'static>>,
     on_submit: Option<Box<dyn Fn(&str, &mut Window, &mut App) + 'static>>,
     on_cancel: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
+    /// Optional list navigation: a search field that owns a result list needs
+    /// the arrow keys, which a plain field would otherwise swallow.
+    on_up: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
+    on_down: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
 }
 
 impl TextBox {
@@ -38,6 +42,8 @@ impl TextBox {
             on_change: None,
             on_submit: None,
             on_cancel: None,
+            on_up: None,
+            on_down: None,
         }
     }
 
@@ -71,6 +77,16 @@ impl TextBox {
         self
     }
 
+    pub fn on_up(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_up = Some(Box::new(f));
+        self
+    }
+
+    pub fn on_down(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_down = Some(Box::new(f));
+        self
+    }
+
     /// Replace the change callback after construction, which is how a parent
     /// wires itself to a field it created first.
     pub fn set_on_change(&mut self, f: Box<dyn Fn(&str, &mut Window, &mut App) + 'static>) {
@@ -79,6 +95,18 @@ impl TextBox {
 
     pub fn set_on_submit(&mut self, f: Box<dyn Fn(&str, &mut Window, &mut App) + 'static>) {
         self.on_submit = Some(f);
+    }
+
+    pub fn set_on_cancel(&mut self, f: Box<dyn Fn(&mut Window, &mut App) + 'static>) {
+        self.on_cancel = Some(f);
+    }
+
+    pub fn set_on_up(&mut self, f: Box<dyn Fn(&mut Window, &mut App) + 'static>) {
+        self.on_up = Some(f);
+    }
+
+    pub fn set_on_down(&mut self, f: Box<dyn Fn(&mut Window, &mut App) + 'static>) {
+        self.on_down = Some(f);
     }
 
     pub fn text(&self) -> &str {
@@ -183,6 +211,16 @@ impl TextBox {
             "enter" => {
                 if let Some(f) = &self.on_submit {
                     f(&self.text, window, cx);
+                }
+            }
+            "up" => {
+                if let Some(f) = &self.on_up {
+                    f(window, cx);
+                }
+            }
+            "down" => {
+                if let Some(f) = &self.on_down {
+                    f(window, cx);
                 }
             }
             "escape" => {

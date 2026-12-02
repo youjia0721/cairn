@@ -89,7 +89,6 @@ pub struct Cairn {
     focus: FocusHandle,
     section: Section,
     sidebar_open: bool,
-    search: Entity<TextBox>,
     palette_input: Entity<TextBox>,
     palette_open: bool,
     palette_index: usize,
@@ -120,6 +119,23 @@ enum MenuAction {
     Demo,
     Context(String),
     Namespace(Option<String>),
+}
+
+/// One row of the command palette. Commands open a pane; objects open the pane
+/// their kind lives in *and* the detail drawer, so `Ctrl+K` + a name is a
+/// complete "go to that thing" gesture.
+#[derive(Clone)]
+struct PaletteHit {
+    icon: IconName,
+    label: String,
+    hint: String,
+    target: PaletteTarget,
+}
+
+#[derive(Clone)]
+enum PaletteTarget {
+    Pane(TabKind),
+    Object { uid: String, kind: &'static str },
 }
 
 impl Cairn {
@@ -174,8 +190,7 @@ impl Cairn {
             }
         };
         let workspace = Workspace::new(source);
-        let search = cx.new(|cx| TextBox::new("Search resources", cx));
-        let palette_input = cx.new(|cx| TextBox::new("Type a command or resource…", cx));
+        let palette_input = cx.new(|cx| TextBox::new("Type a command, resource or object…", cx));
 
         cx.bind_keys(vec![
             KeyBinding::new("ctrl-k", TogglePalette, None),
@@ -224,7 +239,6 @@ impl Cairn {
             focus,
             section: Section::Cluster,
             sidebar_open: true,
-            search,
             palette_input,
             palette_open: false,
             palette_index: 0,
@@ -238,7 +252,51 @@ impl Cairn {
             contexts,
             _ticker: ticker,
         };
+        // The palette owns a list, so it owns the arrow keys and Enter. Wiring
+        // these on the field (rather than on the overlay) keeps focus in the
+        // input while the selection moves.
+        let palette_weak = cx.entity().downgrade();
+        view.palette_input.update(cx, |input, _| {
+            let submit = palette_weak.clone();
+            input.set_on_submit(Box::new(move |_, window, cx| {
+                let _ = submit.update(cx, |this, cx| this.palette_submit(window, cx));
+            }));
+            let up = palette_weak.clone();
+            input.set_on_up(Box::new(move |_, cx| {
+                let _ = up.update(cx, |this, cx| this.palette_step(-1, cx));
+            }));
+            let down = palette_weak.clone();
+            input.set_on_down(Box::new(move |_, cx| {
+                let _ = down.update(cx, |this, cx| this.palette_step(1, cx));
+            }));
+            let changed = palette_weak.clone();
+            input.set_on_change(Box::new(move |_, _, cx| {
+                let _ = changed.update(cx, |this, cx| {
+                    this.palette_index = 0;
+                    cx.notify();
+                });
+            }));
+            let cancel = palette_weak;
+            input.set_on_cancel(Box::new(move |window, cx| {
+                let _ = cancel.update(cx, |this, cx| {
+                    this.palette_open = false;
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                });
+            }));
+        });
         view.open(TabKind::Overview, window, cx);
+        // Debug hook: start with the palette open on a query, so screenshots
+        // and the live-demo script can exercise search without synthesising
+        // keystrokes. Empty means "leave it closed".
+        if let Ok(query) = std::env::var("CAIRN_PALETTE") {
+            if !query.trim().is_empty() {
+                view.palette_open = true;
+                view.palette_input
+                    .update(cx, |input, cx| input.set_text(query, cx));
+                view.focus_palette(window, cx);
+            }
+        }
         // Only an explicit request that matched nothing needs a word: the
         // disconnected state is already visible in the pill and the overview.
         if let Some(message) = notice {
@@ -750,6 +808,119 @@ impl Cairn {
         }
         items
     }
+
+    /// Commands first, then objects from the live store. One character is still
+    /// a command search; object matching starts at two so that typing does not
+    /// scan every object in the cluster on the first keystroke.
+    fn palette_hits(&self, query: &str) -> Vec<PaletteHit> {
+        let q = query.trim().to_lowercase();
+        let mut hits: Vec<PaletteHit> = self
+            .palette_items()
+            .into_iter()
+            .map(|(icon, label, kind)| PaletteHit {
+                icon,
+                label,
+                hint: "Go to".to_string(),
+                target: PaletteTarget::Pane(kind),
+            })
+            .filter(|hit| q.is_empty() || hit.label.to_lowercase().contains(&q))
+            .collect();
+
+        if q.chars().count() < 2 {
+            return hits;
+        }
+        let Some(cluster) = self.workspace.cluster() else {
+            return hits;
+        };
+        let mut objects: Vec<(u8, PaletteHit)> = Vec::new();
+        for resource in cluster.store().list_all() {
+            let namespace = resource.namespace.clone().unwrap_or_default();
+            let Some(score) = palette_match_score(
+                &resource.name,
+                resource.kind,
+                &namespace,
+                &resource.labels,
+                &q,
+            ) else {
+                continue;
+            };
+            let hint = if namespace.is_empty() {
+                resource.kind.to_string()
+            } else {
+                format!("{} · {}", resource.kind, namespace)
+            };
+            objects.push((
+                score,
+                PaletteHit {
+                    icon: icon_for_kind(resource.kind),
+                    label: resource.name.clone(),
+                    hint,
+                    target: PaletteTarget::Object {
+                        uid: resource.uid.clone(),
+                        kind: resource.kind,
+                    },
+                },
+            ));
+        }
+        objects.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.label.to_lowercase().cmp(&b.1.label.to_lowercase()))
+        });
+        hits.extend(objects.into_iter().take(8).map(|(_, hit)| hit));
+        hits
+    }
+
+    /// Focus the palette field. Without this, opening the palette left focus on
+    /// the workbench and every keystroke went to the shortcut handler instead
+    /// of the search box.
+    fn focus_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.palette_input.read(cx).focus().clone();
+        handle.focus(window, cx);
+    }
+
+    fn palette_step(&mut self, delta: isize, cx: &mut Context<Self>) {        let query = self.palette_input.read(cx).text().to_string();
+        // The list shows at most ten rows; keep the selection inside them so
+        // Enter never picks a row the operator cannot see.
+        let len = self.palette_hits(&query).len().min(10);
+        self.palette_index = if len == 0 {
+            0
+        } else {
+            let current = self.palette_index.min(len - 1) as isize;
+            (current + delta).clamp(0, len as isize - 1) as usize
+        };
+        cx.notify();
+    }
+
+    fn palette_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.palette_input.read(cx).text().to_string();
+        let hits = self.palette_hits(&query);
+        if hits.is_empty() {
+            return;
+        }
+        let index = self.palette_index.min(hits.len() - 1);
+        if let Some(hit) = hits.into_iter().nth(index) {
+            self.activate_palette_hit(hit, window, cx);
+        }
+    }
+
+    fn activate_palette_hit(
+        &mut self,
+        hit: PaletteHit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_open = false;
+        self.focus.focus(window, cx);
+        match hit.target {
+            PaletteTarget::Pane(kind) => self.open(kind, window, cx),
+            PaletteTarget::Object { uid, kind } => {
+                // Show the list the object belongs to, then its drawer: the
+                // drawer alone would float over an unrelated table.
+                self.open(TabKind::Resources { kind, namespace: None }, window, cx);
+                self.select(Some(uid), cx);
+            }
+        }
+    }
 }
 
 fn panel_icon(name: &str) -> IconName {
@@ -757,6 +928,76 @@ fn panel_icon(name: &str) -> IconName {
         "bot" => IconName::Bot,
         "message" | "chat" => IconName::BotMessageSquare,
         _ => IconName::Blocks,
+    }
+}
+
+/// How well one object matches a palette query. Lower scores sort first;
+/// `None` means it does not match at all. Kept pure so the ranking can be
+/// tested without a window.
+fn palette_match_score(
+    name: &str,
+    kind: &str,
+    namespace: &str,
+    labels: &std::collections::BTreeMap<String, String>,
+    query: &str,
+) -> Option<u8> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    let name = name.to_lowercase();
+    let kind_lower = kind.to_lowercase();
+    let plural = crate::state::plural(kind).to_lowercase();
+    if name == query {
+        return Some(0);
+    }
+    if name.starts_with(&query) {
+        return Some(1);
+    }
+    if name.contains(&query) {
+        return Some(2);
+    }
+    // A kind can be typed by its name, its plural, or the same short alias the
+    // sidebar accepts (`svc`, `deploy`, `cm`).
+    let alias_matches = crate::state::canonical_kind(&query)
+        .map(|canonical| canonical == kind)
+        .unwrap_or(false);
+    if kind_lower == query || plural == query || alias_matches {
+        return Some(3);
+    }
+    if kind_lower.contains(&query) || plural.contains(&query) {
+        return Some(4);
+    }
+    if !namespace.is_empty() && namespace.to_lowercase().contains(&query) {
+        return Some(5);
+    }
+    if labels.iter().any(|(key, value)| {
+        key.to_lowercase().contains(&query) || value.to_lowercase().contains(&query)
+    }) {
+        return Some(6);
+    }
+    None
+}
+
+/// The icon a resource kind wears in lists, tabs and search results.
+fn icon_for_kind(kind: &str) -> IconName {    match kind {
+        "Pod" => IconName::Box,
+        "Deployment" => IconName::Layers,
+        "StatefulSet" => IconName::Database,
+        "DaemonSet" => IconName::Server,
+        "ReplicaSet" => IconName::Copy,
+        "Job" | "CronJob" => IconName::Play,
+        "Service" => IconName::Network,
+        "Ingress" => IconName::Globe,
+        "ConfigMap" => IconName::FileText,
+        "Secret" => IconName::KeyRound,
+        "Node" => IconName::Server,
+        "Namespace" => IconName::Folder,
+        "Event" => IconName::Bell,
+        "PersistentVolumeClaim" | "PersistentVolume" => IconName::HardDrive,
+        "ServiceAccount" | "Role" | "ClusterRole" | "RoleBinding" => IconName::Shield,
+        "HorizontalPodAutoscaler" => IconName::Gauge,
+        _ => IconName::Box,
     }
 }
 
@@ -806,6 +1047,9 @@ impl Render for Cairn {
                         this.palette_index = 0;
                         if this.palette_open {
                             this.palette_input.update(cx, |input, cx| input.set_text("", cx));
+                            this.focus_palette(window, cx);
+                        } else {
+                            this.focus.focus(window, cx);
                         }
                         cx.notify();
                     }))
@@ -1044,9 +1288,11 @@ impl Cairn {
                 IconName::Search,
                 "Command palette",
                 p.text_muted,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.palette_open = true;
+                    this.palette_index = 0;
                     this.palette_input.update(cx, |input, cx| input.set_text("", cx));
+                    this.focus_palette(window, cx);
                     cx.notify();
                 }),
             ))
@@ -1608,14 +1854,15 @@ impl Cairn {
             .child(div().font_family(FONT_MONO).child(format!("v{}", self.last_version)))
     }
 
-    fn palette(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn palette(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let query = self.palette_input.read(cx).text().to_lowercase();
-        let items: Vec<_> = self
-            .palette_items()
-            .into_iter()
-            .filter(|(_, label, _)| query.is_empty() || label.to_lowercase().contains(&query))
-            .collect();
+        let query = self.palette_input.read(cx).text().to_string();
+        let hits = self.palette_hits(&query);
+        let selected = if hits.is_empty() {
+            0
+        } else {
+            self.palette_index.min(hits.len() - 1)
+        };
 
         div()
             .id("palette-scrim")
@@ -1628,8 +1875,9 @@ impl Cairn {
             .flex_col()
             .items_center()
             .pt(px(96.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 this.palette_open = false;
+                this.focus.focus(window, cx);
                 cx.notify();
             }))
             .child(
@@ -1651,35 +1899,74 @@ impl Cairn {
                             .border_b_1()
                             .border_color(p.border_soft)
                             .child(icon(IconName::Search, 14.0, p.text_faint))
-                            .child(div().flex_1().child(self.palette_input.clone())),
+                            .child(div().flex_1().child(self.palette_input.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_family(FONT_MONO)
+                                    .text_color(p.text_faint)
+                                    .child("↑↓ · enter"),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .py(px(4.0))
-                            .max_h(px(320.0))
+                            .max_h(px(360.0))
                             .overflow_hidden()
-                            .children(items.iter().enumerate().take(9).map(|(index, (icon_name, label, kind))| {
-                                let kind = kind.clone();
-                                let selected = index == self.palette_index;
-                                div()
-                                    .id(SharedString::from(format!("pi-{index}")))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(9.0))
-                                    .h(px(32.0))
-                                    .px(px(12.0))
-                                    .cursor_pointer()
-                                    .when(selected, |el| el.bg(p.accent_soft))
-                                    .hover(|s| s.bg(p.hover))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                                        this.palette_open = false;
-                                        this.open(kind.clone(), window, cx);
-                                    }))
-                                    .child(icon(*icon_name, 13.0, p.text_muted))
-                                    .child(div().text_size(px(12.0)).child(label.clone()))
-                            })),
+                            .when(hits.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(10.0))
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_faint)
+                                        .child("No commands or objects match"),
+                                )
+                            })
+                            .children(hits.iter().take(10).enumerate().map(
+                                |(index, hit)| {
+                                    let hit = hit.clone();
+                                    let icon_name = hit.icon;
+                                    let label = hit.label.clone();
+                                    let hint = hit.hint.clone();
+                                    let is_selected = index == selected;
+                                    div()
+                                        .id(SharedString::from(format!("pi-{index}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(9.0))
+                                        .h(px(32.0))
+                                        .px(px(12.0))
+                                        .cursor_pointer()
+                                        .when(is_selected, |el| el.bg(p.accent_soft))
+                                        .hover(|s| s.bg(p.hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.activate_palette_hit(hit.clone(), window, cx);
+                                            }),
+                                        )
+                                        .child(icon(icon_name, 13.0, p.text_muted))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(9.5))
+                                                .font_family(FONT_MONO)
+                                                .text_color(p.text_faint)
+                                                .child(hint),
+                                        )
+                                },
+                            )),
                     ),
             )
     }
@@ -1689,23 +1976,7 @@ fn kind_icon(kind: &TabKind) -> IconName {
     match kind {
         TabKind::Overview => IconName::Gauge,
         TabKind::Catalog => IconName::Blocks,
-        TabKind::Resources { kind, .. } => match *kind {
-            "Pod" => IconName::Box,
-            "Deployment" => IconName::Layers,
-            "StatefulSet" => IconName::Database,
-            "DaemonSet" => IconName::Server,
-            "ReplicaSet" => IconName::Copy,
-            "Job" | "CronJob" => IconName::Play,
-            "Service" => IconName::Network,
-            "Ingress" => IconName::Globe,
-            "ConfigMap" => IconName::FileText,
-            "Secret" => IconName::KeyRound,
-            "Node" => IconName::Server,
-            "Namespace" => IconName::Folder,
-            "Event" => IconName::Bell,
-            "PersistentVolumeClaim" | "PersistentVolume" => IconName::HardDrive,
-            _ => IconName::Box,
-        },
+        TabKind::Resources { kind, .. } => icon_for_kind(kind),
         TabKind::Logs { .. } => IconName::ScrollText,
         TabKind::Terminal { .. } => IconName::SquareTerminal,
         TabKind::Create => IconName::FilePlus,
@@ -1739,5 +2010,55 @@ fn kind_color_for(kind: &TabKind, p: cairn_ui::Palette) -> gpui_kit::Rgba {
         TabKind::Extensions => p.purple,
         TabKind::ExtensionPanel { .. } => p.cyan,
         TabKind::Settings => p.text_muted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::palette_match_score;
+    use std::collections::BTreeMap;
+
+    fn score(name: &str, kind: &str, namespace: &str, query: &str) -> Option<u8> {
+        palette_match_score(name, kind, namespace, &BTreeMap::new(), query)
+    }
+
+    #[test]
+    fn an_exact_name_outranks_a_prefix_and_a_substring() {
+        assert_eq!(score("api", "Service", "default", "api"), Some(0));
+        assert_eq!(score("api-gateway", "Service", "default", "api"), Some(1));
+        assert_eq!(score("payments-api", "Service", "default", "api"), Some(2));
+    }
+
+    #[test]
+    fn a_kind_can_be_typed_by_name_plural_or_alias() {
+        assert_eq!(score("web", "Deployment", "default", "deployment"), Some(3));
+        assert_eq!(score("web", "Deployment", "default", "deployments"), Some(3));
+        assert_eq!(score("web", "Deployment", "default", "deploy"), Some(3));
+        assert_eq!(score("kubernetes", "Service", "default", "svc"), Some(3));
+        assert_eq!(score("db", "ConfigMap", "default", "cm"), Some(3));
+    }
+
+    #[test]
+    fn a_name_match_beats_the_kind_the_query_also_names() {
+        // "pod" names a kind, but an object actually called `pod` is closer.
+        assert_eq!(score("pod", "ConfigMap", "default", "pod"), Some(0));
+        assert_eq!(score("pod-web", "ConfigMap", "default", "pod"), Some(1));
+    }
+
+    #[test]
+    fn namespace_and_labels_still_match_last() {
+        assert_eq!(score("web", "Deployment", "payments", "payments"), Some(5));
+        let mut labels = BTreeMap::new();
+        labels.insert("app".to_string(), "ledger".to_string());
+        assert_eq!(
+            palette_match_score("web", "Deployment", "default", &labels, "ledger"),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn an_unrelated_query_matches_nothing() {
+        assert_eq!(score("web", "Deployment", "default", "zzz"), None);
+        assert_eq!(score("web", "Deployment", "default", ""), None);
     }
 }
