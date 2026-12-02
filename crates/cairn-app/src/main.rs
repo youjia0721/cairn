@@ -7,13 +7,48 @@
 
 mod app;
 mod prefs;
+mod startup;
 mod state;
 mod views;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{Bounds, px, size};
 
 fn main() {
+    // Before anything else: a failure from here on has somewhere to go.
+    startup::install_panic_hook();
+    startup::init_logging();
+
+    if let Some(argument) = std::env::args().nth(1) {
+        match argument.as_str() {
+            "--version" | "-V" => {
+                println!("Cairn {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--diagnose" => {
+                // Deliberately does not open a window: this is what a user runs
+                // when the window will not open, so it must not depend on one.
+                println!("{}", startup::diagnose());
+                return;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Cairn {}\n\n\
+                     Usage: Cairn [--diagnose] [--version]\n\n  \
+                     --diagnose  print renderer and environment details, no window\n  \
+                     --version   print the version\n\n\
+                     Environment:\n  \
+                     CAIRN_CONNECT=demo   use the simulated cluster\n  \
+                     CAIRN_WINDOW=WxH     open windowed at that size\n  \
+                     CAIRN_LOG=debug      more logging (startup.log next to the prefs)",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
@@ -34,24 +69,7 @@ fn main() {
                 requested.unwrap_or(size(px(1440.0), px(880.0))),
                 cx,
             );
-            let options = WindowOptions {
-                window_bounds: Some(match requested {
-                    Some(_) => WindowBounds::Windowed(bounds),
-                    None => WindowBounds::Maximized(bounds),
-                }),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Cairn".into()),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                ..Default::default()
-            };
 
-            let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| app::Cairn::new(window, cx))
-            });
-            if let Err(error) = opened {
-                eprintln!("cairn: failed to open window: {error}");
-            }
+            startup::open_workbench(cx, bounds, requested);
         });
 }

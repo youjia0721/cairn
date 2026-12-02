@@ -85,7 +85,7 @@ Cairn 不只是"又一个 k9s 界面"。它把论文里的两个机制当成产�
 ### Windows 安装包（推荐）
 
 从 [Releases](https://github.com/youjia0721/cairn/releases/latest) 下载
-**`Cairn-0.1.0-windows-x64-setup.exe`** 并运行。
+**`Cairn-0.1.1-windows-x64-setup.exe`** 并运行。
 
 - 按用户安装到 `%LOCALAPPDATA%\Programs\Cairn`：不需要管理员权限，不弹 UAC。
 - 创建开始菜单快捷方式（桌面快捷方式可选），在「应用和功能」里登记卸载项，安装完成可直接启动。
@@ -96,7 +96,7 @@ Python；只有 exec、端口转发和 Helm 写操作才调用本机 `kubectl` /
 
 ### 便携版
 
-解压 `Cairn-0.1.0-windows-x64-portable.zip`，运行 `Cairn.exe`。`runtime/` 与 `extensions/`
+解压 `Cairn-0.1.1-windows-x64-portable.zip`，运行 `Cairn.exe`。`runtime/` 与 `extensions/`
 必须和 exe 放在同一目录：它们按可执行文件位置解析，不是按工作目录。
 
 ### 从源码
@@ -132,11 +132,28 @@ CAIRN_CONNECT=demo ./dist/Cairn.exe
 在装有 Visual Studio Build Tools 的机器上，删掉 `.cargo/config.toml` 的 `[target...]` 段、
 把 `rust-toolchain.toml` 的 channel 改成 `stable` 即可。
 
-GPUI 只在关闭 `debug_assertions` 时用 Windows SDK 的 `fxc.exe` 预编译 HLSL；本机没有 SDK，
-所以 `[profile.release]` 里保留了 `debug-assertions = true`，让它在启动时用系统自带的
-`d3dcompiler_47.dll` 编译同一份着色器。代价是渲染路径少几个百分点，换来的是**不需要装 MSVC
-或 Windows SDK 也能出 release 构建**：`cargo build --release` 出 34 MB 的
-`target/release/cairn-app.exe`（`dist/Cairn.exe` 就是它）。
+GPUI 在关闭 `debug_assertions` 时**在构建期**预编译 HLSL，这也是唯一可以发出去的形态：开着
+debug 断言时它改为在**启动时**从 `$CARGO_MANIFEST_DIR/src/shaders.hlsl` 编译——那是构建机
+cargo 缓存里的路径，于是产物只在构建它的那台机器上能开窗，换一台就报
+`Creating DirectX renderer`。所以 release 构建需要 Windows SDK 的 `fxc.exe`：
+`scripts/build-release.ps1` 会先找（`PATH`、`D:\toolchain\fxc`、Kits 目录），找不到就直接停下并
+说明原因。产物是一个 34 MB 的 `target/release/cairn-app.exe`（`dist/Cairn.exe` 就是它），运行时
+不依赖 SDK、不依赖 cargo 缓存、也不依赖着色器源文件。
+
+### 窗口打不开时
+
+`cairn: failed to open window: …`（最常见的是结尾 `Creating DirectX renderer`）表示 GPU 层没
+起来。Cairn 通过 Direct3D 11 绘制，需要支持它的显示驱动——虚拟机、远程桌面会话、只有
+Microsoft Basic Display Adapter 的机器都会在这一步失败。
+
+```bash
+Cairn.exe --diagnose
+```
+
+不打开窗口就能打印渲染相关事实：会话类型、屏幕尺寸、`d3d11.dll` / `dxgi.dll` / `dcomp.dll`
+能否加载、着色器是不是构建期就嵌进了二进制。同一份信息连同完整的错误链会追加写入
+`%APPDATA%\cairn\startup.log`，失败对话框里会写明这个路径。在驱动本身正常的机器上，可以用
+`GPUI_DISABLE_DIRECT_COMPOSITION=1` 排除 DirectComposition 这一项。
 
 如果你装了 VS Build Tools + Windows SDK，想回到标准路径：删掉 `[profile.release]` 里的
 `debug-assertions`/`overflow-checks` 两行即可，其余不用动。

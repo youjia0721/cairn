@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Cairn contributors"]
@@ -40,10 +40,16 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
-# GPUI compiles its HLSL at build time only when debug assertions are off, and
-# that path needs fxc.exe from the Windows SDK. Keeping debug assertions on
-# makes it compile the same shaders at startup through d3dcompiler_47.dll
-# instead, which every Windows install already has — so a release build works on
-# a machine without the SDK. Costs a few percent of rendering speed.
-debug-assertions = true
+# Debug assertions must stay off in anything that ships. With them on, gpui
+# compiles its HLSL at *startup* from `$CARGO_MANIFEST_DIR/src/shaders.hlsl`,
+# and CARGO_MANIFEST_DIR is the build machine's cargo registry path. That binary
+# starts on the build machine and nowhere else: every other PC fails at
+# "Creating DirectX renderer", because the shader source is not there.
+# With them off, gpui compiles the shaders during the build (fxc.exe from the
+# Windows SDK, see scripts/build-release.ps1) and embeds the bytecode, so the
+# executable depends on nothing but the OS.
+#
+# This is the default; it is written out because it was previously flipped on to
+# avoid needing the SDK, and that choice shipped a window that could not open.
+debug-assertions = false
 overflow-checks = false

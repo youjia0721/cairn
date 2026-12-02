@@ -22,3 +22,6 @@ desktop.ini
 
 # 本地打包/安装验证目录，不属于源码。
 /.tmp/
+
+# 截图脚本的临时配置目录（CAIRN_CONFIG_DIR 指到这里）
+/.screens/config/

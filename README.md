@@ -32,7 +32,7 @@ This is not a metaphor. `crates/cairn-core` is the runtime from §3–§5 of the
 
 ### Windows installer (recommended)
 
-Download **`Cairn-0.1.0-windows-x64-setup.exe`** from
+Download **`Cairn-0.1.1-windows-x64-setup.exe`** from
 [Releases](https://github.com/youjia0721/cairn/releases/latest) and run it.
 
 - Installs per user into `%LOCALAPPDATA%\Programs\Cairn` — no administrator rights, no UAC
@@ -48,7 +48,7 @@ plainly when they are missing.
 
 ### Portable
 
-Unzip `Cairn-0.1.0-windows-x64-portable.zip` anywhere and run `Cairn.exe`. Keep the
+Unzip `Cairn-0.1.1-windows-x64-portable.zip` anywhere and run `Cairn.exe`. Keep the
 `runtime/` and `extensions/` directories next to it: they are resolved relative to the
 executable, not the working directory.
 
@@ -88,13 +88,33 @@ This machine has no MSVC linker, so the build targets `x86_64-pc-windows-gnu`:
 On a machine with Visual Studio Build Tools, delete the `[target...]` section of
 `.cargo/config.toml` and set `rust-toolchain.toml` back to `stable`.
 
-GPUI only precompiles its HLSL with the Windows SDK's `fxc.exe` when `debug_assertions`
-is off. Without the SDK, `[profile.release]` keeps `debug-assertions = true` so the
-shader is compiled at startup by the system `d3dcompiler_47.dll`. The cost is a few
-percent of render throughput; the gain is a release build with **no MSVC or Windows SDK
-installed**: `cargo build --release` produces a 34 MB `target/release/cairn-app.exe`
-(`dist/Cairn.exe` is that file). Remove the `debug-assertions` / `overflow-checks` lines
-to go back to the standard path.
+GPUI precompiles its HLSL **at build time** when debug assertions are off, and that is the
+only shape of binary that can be shipped. With `debug-assertions = true` it compiles the
+same shaders at *startup* from `$CARGO_MANIFEST_DIR/src/shaders.hlsl` — a path inside the
+build machine's cargo registry — so the executable opens a window on the machine that
+built it and fails with `Creating DirectX renderer` on every other PC. Release builds
+therefore need `fxc.exe` from the Windows SDK: `scripts/build-release.ps1` locates it
+(`PATH`, `D:\toolchain\fxc`, or the Kits directory) and stops with an explanation if it
+cannot. The result is a self-contained 34 MB `target/release/cairn-app.exe`
+(`dist/Cairn.exe` is that file) with no runtime dependency on the SDK, the cargo registry,
+or the shader source.
+
+### If the window does not open
+
+`cairn: failed to open window: …` (most often ending in `Creating DirectX renderer`) is
+the GPU layer refusing to start. Cairn draws through Direct3D 11, so it needs a display
+driver that supports it — a VM, a Remote Desktop session, or a machine running the
+Microsoft Basic Display Adapter fails here.
+
+```bash
+Cairn.exe --diagnose
+```
+
+prints the renderer facts without opening a window: the session type, the screen size,
+whether `d3d11.dll` / `dxgi.dll` / `dcomp.dll` load, and whether the shaders were embedded
+at build time. The same report, plus the full error chain, is appended to
+`%APPDATA%\cairn\startup.log`; the failure dialog names that file. `GPUI_DISABLE_DIRECT_COMPOSITION=1`
+rules out DirectComposition as the cause on a machine where the driver is otherwise fine.
 
 ## Interface
 

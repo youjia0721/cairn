@@ -722,7 +722,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cairn-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairn-core",
  "cairn-ext",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairn-ai",
  "cairn-core",
@@ -741,20 +741,21 @@ dependencies = [
  "cairn-kube",
  "cairn-ui",
  "gpui-kit",
+ "log",
  "serde_json",
  "serde_yaml",
 ]
 
 [[package]]
 name = "cairn-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "parking_lot",
 ]
 
 [[package]]
 name = "cairn-ext"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairn-core",
  "parking_lot",
@@ -764,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-kube"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "cairn-core",
@@ -782,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gpui-kit",
 ]

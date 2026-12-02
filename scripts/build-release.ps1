@@ -57,6 +57,39 @@ if (Test-Path $mingw) {
     Write-Warning "MinGW not found at $mingw - C dependencies may fail to build"
 }
 
+# fxc.exe (Windows SDK) is a hard requirement for a release build. gpui compiles
+# its HLSL at build time when debug assertions are off, and that is the only
+# shape of binary that starts on another machine: the debug-assertions variant
+# reads the shader source from this machine's cargo registry at startup, so it
+# opens a window here and fails with "Creating DirectX renderer" everywhere
+# else. Fail loudly rather than build something that cannot ship.
+if (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PATH)) {
+    $fxc = $null
+    $onPath = & where.exe fxc.exe 2>$null | Select-Object -First 1
+    if ($onPath -and (Test-Path $onPath)) {
+        $fxc = $onPath
+    } elseif (Test-Path 'D:\toolchain\fxc\fxc.exe') {
+        $fxc = 'D:\toolchain\fxc\fxc.exe'
+    } else {
+        $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+        if (Test-Path $kits) {
+            $fxc = Get-ChildItem -Path $kits -Filter 'fxc.exe' -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match '\\x64\\' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+        }
+    }
+    if (-not $fxc) {
+        Write-Host ''
+        Write-Host 'fxc.exe was not found. A release build needs it to precompile' -ForegroundColor Red
+        Write-Host 'gpui''s HLSL shaders; without it the exe only runs on this machine.' -ForegroundColor Red
+        Write-Host 'Install the Windows SDK, or point GPUI_FXC_PATH at an existing copy.'
+        exit 1
+    }
+    $env:GPUI_FXC_PATH = $fxc
+}
+Write-Host "shaders: $env:GPUI_FXC_PATH"
+
 if ($Lto) {
     $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
     $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '4'

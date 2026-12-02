@@ -199,9 +199,11 @@ pub fn cluster_component() -> Component {
             };
             let _ = ctx.set(CLUSTER, handle.clone());
             // The connection is an effect: unloading the component really does
-            // shut the watch loop down.
+            // shut the watch loop down. The handle is deliberately not kept —
+            // a Disposer only *reverts* when used, and this one must live until
+            // the context is disposed, which is exactly what dropping it does.
             let cleanup = handle.clone();
-            ctx.effect(move |scope| {
+            let _ = ctx.effect(move |scope| {
                 scope.on_dispose(move || cleanup.shutdown());
             });
             Ok(())
