@@ -59,6 +59,12 @@ $env:CAIRN_CONFIG_DIR = "D:\projects\cairn\.screens\config"
 $env:CAIRN_SELECT = if ($Select) { $Select } else { "__no_match__" }
 $env:CAIRN_SELECT_KIND = $SelectKind
 
+# Start-Process builds a case-insensitive environment dictionary; a shell that
+# carries both HTTPS_PROXY and https_proxy makes it throw before the app starts.
+foreach ($dupe in 'http_proxy', 'https_proxy', 'no_proxy') {
+    if (Test-Path "Env:$dupe") { Remove-Item "Env:$dupe" -ErrorAction SilentlyContinue }
+}
+
 $startArgs = @{ FilePath = $Exe; PassThru = $true }
 if ($DebugLog) { $startArgs.RedirectStandardError = $DebugLog }
 $p = Start-Process @startArgs

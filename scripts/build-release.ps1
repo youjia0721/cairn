@@ -65,7 +65,20 @@ if (Test-Path $mingw) {
 # else. Fail loudly rather than build something that cannot ship.
 if (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PATH)) {
     $fxc = $null
-    $onPath = & where.exe fxc.exe 2>$null | Select-Object -First 1
+    # `where.exe` writes its "not found" notice to stderr, and under
+    # $ErrorActionPreference = 'Stop' PowerShell turns any native stderr output
+    # into a terminating NativeCommandError. Probing must not be able to abort
+    # the script, or the fallbacks below would be unreachable on exactly the
+    # machines they exist for.
+    $probe = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $onPath = & where.exe fxc.exe 2>$null | Select-Object -First 1
+    } catch {
+        $onPath = $null
+    } finally {
+        $ErrorActionPreference = $probe
+    }
     if ($onPath -and (Test-Path $onPath)) {
         $fxc = $onPath
     } elseif (Test-Path 'D:\toolchain\fxc\fxc.exe') {
@@ -143,6 +156,41 @@ if (-not $NoDist) {
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
     Copy-Item $built (Join-Path $dist 'Cairn.exe') -Force
     Write-Host "copied to dist\Cairn.exe ($size MB)"
+
+    # `extensions/` is the source of truth and `dist/extensions/` is what the
+    # installer copies. They drifted once already (a shipped manifest without
+    # the panel the code declared); syncing beats remembering.
+    $srcExt = Join-Path $root 'extensions'
+    $dstExt = Join-Path $dist 'extensions'
+    New-Item -ItemType Directory -Force -Path $dstExt | Out-Null
+    Get-ChildItem -Path $srcExt -Filter '*.json' -File | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $dstExt $_.Name) -Force
+    }
+
+    # The sandboxed example is the only shipped component that proves the WASM
+    # loader, and it can only be trusted by pinning its hash: WebAssembly has no
+    # Authenticode. Build it here so the pin and the bytes are always the same
+    # pair - a stale trust.json would ship a component that refuses to load.
+    $wasmPkg = Join-Path $root 'examples\wasm-component'
+    $wasmTarget = Join-Path $root 'target\wasm-guest'
+    & cargo build --release --target wasm32-unknown-unknown `
+        --manifest-path (Join-Path $wasmPkg 'Cargo.toml') --target-dir $wasmTarget
+    if ($LASTEXITCODE -ne 0) {
+        throw "the WASM example did not build; run 'rustup target add wasm32-unknown-unknown'"
+    }
+    $wasmDir = Join-Path $dist 'extensions\acme.wasm-hello'
+    New-Item -ItemType Directory -Force -Path $wasmDir | Out-Null
+    Copy-Item (Join-Path $wasmPkg 'manifest.json') (Join-Path $wasmDir 'manifest.json') -Force
+    Copy-Item (Join-Path $wasmTarget 'wasm32-unknown-unknown\release\cairn_wasm_hello.wasm') `
+        (Join-Path $wasmDir 'component.wasm') -Force
+    $pin = (Get-FileHash (Join-Path $wasmDir 'component.wasm') -Algorithm SHA256).Hash.ToLower()
+    $trust = @{ sha256 = @($pin) } | ConvertTo-Json
+    # -Encoding utf8 in Windows PowerShell 5 writes a BOM, and a BOM in front of
+    # a JSON object is a syntax error for the parser reading it. Write the bytes
+    # explicitly as UTF-8 without one so the policy file is readable by anything.
+    $trustPath = Join-Path $dist 'extensions\trust.json'
+    [System.IO.File]::WriteAllText($trustPath, $trust, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "pinned acme.wasm-hello at $pin"
 
     # docs/AI.md treats a dist/ that holds only Cairn.exe as a packaging defect,
     # not a degraded-but-acceptable state: the AI pane needs the bundled
