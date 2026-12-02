@@ -51,6 +51,9 @@ if ($Connect) {
     # Empty is equivalent to unset: the app treats a blank value as "not given".
     $env:CAIRN_CONNECT = ""
 }
+# Column preferences persist, and a screenshot run must not read or rewrite the
+# operator's own file.
+$env:CAIRN_CONFIG_DIR = "D:\projects\cairn\.screens\config"
 # An empty CAIRN_SELECT would match the first resource and open the detail
 # drawer in the screenshot, so use a value that deliberately matches nothing.
 $env:CAIRN_SELECT = if ($Select) { $Select } else { "__no_match__" }

@@ -480,6 +480,57 @@ impl DetailView {
             "Deployment" | "StatefulSet" | "DaemonSet"
         );
 
+        // A Deployment's history is the ReplicaSets the controller kept. The
+        // plan is decided here, from the store, so the click only carries it out:
+        // the drawer never guesses what "previous" means.
+        let rollback_plan = if resource.kind == "Deployment" {
+            let history = cluster
+                .store()
+                .list("ReplicaSet", resource.namespace.as_deref());
+            cairn_kube::rollout::previous_revision(resource, &history).map(|target| {
+                (
+                    target.revision,
+                    // LIVE: PUT the restored object.
+                    cairn_kube::rollout::rollback_body(resource, &target),
+                    // DEMO: the same object, with the revision moved forward.
+                    cairn_kube::rollout::simulated_rollback(resource, &target),
+                )
+            })
+        } else {
+            None
+        };
+        let weak_rollback = self.workbench.clone();
+        let store_rollback = cluster.store();
+        let rollback_client = cluster.client();
+        let rollback_uid = resource.uid.clone();
+        let rollback_path = live_path(resource);
+
+        // Re-running work: a Job is copied, a CronJob's jobTemplate is run once.
+        // Both are new objects, because a Job's pod template is immutable.
+        let rerun = match resource.kind {
+            "Job" | "CronJob" => {
+                let namespace = resource.namespace.clone();
+                let name = cairn_kube::rollout::unique_job_name(&resource.name, &|candidate| {
+                    cluster
+                        .store()
+                        .get_by("Job", namespace.as_deref(), candidate)
+                        .is_some()
+                });
+                let body = if resource.kind == "CronJob" {
+                    cairn_kube::rollout::job_from_cronjob(resource, &name)
+                } else {
+                    cairn_kube::rollout::job_from_job(resource, &name)
+                };
+                body.map(|body| (name, body))
+            }
+            _ => None,
+        };
+        let weak_rerun = self.workbench.clone();
+        let store_rerun = cluster.store();
+        let rerun_client = cluster.client();
+        let rerun_collection = cairn_kube::api::api_for("Job")
+            .map(|api| api.path(resource.namespace.as_deref()));
+
         // A CronJob's only reversible switch is `spec.suspend`: it stops future
         // runs without touching the schedule or the history.
         let suspendable = resource.kind == "CronJob";
@@ -662,6 +713,108 @@ impl DetailView {
                                 store_restart.upsert(next);
                             }
                             let _ = weak_restart.update(cx, |_, cx| cx.notify());
+                        }
+                    },
+                ))
+            })
+            .when_some(rollback_plan, |el, plan| {
+                let (revision, body, simulated) = plan;
+                let weak = weak_rollback.clone();
+                let store = store_rollback.clone();
+                let client = rollback_client.clone();
+                let path = rollback_path.clone();
+                let uid = rollback_uid.clone();
+                el.child(action_button(
+                    "rollback",
+                    IconName::Undo2,
+                    "Rollback",
+                    p.warning,
+                    move |_, _, cx| {
+                        let body = body.clone();
+                        if let (Some(client), Some(path)) = (client.clone(), path.clone()) {
+                            let _ = weak.update(cx, |_, cx| {
+                                cx.spawn(async move |workbench, cx| {
+                                    // PUT, not merge-patch: a rollback restores the
+                                    // old template wholesale, so fields added
+                                    // since that revision must disappear too.
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move { client.replace(&path, &body) })
+                                        .await;
+                                    let _ = workbench.update(cx, |this, cx| match result {
+                                        Ok(_) => this.toast(
+                                            format!("rolled back to revision {revision}"),
+                                            1,
+                                            cx,
+                                        ),
+                                        Err(error) => this
+                                            .toast(format!("rollback failed: {error}"), 2, cx),
+                                    });
+                                })
+                                .detach();
+                            });
+                        } else if let Some(resource) = store.get(&uid) {
+                            if let Some(next) =
+                                Resource::parse(resource.kind, simulated.clone())
+                            {
+                                store.upsert(next);
+                            }
+                            let _ = weak.update(cx, |this, cx| {
+                                this.toast(format!("rolled back to revision {revision}"), 1, cx)
+                            });
+                        }
+                    },
+                ))
+            })
+            .when_some(rerun, |el, plan| {
+                let (name, body) = plan;
+                let is_cronjob = resource.kind == "CronJob";
+                let weak = weak_rerun.clone();
+                let store = store_rerun.clone();
+                let client = rerun_client.clone();
+                let collection = rerun_collection.clone();
+                el.child(action_button(
+                    if is_cronjob { "cronjob-run" } else { "job-rerun" },
+                    if is_cronjob { IconName::Zap } else { IconName::Repeat },
+                    if is_cronjob { "Run now" } else { "Rerun" },
+                    p.cyan,
+                    move |_, _, cx| {
+                        let body = body.clone();
+                        let name = name.clone();
+                        if let (Some(client), Some(collection)) =
+                            (client.clone(), collection.clone())
+                        {
+                            let launched = name.clone();
+                            let _ = weak.update(cx, |_, cx| {
+                                cx.spawn(async move |workbench, cx| {
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move { client.create(&collection, &body) })
+                                        .await;
+                                    let _ = workbench.update(cx, |this, cx| match result {
+                                        Ok(_) => this.toast(format!("started {launched}"), 1, cx),
+                                        Err(error) => {
+                                            this.toast(format!("could not start: {error}"), 2, cx)
+                                        }
+                                    });
+                                })
+                                .detach();
+                            });
+                        } else {
+                            // The simulator has no job controller, so the new Job
+                            // is inserted already active: it is a record of the
+                            // request, not a run anyone can watch finish.
+                            let mut value = body.clone();
+                            value["status"] = serde_json::json!({
+                                "active": 1,
+                                "startTime": cairn_kube::object::rfc3339_now(),
+                            });
+                            if let Some(job) = Resource::parse("Job", value) {
+                                store.upsert(job);
+                            }
+                            let _ = weak.update(cx, |this, cx| {
+                                this.toast(format!("started {name}"), 1, cx)
+                            });
                         }
                     },
                 ))

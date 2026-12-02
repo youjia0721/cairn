@@ -1,20 +1,22 @@
 //! The resource list: the pane you spend the day in.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cairn_core::Context as CoreContext;
-use cairn_kube::object::{Column, Resource, columns_for};
+use cairn_kube::object::{Resource, columns_for};
 use cairn_kube::{ClusterHandle, Store};
 use cairn_ui::theme::{FONT_MONO, ROW_HEIGHT, palette};
 use cairn_ui::widget::table::{Cell, Row, TableColumn, data_table};
 use cairn_ui::widget::{TextBox, badge, empty, icon, icon_button};
 use gpui_kit::{
-    AnyElement, App, Entity, Render, SharedString, UniformListScrollHandle, WeakEntity, Window,
-    div, prelude::*, px,
+    AnyElement, App, Entity, MouseButton, Render, SharedString, UniformListScrollHandle,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
+use crate::prefs;
 use crate::state::plural;
 
 pub struct ResourceListView {
@@ -24,7 +26,9 @@ pub struct ResourceListView {
     kind: &'static str,
     filter: Entity<TextBox>,
     selected: Option<String>,
-    sort: Option<(usize, bool)>,
+    /// Sorted column, by title: the visible subset changes without invalidating
+    /// the sort, and hiding the sorted column simply drops it.
+    sort: Option<(String, bool)>,
     scroll: UniformListScrollHandle,
     cache_version: u64,
     cache_namespace: Option<String>,
@@ -32,6 +36,10 @@ pub struct ResourceListView {
     items: Arc<Vec<Resource>>,
     rows: Arc<Vec<Row>>,
     columns: Arc<Vec<TableColumn>>,
+    /// Titles the operator hid for this kind. Mirrors the persisted preference
+    /// and is reloaded only when the pane is constructed.
+    hidden: BTreeSet<String>,
+    columns_open: bool,
 }
 
 impl ResourceListView {
@@ -42,28 +50,14 @@ impl ResourceListView {
         cx: &mut gpui_kit::Context<Self>,
     ) -> ResourceListView {
         let filter = cx.new(|cx| TextBox::new("Filter by name, namespace, label", cx));
+        let hidden = prefs::hidden_columns(kind);
         let weak = cx.entity().downgrade();
         filter.update(cx, |text_box, _| {
             text_box.set_on_change(Box::new(move |_, _, cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
             }));
         });
-        let columns = Arc::new(
-            columns_for(kind)
-                .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    let mut tc = TableColumn::new(column.title, column.width.max(56.0));
-                    if column.sort_key.is_some() {
-                        tc = tc.numeric();
-                    }
-                    if index == 0 {
-                        tc = tc.flexible();
-                    }
-                    tc
-                })
-                .collect(),
-        );
+        let columns = Arc::new(table_columns(kind, &hidden));
         ResourceListView {
             workbench,
             core,
@@ -78,11 +72,160 @@ impl ResourceListView {
             items: Arc::new(Vec::new()),
             rows: Arc::new(Vec::new()),
             columns,
+            hidden,
+            // Debug hook: draw the column menu open, so screenshots and the
+            // demo script can show it without synthesising a click.
+            columns_open: std::env::var("CAIRN_COLUMNS").is_ok_and(|value| value == "1"),
         }
     }
 
     pub fn filter(&self) -> &Entity<TextBox> {
         &self.filter
+    }
+
+    /// Show or hide one column. The identity column stays: a table of nothing
+    /// but hidden columns cannot be recovered from inside the pane.
+    fn set_column_hidden(&mut self, title: &'static str, hidden: bool, cx: &mut gpui_kit::Context<Self>) {
+        prefs::set_column_hidden(self.kind, title, hidden);
+        if hidden {
+            self.hidden.insert(title.to_string());
+        } else {
+            self.hidden.remove(title);
+        }
+        if hidden && self.sort.as_ref().map(|(sorted, _)| sorted == title).unwrap_or(false) {
+            self.sort = None;
+        }
+        self.columns = Arc::new(table_columns(self.kind, &self.hidden));
+        // Cells are rebuilt against the new column set on the next frame.
+        self.cache_version = u64::MAX;
+        cx.notify();
+    }
+
+    fn columns_panel(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let weak = cx.entity().downgrade();
+        let weak_reset = cx.entity().downgrade();
+        let rows: Vec<AnyElement> = columns_for(self.kind)
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let title = column.title;
+                let visible = index == 0 || !self.hidden.contains(title);
+                let pinned = index == 0;
+                let narrow = weak.clone();
+                div()
+                    .id(SharedString::from(format!("col-{index}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .h(px(26.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .when(!pinned, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = narrow.update(cx, |this, cx| {
+                                    this.set_column_hidden(title, visible, cx)
+                                });
+                            })
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(13.0))
+                            .h(px(13.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(if visible { p.accent } else { p.border })
+                            .when(visible, |el| el.bg(p.accent))
+                            .text_size(px(9.0))
+                            .text_color(gpui_kit::rgb(0x0b0e13))
+                            .child(if visible { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(if visible { p.text } else { p.text_faint })
+                            .child(title),
+                    )
+                    .when(pinned, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(p.text_faint)
+                                .child("pinned"),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        let hidden_count = columns_for(self.kind)
+            .iter()
+            .filter(|column| self.hidden.contains(column.title))
+            .count();
+
+        div()
+            .id("columns-panel")
+            .absolute()
+            // Below the toolbar and the table header: a dropdown that covers the
+            // header makes the columns it is describing impossible to compare.
+            .top(px(70.0))
+            .right(px(10.0))
+            .w(px(198.0))
+            .p(px(5.0))
+            .rounded(px(8.0))
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.border)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.columns_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .text_size(px(9.5))
+                    .font_family(FONT_MONO)
+                    .text_color(p.text_faint)
+                    .child("COLUMNS"),
+            )
+            .children(rows)
+            .when(hidden_count > 0, |el| {
+                el.child(
+                    div()
+                        .id("columns-reset")
+                        .flex()
+                        .items_center()
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .mt(px(2.0))
+                        .rounded(px(4.0))
+                        .border_t_1()
+                        .border_color(p.border_soft)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .text_size(px(10.5))
+                        .text_color(p.text_muted)
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = weak_reset.update(cx, |this, cx| {
+                                prefs::reset_columns(this.kind);
+                                this.hidden.clear();
+                                this.columns =
+                                    Arc::new(table_columns(this.kind, &this.hidden));
+                                this.cache_version = u64::MAX;
+                                cx.notify();
+                            });
+                        })
+                        .child("Reset to default"),
+                )
+            })
+            .into_any_element()
     }
 
     fn cluster(&self, cx: &App) -> Option<ClusterHandle> {
@@ -116,9 +259,16 @@ impl ResourceListView {
             });
         }
 
-        let columns = columns_for(self.kind);
-        if let Some((index, ascending)) = self.sort {
-            if let Some(column) = columns.get(index) {
+        let all = columns_for(self.kind);
+        let visible: Vec<&cairn_kube::object::Column> = all
+            .iter()
+            .enumerate()
+            .filter(|(index, column)| *index == 0 || !self.hidden.contains(column.title))
+            .map(|(_, column)| column)
+            .collect();
+        if let Some((title, ascending)) = &self.sort {
+            let ascending = *ascending;
+            if let Some(column) = visible.iter().find(|column| column.title == title) {
                 items.sort_by(|a, b| {
                     let ord = match column.sort_key {
                         Some(key) => key(&a.raw).cmp(&key(&b.raw)),
@@ -135,7 +285,7 @@ impl ResourceListView {
             items
                 .iter()
                 .map(|item| {
-                    let cells = columns
+                    let cells = visible
                         .iter()
                         .map(|column| {
                             let text = (column.get)(&item.raw);
@@ -155,6 +305,25 @@ impl ResourceListView {
         self.cache_namespace = namespace;
         self.cache_query = query;
     }
+}
+
+/// The table's header, built from the visible subset of the kind's columns.
+fn table_columns(kind: &str, hidden: &BTreeSet<String>) -> Vec<TableColumn> {
+    columns_for(kind)
+        .iter()
+        .enumerate()
+        .filter(|(index, column)| *index == 0 || !hidden.contains(column.title))
+        .map(|(index, column)| {
+            let mut tc = TableColumn::new(column.title, column.width.max(56.0));
+            if column.sort_key.is_some() {
+                tc = tc.numeric();
+            }
+            if index == 0 {
+                tc = tc.flexible();
+            }
+            tc
+        })
+        .collect()
 }
 
 fn macro_status_color(severity: u8, _kind: &str) -> gpui_kit::Rgba {
@@ -220,6 +389,7 @@ impl Render for ResourceListView {
         let list_select = cx.entity().downgrade();
         let list_sort = cx.entity().downgrade();
         let list_refresh = cx.entity().downgrade();
+        let list_columns = cx.entity().downgrade();
         let items = self.items.clone();
         let workbench = self.workbench.clone();
         let kind = self.kind;
@@ -240,10 +410,20 @@ impl Render for ResourceListView {
                 .collect::<Vec<_>>(),
         );
         let selected = self.selected.clone();
-        let sort = self.sort;
+        let sort = self.sort.as_ref().and_then(|(title, ascending)| {
+            columns
+                .iter()
+                .position(|column| column.title.as_ref() == title.as_str())
+                .map(|index| (index, *ascending))
+        });
+        let sort_titles: Vec<String> = columns
+            .iter()
+            .map(|column| column.title.to_string())
+            .collect();
         let count = self.items.len();
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -272,6 +452,18 @@ impl Render for ResourceListView {
                     .when_some(namespace.clone(), |el, ns| el.child(badge(ns, p.cyan, None)))
                     .child(div().flex_1())
                     .child(div().w(px(250.0)).flex_shrink(0.0).child(self.filter.clone()))
+                    .child(icon_button(
+                        "columns",
+                        IconName::Columns3,
+                        "Columns",
+                        if self.columns_open { p.text } else { p.text_faint },
+                        move |_, _, cx| {
+                            let _ = list_columns.update(cx, |this, cx| {
+                                this.columns_open = !this.columns_open;
+                                cx.notify();
+                            });
+                        },
+                    ))
                     .child(icon_button(
                         "refresh-list",
                         IconName::RefreshCw,
@@ -311,12 +503,16 @@ impl Render for ResourceListView {
                         }
                     },
                     move |index: usize, _window, cx| {
+                        let title = sort_titles
+                            .get(index)
+                            .cloned()
+                            .unwrap_or_else(|| "Name".to_string());
                         let _ = list_sort.update(cx, |this, cx| {
-                            this.sort = match this.sort {
-                                Some((current, ascending)) if current == index => {
-                                    Some((index, !ascending))
+                            this.sort = match this.sort.take() {
+                                Some((current, ascending)) if current == title => {
+                                    Some((title, !ascending))
                                 }
-                                _ => Some((index, true)),
+                                _ => Some((title, true)),
                             };
                             cx.notify();
                         });
@@ -339,10 +535,18 @@ impl Render for ResourceListView {
                     .child("·")
                     .child(format!("api {}", kind_api(kind)))
                     .child(div().flex_1())
-                    .child(format!("{visible_columns}/{} columns", self.columns.len()))
+                    .child(format!(
+                        "{visible_columns}/{} columns",
+                        self.columns.len()
+                    ))
+                    .when(!self.hidden.is_empty(), |el| {
+                        el.child("·")
+                            .child(format!("{} hidden", self.hidden.len()))
+                    })
                     .child("·")
                     .child(namespace.unwrap_or_else(|| "all".into())),
             )
+            .when(self.columns_open, |el| el.child(self.columns_panel(cx)))
             .into_any_element()
     }
 }

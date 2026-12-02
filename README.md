@@ -31,13 +31,18 @@ Cairn 不只是"又一个 k9s 界面"。它把论文里的两个机制当成产�
 
 - **总览**：节点健康、Pod 运行/失败数、Deployment 可用性、CPU/内存水位、最近事件。
 - **资源表**：任意资源类型的列、排序、过滤、命名空间筛选、虚拟化滚动（上万行不卡）。
+  工具栏的 Columns 菜单可以逐列显隐（名称列固定），选择按类型记住并跨重启保留，
+  窗口变窄时仍按可用宽度自动少显示几列。
 - **详情抽屉**：Metadata / Labels / Containers / Conditions / Rollout / Routing，YAML 高亮与
   **编辑后 Apply**（LIVE 走 `PUT`，DEMO 改本地快照），对象事件；
   Pod 的每个容器有独立卡片：状态/重启/镜像/端口/挂载/探针、requests/limits、CPU/内存实时值与 sparkline；
   Node 显示地址、系统信息、taints、capacity/allocatable、conditions、CPU/内存/Pods 用量与该节点 Pod 列表。
   Workload 之外的常用类型也有专门视图：Job/CronJob 的完成数与调度、Service 的 selector 与匹配 Pod、
   Ingress 的规则与 TLS、RBAC 的 rules/subjects、ConfigMap 的键值、Secret 的键（默认掩码，可在本地解码查看）、
-  PVC/PV 的容量与绑定、HPA 的目标与当前值。CronJob 可一键 Suspend / Resume（LIVE 走 `PATCH`）。
+  PVC/PV 的容量与绑定、HPA 的目标与当前值。CronJob 可一键 Suspend / Resume（LIVE 走 `PATCH`），
+  也可以 Run now 立刻起一个 Job；Job 可以 Rerun（都是新建对象，因为 Job 的 pod template 不可变）。
+  Deployment 的 Rollback 从它自己的 ReplicaSet 历史里挑上一个 revision——
+  和 `kubectl rollout undo` 一样整份替换 template（LIVE 走 `PUT`），没有历史时按钮不出现。
 - **日志面板**：LIVE 通过 `pods/log` 拉取真实容器日志（1 秒 tail 轮询）、容器选择、Previous、
   错误提示；DEMO 使用合成流。级别着色、文本过滤、跟随/暂停、行数统计。
 - **Create 资源**：`Ctrl+K → New resource`，YAML 模板 + 编辑器提交；LIVE 走 `POST` 到 API server，
@@ -54,6 +59,8 @@ Cairn 不只是"又一个 k9s 界面"。它把论文里的两个机制当成产�
   安装的绑定、以及一条事件流。这里可以一键停用/启用集群组件，观察整个界面如何响应。
 - **命令面板**：`Ctrl+K`，输入即搜——命令、资源类型，以及集群里真实对象的名字、命名空间、
   标签（`svc`/`deploy`/`cm` 这类别名同样识别）。回车直接打开对象详情，`↑`/`↓` 选择。
+  打开多个会话时，搜索覆盖**所有**会话的 store，命中行标出所属会话；选中会先切到那个会话
+  再打开抽屉，同分时当前会话优先。
 - **多集群热栏**：每个集群会话是一个独立的根上下文——自己的 fiber、watch、标签页、详情抽屉
   与 AI 会话。顶栏下方的热栏一键切换，切换不重连、不丢状态；`+` 从 kubeconfig context 或
   模拟集群新开一个会话，`×` 关闭时按 LIFO 卸载该会话的全部效应。
@@ -68,6 +75,8 @@ Cairn 不只是"又一个 k9s 界面"。它把论文里的两个机制当成产�
 | 组合检查器：每个面板都是一个 fiber | Catalog：集群服务的全部资源类型 |
 | ![Helm](docs/screens/helm.png) | ![Exec](docs/screens/exec.png) |
 | Helm：读 release Secret，LIVE 可写 | Exec：kubectl 后端，或内置模拟 shell |
+| ![列显示定制](docs/screens/columns.png) | ![Deployment 回滚](docs/screens/rollback.png) |
+| 列菜单：逐列显隐，按类型记住 | Deployment：从 ReplicaSet 历史回滚 |
 
 ## 快速开始
 
@@ -227,17 +236,20 @@ cargo test -p cairn-core
 | `unloading_everything_leaves_no_residue` | 全量卸载后没有残留 fiber 或绑定 |
 | `parent_unload_cascades_to_children` | 父组件卸载级联到子组件 |
 
-`crates/cairn-kube` 另有 18 个测试，都跑在真实数据上：
+`crates/cairn-kube` 另有 28 个测试，都跑在真实数据上：
 
 - `tests/live.rs`（6 个）：起一个本地 `std::net` HTTP 服务器按真实 API 的路径回应，
   验证列取解析、整轮同步替换陈旧对象、CRD 发现、404 上报为错误、空 server 视为配置错误，
   以及指标只折到真实存在的对象上（不会为不存在的对象凭空造一条）。
 - `tests/discovery.rs`（2 个）：动态类型注册后能得到正确路径；清空后内置类型仍在；
   同一个名字 interning 只分配一次。
-- 单元测试（10 个）：Helm release 的 Secret 往返、普通 Secret 不误判、多 revision 只留最新、
+- 单元测试（20 个）：Helm release 的 Secret 往返、普通 Secret 不误判、多 revision 只留最新、
   损坏 payload 被跳过、kubeconfig 解析与 `current-context` 读取，以及 metrics 的量纲解析
   （纳核/毫核/整数核、Ki/Mi/Gi/字节）、NodeMetricsList 与 PodMetricsList 的解析
-  （Pod 总量 + 每容器明细，写回 `metrics.containers`）。
+  （Pod 总量 + 每容器明细，写回 `metrics.containers`）；另有 rollout 历史选择（只认
+  ownerReference、取当前 revision 之下最新一个、单 revision 时无目标）、rollback 的整份
+  template 替换，以及 Job 重跑/CronJob 手跑生成的清单（去掉旧 controller-uid 与 selector）；
+  还有一条直接跑在模拟集群上的断言：演示数据的 Deployment 真的能找回上一条 revision。
 
 `crates/cairn-ext` 另有 17 个测试，验证第三方组件边界：key 命名与 schema/major 校验、
 manifest 拒绝自依赖、panel 声明校验、值协议往返（10 个单测），以及跨厂商组件经由
@@ -247,8 +259,9 @@ fiber、加载失败无绑定残留、能力拦截与 schema 漂移、`hot_swap`
 `crates/cairn-ai` 另有 11 个测试：动作围栏解析与白名单、Secret 脱敏、prompt 截断、
 DSH 事件协议、echo 子进程真实往返（含 delta）、Windows Credential Manager 往返、
 自带运行时发现，以及组件经 `Loader::render` 装载/撤回/重新装载。
-`cairn-app` 另有 2 个 `@` 词法测试（只在该词边界打开、附加时只移除 mention token）。
-**全项目合计 60 个测试**，全部通过。
+`cairn-app` 另有 15 个测试：`@` 词法（只在该词边界打开、附加时只移除 mention token）、
+命令面板匹配打分、会话标题去重，以及列偏好的读写往返与坏文件降级。
+**全项目合计 83 个测试**，全部通过。
 
 ## 架构
 

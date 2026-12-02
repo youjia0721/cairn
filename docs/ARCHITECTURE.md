@@ -95,6 +95,22 @@ entries、标签页、详情抽屉与助手。同一时刻只有一个会话挂�
 而按会话拆分上下文时，隔离是**构造性**的——两个会话本来就没有共享的可变状态。代价是切换
 要交换挂载对象，收益是任何面板、扩展、AI 会话都不必知道"多集群"这回事。
 
+命令面板跨会话搜索：`palette_hits` 依次扫描每个会话的 store，命中项带着会话标题，
+选中后先 `switch_session` 再打开对象。排序时同分优先当前会话——输入一个名字不应该
+把操作者从正在看的集群上莫名带走。这里没有引入新的共享状态：搜索只是**读**每个会话
+各自的 store，切换仍然走上面那条交换路径。
+
+### 1.6 窗口偏好不进入上下文
+
+"隐藏哪一列"不是领域状态：集群里没有任何对象因为它而改变，也没有哪个面板应该把它
+声明成依赖。所以它不进 `Context`，而是和主题一样属于窗口，持久化在
+`%APPDATA%\cairn\ui.json`（或 `$XDG_CONFIG_HOME/cairn/ui.json`，`CAIRN_CONFIG_DIR`
+可覆盖）。写文件是尽力而为的：读不到或写不了就退回默认列，工作台照常打开——
+一个只读的用户目录不该让 IDE 起不来。
+
+这条边界是有意的：把纯 UI 偏好塞进上下文，会让"隐藏一列"给所有 `inject` 了同一
+键的 fiber 发一次无意义的唤醒，也会让一篇关于组合性的架构文档开始为像素服务。
+
 ## 2. 界面上的一次点击，发生了什么
 
 打开 "Pods" 面板：
@@ -136,7 +152,7 @@ entries、标签页、详情抽屉与助手。同一时刻只有一个会话挂�
 | 来源 | 进程内生成，1.2s 一次漂移 | kubeconfig → rustls(mTLS) → API server |
 | 同步 | 直接写 store | 每 3s 一轮全量快照（`replace_kind`），失败退避 6s |
 | 类型 | 22 种内置 | 内置 + `/api`、`/apis` discovery 到的 CRD（`intern` 成 `&'static str`） |
-| 写操作 | 改本地快照（Apply/Create 走 `store.upsert`） | DELETE / `/scale` merge-patch / `restartedAt` 注解 / `pods/log` GET / POST create / PUT replace |
+| 写操作 | 改本地快照（Apply/Create 走 `store.upsert`） | DELETE / `/scale` merge-patch / `restartedAt` 注解 / rollout undo 的 PUT / `pods/log` GET / POST create / PUT replace |
 | 指标 | `tick()` 每 1.2s 漂移，写 `metrics.*` 与 `metrics.containers.<name>` | metrics-server，每轮同步后折到对象上（Pod 总量 + 每容器）；缺省时曲线标"no metrics-server" |
 | Helm | mock 里种的 7 个 revision | 真实的 `helm.sh/release.v1` Secret |
 

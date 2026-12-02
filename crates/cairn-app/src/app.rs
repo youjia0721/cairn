@@ -156,10 +156,30 @@ struct PaletteHit {
     target: PaletteTarget,
 }
 
+/// One object that matched a palette query, before the list is trimmed to the
+/// eight rows the overlay can show.
+struct PaletteCandidate {
+    score: u8,
+    /// 0 for the active session, 1 for a parked one: ties resolve in favour of
+    /// what the operator is already looking at.
+    rank: u8,
+    /// The context name of the session's cluster. Two sessions on one cluster
+    /// share it, which is how a duplicate row is spotted.
+    cluster: String,
+    uid: String,
+    hit: PaletteHit,
+}
+
 #[derive(Clone)]
 enum PaletteTarget {
     Pane(TabKind),
-    Object { uid: String, kind: &'static str },
+    /// An object, and the session it lives in. A hit from a parked session is
+    /// still a valid destination: activating it switches there first.
+    Object {
+        uid: String,
+        kind: &'static str,
+        session: usize,
+    },
 }
 
 impl Cairn {
@@ -985,9 +1005,37 @@ impl Cairn {
         items
     }
 
-    /// Commands first, then objects from the live store. One character is still
-    /// a command search; object matching starts at two so that typing does not
-    /// scan every object in the cluster on the first keystroke.
+    /// Every session that has a live store, with its chip title and the
+    /// identity of the cluster behind it. The palette searches all of them,
+    /// because "where is that deployment" should not depend on which cluster tab
+    /// happens to be in front. Two sessions on the same context share one
+    /// identity, which is how a duplicate row is recognised.
+    fn palette_stores(&self) -> Vec<(usize, String, String, std::sync::Arc<cairn_kube::Store>)> {
+        let mut stores = Vec::with_capacity(self.sessions.len());
+        for (index, slot) in self.sessions.iter().enumerate() {
+            let cluster = if index == self.active_session {
+                self.workspace.cluster()
+            } else {
+                slot.workspace
+                    .as_ref()
+                    .and_then(|workspace| workspace.cluster())
+            };
+            if let Some(cluster) = cluster {
+                stores.push((
+                    index,
+                    slot.title.clone(),
+                    cluster.info().name.clone(),
+                    cluster.store(),
+                ));
+            }
+        }
+        stores
+    }
+
+    /// Commands first, then objects from every session's live store. One
+    /// character is still a command search; object matching starts at two so
+    /// that typing does not scan every object in every cluster on the first
+    /// keystroke.
     fn palette_hits(&self, query: &str) -> Vec<PaletteHit> {
         let q = query.trim().to_lowercase();
         let mut hits: Vec<PaletteHit> = self
@@ -1005,44 +1053,99 @@ impl Cairn {
         if q.chars().count() < 2 {
             return hits;
         }
-        let Some(cluster) = self.workspace.cluster() else {
-            return hits;
-        };
-        let mut objects: Vec<(u8, PaletteHit)> = Vec::new();
-        for resource in cluster.store().list_all() {
-            let namespace = resource.namespace.clone().unwrap_or_default();
-            let Some(score) = palette_match_score(
-                &resource.name,
-                resource.kind,
-                &namespace,
-                &resource.labels,
-                &q,
-            ) else {
-                continue;
-            };
-            let hint = if namespace.is_empty() {
-                resource.kind.to_string()
-            } else {
-                format!("{} · {}", resource.kind, namespace)
-            };
-            objects.push((
-                score,
-                PaletteHit {
-                    icon: icon_for_kind(resource.kind),
-                    label: resource.name.clone(),
-                    hint,
-                    target: PaletteTarget::Object {
-                        uid: resource.uid.clone(),
-                        kind: resource.kind,
+        let mut objects: Vec<PaletteCandidate> = Vec::new();
+        // With more than one session open, every hit says which one it lives in
+        // — including the current one, so the list reads as a map rather than a
+        // mix of labelled and unlabelled rows.
+        let multi_session = self.sessions.len() > 1;
+        for (session, title, cluster, store) in self.palette_stores() {
+            let active = session == self.active_session;
+            for resource in store.list_all() {
+                let namespace = resource.namespace.clone().unwrap_or_default();
+                let Some(score) = palette_match_score(
+                    &resource.name,
+                    resource.kind,
+                    &namespace,
+                    &resource.labels,
+                    &q,
+                ) else {
+                    continue;
+                };
+                let where_ = if namespace.is_empty() {
+                    resource.kind.to_string()
+                } else {
+                    format!("{} · {}", resource.kind, namespace)
+                };
+                let hint = if multi_session {
+                    format!("{where_} · {title}")
+                } else {
+                    where_
+                };
+                objects.push(PaletteCandidate {
+                    score,
+                    // The active session wins ties, so typing a name never makes
+                    // the operator jump away from the cluster in front of them
+                    // unless the object really is elsewhere.
+                    rank: if active { 0 } else { 1 },
+                    cluster: cluster.clone(),
+                    uid: resource.uid.clone(),
+                    hit: PaletteHit {
+                        icon: icon_for_kind(resource.kind),
+                        label: resource.name.clone(),
+                        hint,
+                        target: PaletteTarget::Object {
+                            uid: resource.uid.clone(),
+                            kind: resource.kind,
+                            session,
+                        },
                     },
-                },
-            ));
+                });
+            }
         }
         objects.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.label.to_lowercase().cmp(&b.1.label.to_lowercase()))
+            a.score
+                .cmp(&b.score)
+                .then_with(|| a.rank.cmp(&b.rank))
+                .then_with(|| a.hit.label.to_lowercase().cmp(&b.hit.label.to_lowercase()))
         });
-        hits.extend(objects.into_iter().take(8).map(|(_, hit)| hit));
+        // Eight object slots, and no single session may take more than four:
+        // eight matches from the tab in front is a worse answer than four from
+        // it plus four from the cluster the operator forgot was open. Leftover
+        // matches top the list up when the other sessions have nothing to say.
+        const SLOTS: usize = 8;
+        const PER_SESSION: usize = 4;
+        let mut seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut per_session: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        let mut picked: Vec<PaletteHit> = Vec::new();
+        let mut leftovers: Vec<PaletteHit> = Vec::new();
+        for candidate in objects {
+            // The same cluster opened twice holds the same object twice: one
+            // answer, not two. Keying on (cluster, uid) and not uid alone keeps
+            // two *different* clusters that happen to name an object alike.
+            if !seen.insert((candidate.cluster, candidate.uid)) {
+                continue;
+            }
+            let session = match &candidate.hit.target {
+                PaletteTarget::Object { session, .. } => *session,
+                PaletteTarget::Pane(_) => 0,
+            };
+            let used = per_session.entry(session).or_insert(0);
+            if *used < PER_SESSION && picked.len() < SLOTS {
+                *used += 1;
+                picked.push(candidate.hit);
+            } else {
+                leftovers.push(candidate.hit);
+            }
+        }
+        for hit in leftovers {
+            if picked.len() >= SLOTS {
+                break;
+            }
+            picked.push(hit);
+        }
+        hits.extend(picked);
         hits
     }
 
@@ -1089,9 +1192,16 @@ impl Cairn {
         self.focus.focus(window, cx);
         match hit.target {
             PaletteTarget::Pane(kind) => self.open(kind, window, cx),
-            PaletteTarget::Object { uid, kind } => {
-                // Show the list the object belongs to, then its drawer: the
-                // drawer alone would float over an unrelated table.
+            PaletteTarget::Object {
+                uid,
+                kind,
+                session,
+            } => {
+                // A hit from another session is a complete gesture: land in that
+                // session, show the list the object belongs to, open the drawer.
+                if session != self.active_session {
+                    self.switch_session(session, cx);
+                }
                 self.open(TabKind::Resources { kind, namespace: None }, window, cx);
                 self.select(Some(uid), cx);
             }
@@ -2307,7 +2417,26 @@ impl Cairn {
                                         )
                                 },
                             )),
-                    ),
+                    )
+                    .when(self.sessions.len() > 1, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .border_t_1()
+                                .border_color(p.border_soft)
+                                .text_size(px(9.5))
+                                .font_family(FONT_MONO)
+                                .text_color(p.text_faint)
+                                .child(format!(
+                                    "{} sessions · objects are searched in every one",
+                                    self.sessions.len()
+                                )),
+                        )
+                    }),
             )
     }
 }

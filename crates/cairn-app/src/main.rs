@@ -6,6 +6,7 @@
 //! installed and the rest keeps running.
 
 mod app;
+mod prefs;
 mod state;
 mod views;
 
