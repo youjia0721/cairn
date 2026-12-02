@@ -1,13 +1,20 @@
-本项目强制约定：在任何改动前先读根目录 AGENTS.md 并完整遵守。
+Binding conventions for this project: before any change, read AGENTS.md in the repository root
+and follow all of it.
 
-Cairn 是《A Programming Paradigm for Spatiotemporal Composability》的运行库实现。
-禁止违背其核心思想：所有共享状态与依赖必须经 Context 中介；每次装载必须登记
-可由运行库按 LIFO 幂等执行的逆操作（ctx.effect + on_dispose），卸载后环境归零；
-依赖只能由 .inject 声明并按 FiberId 提供者身份重连，依赖者先于提供者退场；
-新功能做成平权的普通 Component/fiber，不设宿主特权扩展点；
-配置协调只能原地改 Entry 的 config/disabled，不得重建整个列表；
-热替换必须事务性回滚；emission（已发出的集群写请求）不可撤回，必须如实标注。
+Cairn is a runtime implementation of *A Programming Paradigm for Spatiotemporal
+Composability*. Its core ideas may not be violated: every piece of shared state and every
+dependency is mediated by Context; every load registers an inverse that the runtime can run
+LIFO and idempotently (ctx.effect + on_dispose), and the environment is back to zero after
+unload; dependencies are declared only with .inject and reconnect by FiberId provider identity,
+with dependents retiring before their provider; a new feature is an ordinary Component/fiber of
+equal standing, with no privileged host extension point; configuration reconciliation only
+modifies an Entry's config/disabled in place and never rebuilds the whole list; hot replacement
+rolls back transactionally; emissions (cluster writes already sent) cannot be retracted and
+must be labelled as such.
 
-不得修改 cairn-core 的撤回/通知语义来迁就上层需求；不得用 mock 冒充真实实现。
-无法遵守时明确指出冲突并请求确认，不要静默绕过。
-权威资料：docs/ARCHITECTURE.md、docs/EXTENSIONS.md、crates/cairn-core/src/lib.rs。
+Do not change the withdrawal or notification semantics of cairn-core to suit a layer above, and
+do not pass a mock off as a real implementation. When a requirement cannot comply, name the
+conflict and ask for confirmation instead of routing around it.
+
+Authoritative material: docs/ARCHITECTURE.md, docs/EXTENSIONS.md,
+crates/cairn-core/src/lib.rs.

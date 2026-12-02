@@ -1,27 +1,29 @@
-# ---- 构建产物 --------------------------------------------------------------
-# cargo 工作区：14 GB 中间态，可用 `cargo build --release` 完整重建。
+# ---- Build output ----------------------------------------------------------
+# The cargo workspace: 14 GB of intermediates, fully reproducible with
+# `cargo build --release`.
 /target/
 
-# 打包目录：由 scripts/build-release.ps1 从 target/release 复制生成，
-# 内含 ~200 MB 的 Python 运行时，属于分发物而非源码。
+# The packaging directory, produced by scripts/build-release.ps1 copying out of
+# target/release. It carries ~200 MB of Python runtime: a distribution artefact,
+# not source.
 /dist/
 
-# ---- 本地 / 机器相关 --------------------------------------------------------
-# WorkBuddy agent 工作区：会话记忆、审计日志、本机绝对路径。
+# ---- Local / machine-specific ----------------------------------------------
+# Agent workspace: session memory, audit logs, absolute paths on this machine.
 /.workbuddy/
 
-# 论文原文只保留在本地，不在仓库中分发。
+# The paper itself is kept locally only and is not distributed with the repository.
 /A Programming Paradigm for Spatiotemporal Composability.pdf
 
-# ---- 操作系统 / 编辑器噪音 --------------------------------------------------
+# ---- OS / editor noise -----------------------------------------------------
 .DS_Store
 Thumbs.db
 desktop.ini
 *.swp
 *~
 
-# 本地打包/安装验证目录，不属于源码。
+# Local packaging and installer-verification directory; not source.
 /.tmp/
 
-# 截图脚本的临时配置目录（CAIRN_CONFIG_DIR 指到这里）
+# Scratch config directory for the screenshot script (CAIRN_CONFIG_DIR points here).
 /.screens/config/

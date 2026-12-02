@@ -382,12 +382,12 @@ Dependencies point one way: `cairn-app → cairn-ui → (nothing)`,
 `cairn-app → cairn-ai → cairn-ext`. `cairn-core` does not know GPUI, `cairn-ui` does not
 know Kubernetes, and `cairn-ai` does not know GPUI.
 
-Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Chinese).
+Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Extensions
 
 Cairn lets outside developers add components following
-[docs/EXTENSIONS.md](docs/EXTENSIONS.md) (Chinese), **without changing any `cairn-core`
+[docs/EXTENSIONS.md](docs/EXTENSIONS.md), **without changing any `cairn-core`
 semantics**: the bridge translates a manifest into an ordinary `Component`, so at runtime
 it is a normal fiber, equal in standing to `kube:cluster` — it declares `inject`, installs
 bindings with `ctx.set`, and withdraws them in LIFO order on `retire()`. The host offers
@@ -486,7 +486,7 @@ irreversible model requests; the code is an ordinary component, so disabling it 
   is: once it is sent, it cannot be undone, and there is no rollback button.
 
 Full setup, action allow-list, security boundaries and unimplemented items are in
-[docs/AI.md](docs/AI.md) (Chinese). You can verify the interface without a key:
+[docs/AI.md](docs/AI.md). You can verify the interface without a key:
 `CAIRN_AI_ECHO=1` returns a clearly labelled offline echo and never calls a model.
 
 Screenshots: [Copilot-style dock](docs/screens/ai-dock.png),

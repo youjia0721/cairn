@@ -1,14 +1,17 @@
-# AGENTS.md — 本项目对 AI Agent 的强制约束
+# AGENTS.md — binding constraints on AI agents in this repository
 
-> **适用对象**：任何在本仓库中阅读、修改、生成、重构、调试或发布代码的 AI Agent
-> （以及人类贡献者）。本文件是项目级规范，不是建议。
+> **Who this applies to**: any AI agent (and any human contributor) that reads, modifies,
+> generates, refactors, debugs or releases code in this repository. This is a project-level
+> specification, not a suggestion.
 >
-> **最高硬性约束**：必须遵守本项目所依据的论文
-> *A Programming Paradigm for Spatiotemporal Composability*（论文原文不随仓库分发，见第 6 节）
-> 的思想，**不得以任何理由违背其核心思想**。功能实现、修 bug、赶进度、简化代码、
-> 复刻某个竞品的做法、临时绕过测试，都不构成违背的理由。
+> **Highest binding constraint**: the ideas of *A Programming Paradigm for Spatiotemporal
+> Composability*, the paper this project implements (the paper itself is not distributed with
+> the repository; see §6), are not to be violated **for any reason**. Implementing a feature,
+> fixing a bug, meeting a deadline, simplifying code, copying what a competitor does, or
+> temporarily working around a test are none of them reasons.
 >
-> **同样强制**：第 0 节的书面语言约定——仓库里的一切文字产物只用英文。
+> **Equally binding**: the language convention in §0 — every written artefact in this
+> repository is English only.
 
 ---
 
@@ -57,135 +60,166 @@ correct.
 
 ---
 
-## 0.5 优先级与冲突处理
+## 0.5 Priority and conflict handling
 
-1. 优先级链（由高到低）：论文原文 → `crates/cairn-core/src/lib.rs` 模块文档 →
-   `docs/ARCHITECTURE.md` → `docs/EXTENSIONS.md` → `README.md` → 现有代码。
-   若发现代码与论文/文档冲突，**以论文和 `cairn-core` 的语义为准**，并把冲突如实报告。
-2. 论文的核心思想是**承重墙**，不是可替换的实现细节。为接入某个功能而修改
-   `cairn-core` 的语义（LIFO 撤回、提供者身份、上下文中介、声明式协调）一律禁止。
-3. 若某条需求看起来确实无法在不违背论文的前提下实现：
-   - **不得静默绕过，不得把折中方案描述成"已按论文实现"**；
-   - 明确指出冲突的公理、给出符合论文的替代方案，并等待用户确认；
-   - 若用户明确要求做例外，须在本文件「已知偏离」中登记，且限定影响范围。
-4. 例外不能扩散：一处偏离不得成为下一处偏离的先例。
-
----
-
-## 1. 五条不可违背的公理
-
-### 1.1 上下文中介（§3.3，context paradigm）
-
-所有对共享环境的改动、以及组件之间的全部交互，**只能经由 `Context` 中介**。
-运行库必须看得见状态与依赖的全貌，否则时间/空间可组合性的元理论不再成立。
-
-- 新增的运行期实体（连接、轮询、订阅、面板、缓存、注册项）必须是一个
-  `Component` 的实例（fiber），由 `Loader::render` 协调，而不是散落在全局的裸资源。
-- 禁止新增 `static mut` / 可变全局单例 / 不受 fiber 生命周期约束的后台线程来共享状态。
-- 进程内组件之间不得靠直接持有对方引用、传回调、硬编码调用顺序来形成隐式依赖。
-
-### 1.2 装载即留痕，卸载即归零（§3.1，可回滚效应）
-
-每一次装载对上下文做的变换，**必须同时登记逆操作**；逆操作由运行库持有，
-按扭结复合以 **LIFO** 执行，且幂等（最多生效一次）。卸载后环境必须回到装载前。
-
-- 必须写成 `ctx.effect(|scope| { ...; scope.on_dispose(...) })`，不能用散落在调用方的
-  `cleanup()` / `deactivate()` 代替。
-- `set` 自带 withdraw 与旧绑定还原；额外副作用（线程、连接、注册、文件句柄、
-  `FreeLibrary` / WASM instance drop）必须显式登记 `on_dispose`。
-- 已停用（retired）的 fiber 永不复活；重新启用应产生一个全新的 `FiberId`。
-- **正确性由组件作者负责**：逆操作必须真的撤干净，运行库只保证「一定执行、
-  一定按 LIFO、一定只执行一次」。不得把"运行时看起来没报错"当作证据。
-
-### 1.3 依赖是声明式、响应式、按提供者身份（§3.2，reactive coeffects）
-
-- 依赖只能通过 `.inject([...])` 声明，不能运行期手工查找、不能靠启动顺序保证。
-- 变化按声明分类为激活 / 失活 / 中性；中性变化不得引起任何动作。
-- 重连依据是**提供者身份**（`FiberId` 单调递增、永不复用），不是值相等。
-- 退场顺序不可颠倒：先标记 `Unloading` 并通知依赖者，依赖者完成退场后
-  才执行提供者的逆操作，使依赖者仍能读到当初装载时的绑定（Theorem 70）。
-- 禁止依赖环（§6.5 会永久 inactive）。
-
-### 1.4 组件平权，不给任何功能开特权通道（§5.3、§6.3）
-
-- 新功能优先做成**普通组件**，与 `kube:cluster`、`kube:catalog`、`ui:pane` 平权；
-  宿主不设固定扩展点，第三方组件不享有特殊 API。
-- 宿主自身能力（如 `cairn.host/cluster-snapshot@1`）也必须由普通组件发布，
-  走与第三方相同的 schema 化值协议。
-- `inject` 就是 capability request：加载时审查，未声明的键不得读取。
-- key 必须带命名空间与版本（`<vendor.pkg>/<name>@<major>`），跨边界只传
-  **schema + 字节**，禁止传 Rust 类型 / `dyn Any` / `TypeId`（`docs/EXTENSIONS.md`）。
-
-### 1.5 声明式协调与事务性（§5.2、算法 10）
-
-- `Entry` 是唯一事实来源；`Loader::render` 按 `id` + `fingerprint` 只动变化节点，
-  保留未变化节点，**子先于父**。
-- 切换开关 / 换配置只能**原地修改现有 `Entry` 的 `config` 或 `disabled`**。
-  重建整个配置列表会生成新的 `Component` 身份，导致所有组件被误判为新组件而全部重启——
-  直接破坏「只动变化节点」的承诺。
-- 热替换必须事务性：失败回滚到旧配置，绝不停在半装载 / 半替换状态。
+1. The chain of authority, highest first: the paper itself → the module documentation in
+   `crates/cairn-core/src/lib.rs` → `docs/ARCHITECTURE.md` → `docs/EXTENSIONS.md` →
+   `README.md` → the existing code. When code conflicts with the paper or the documents,
+   **the paper and the semantics of `cairn-core` win**, and the conflict is reported as it is.
+2. The paper's core ideas are **load-bearing walls**, not replaceable implementation details.
+   Changing the semantics of `cairn-core` (LIFO withdrawal, provider identity, context
+   mediation, declarative reconciliation) in order to accommodate a feature is forbidden.
+3. When a requirement genuinely cannot be met without violating the paper:
+   - **do not route around it silently, and do not describe a compromise as "implemented as
+     the paper says"**;
+   - name the axiom that is in conflict, propose an alternative that complies, and wait for
+     the user's confirmation;
+   - if the user explicitly asks for an exception, register it under "Known deviations" in
+     this file and bound its impact.
+4. Exceptions do not spread: one deviation is never a precedent for the next.
 
 ---
 
-## 2. 边界必须诚实（§6.1，emission）
+## 1. Five axioms that may not be violated
 
-论文明确划了系统边界：已写出去的字节、已发出的请求属于 emission，作用是 `idΓ`，
-**不追踪、不回滚**，只能靠 withhold 或 compensation 逼近。
+### 1.1 Context mediation (§3.3, context paradigm)
 
-- 对真实集群的 `DELETE` / `merge-patch` / `/scale` 等写操作，不得声称"可撤销"，
-  不得伪造回滚 UI。
-- 不得用 mock / 合成数据冒充真实实现（`DEMO` 与 `LIVE` 必须在界面上明确区分）；
-  找不到 `kubectl`、没有 metrics-server、连接失败时，必须如实报错，而不是假装成功。
-- 进程退出等于全部卸载；本项目无持久化，不要把临时状态说成持久能力。
+Every change to the shared environment, and every interaction between components, goes
+**through `Context` and nothing else**. The runtime has to see the whole picture of state and
+dependencies, or the metatheory of spatiotemporal composability no longer holds.
+
+- A new runtime entity (connection, poller, subscription, panel, cache, registration) must be
+  an instance of a `Component` (a fiber) reconciled by `Loader::render`, not a bare resource
+  scattered in global scope.
+- Do not add `static mut`, a mutable global singleton, or a background thread that is not
+  bound to a fiber's lifetime to share state.
+- In-process components must not form implicit dependencies by holding references to each
+  other, passing callbacks, or hardcoding a call order.
+
+### 1.2 Load leaves a trace, unload returns to zero (§3.1, reversible effects)
+
+Every transformation a load applies to the context **must register its inverse at the same
+time**; the runtime holds the inverse, runs it **LIFO** through knot composition, and runs it
+idempotently (at most once). After unload the environment is what it was before the load.
+
+- Write `ctx.effect(|scope| { ...; scope.on_dispose(...) })`; a `cleanup()` /
+  `deactivate()` scattered around the caller is not a substitute.
+- `set` carries its own withdraw and restores the previous binding; any additional effect
+  (thread, connection, registration, file handle, `FreeLibrary`, dropping a WASM instance)
+  must be registered explicitly with `on_dispose`.
+- A retired fiber never comes back; re-enabling produces a fresh `FiberId`.
+- **Correctness is the component author's responsibility**: the inverse has to actually undo
+  everything. The runtime guarantees only that it runs, that it runs LIFO, and that it runs
+  once. "It looked fine at runtime" is not evidence.
+
+### 1.3 Dependencies are declarative, reactive, and identified by provider (§3.2, reactive coeffects)
+
+- Dependencies are declared with `.inject([...])` only — never looked up by hand at runtime,
+  never guaranteed by startup order.
+- A change is classified by the declaration as activation, deactivation, or neutral; a
+  neutral change must cause no action at all.
+- Reconnection is keyed on **provider identity** (`FiberId` is monotonic and never reused),
+  not on value equality.
+- Teardown order is not interchangeable: mark `Unloading` and notify dependents first, run
+  the provider's inverses only after the dependents have finished retiring, so a dependent can
+  still read the binding it was loaded with (Theorem 70).
+- Dependency cycles are forbidden (§6.5 leaves them permanently inactive).
+
+### 1.4 Components are equal; no feature gets a privileged channel (§5.3, §6.3)
+
+- A new feature is preferably an **ordinary component**, equal in standing to `kube:cluster`,
+  `kube:catalog` and `ui:pane`; the host has no fixed extension points and third-party
+  components get no special API.
+- The host's own capabilities (for example `cairn.host/cluster-snapshot@1`) are published by
+  an ordinary component too, over the same schema'd value protocol third parties use.
+- `inject` is the capability request: reviewed at load time, and an undeclared key cannot be
+  read.
+- Keys carry a namespace and a version (`<vendor.pkg>/<name>@<major>`), and only **schema plus
+  bytes** crosses the boundary — never a Rust type, `dyn Any` or `TypeId`
+  (`docs/EXTENSIONS.md`).
+
+### 1.5 Declarative reconciliation and transactionality (§5.2, Algorithm 10)
+
+- `Entry` is the single source of truth; `Loader::render` touches only the nodes that changed
+  by `id` + `fingerprint`, keeps the unchanged ones, and works **children before parents**.
+- Toggling a switch or changing configuration may only **modify the existing `Entry`'s
+  `config` or `disabled` in place**. Rebuilding the whole configuration list produces new
+  `Component` identities, so every component is judged new and everything restarts — which
+  destroys the very promise of touching only what changed.
+- A hot swap is transactional: on failure it rolls back to the previous configuration and
+  never stops in a half-loaded or half-replaced state.
 
 ---
 
-## 3. 明确的反模式（见到即视为违规）
+## 2. Boundaries have to be honest (§6.1, emission)
 
-| 反模式 | 为什么违规 |
+The paper draws the system boundary explicitly: bytes already written and requests already
+sent are emissions, with effect `idΓ`, **not tracked and not rolled back** — only withholding
+or compensation can approximate a retraction.
+
+- For write operations against a real cluster (`DELETE`, `merge-patch`, `/scale`), do not
+  claim reversibility and do not fake a rollback UI.
+- Do not pass mocks or synthetic data off as a real implementation (`DEMO` and `LIVE` must be
+  visually distinct); when `kubectl` is missing, when there is no metrics-server, or when a
+  connection fails, report it — do not pretend it worked.
+- Process exit equals full unload; this project has no persistence, so do not describe
+  temporary state as a durable capability.
+
+---
+
+## 3. Explicit anti-patterns (treat as a violation on sight)
+
+| anti-pattern | why it violates |
 |---|---|
-| 为了"简单"把新功能写成全局函数 + 全局状态，不建 Component | 绕过上下文中介，运行库看不见 |
-| 起一个后台线程/定时器却不提供能被 `on_dispose` 停掉的句柄 | 卸载后环境不归零 |
-| 手写分散的 `cleanup` / `deactivate` 钩子替代 `ctx.effect` | 逆操作不由运行库持有，无法保证 LIFO 与幂等 |
-| 组件里 `Rc::clone` 别的组件、直接调对方方法 | 隐式依赖，`notify` 无法级联 |
-| 为第三方/扩展功能在 `views::create` 里开硬编码特权渲染通道，绕过组件与值协议 | 制造宿主固定扩展点（论文 §1.2.1 批评的对象）；内置 `TabKind` 分派不在此列 |
-| 启用/停用时重建 `configured_entries()` | 组件 identity 变化 → 全量重启 |
-| 跨扩展边界传 `Arc<dyn Any>`、`TypeId`、具体 Rust 类型 | 破坏 ABI 稳定性与语言独立性（§6.4/§6.6） |
-| 改 `cairn-core` 的撤回/通知语义来迁就上层需求 | 直接违背承重墙 |
-| 让 `cairn-core` 依赖 GPUI / 让 `cairn-ui` 认识 Kubernetes | 破坏单向分层 |
-| 引入依赖环、无版本 key、加载时不审查能力 | §6.5 / §6.6 / §6.3 |
+| Writing a new feature as a global function plus global state "for simplicity", with no Component | bypasses context mediation; the runtime cannot see it |
+| Starting a background thread or timer with no handle that `on_dispose` can stop | the environment is not back to zero after unload |
+| Hand-written, scattered `cleanup` / `deactivate` hooks instead of `ctx.effect` | the inverse is not held by the runtime, so LIFO and idempotence are not guaranteed |
+| `Rc::clone`-ing another component inside a component and calling its methods directly | implicit dependency; `notify` cannot cascade |
+| Adding a hardcoded privileged rendering channel in `views::create` for a third-party or extension feature, bypassing components and the value protocol | creates a fixed host extension point (exactly what paper §1.2.1 criticises); built-in `TabKind` dispatch is not an instance of this |
+| Rebuilding `configured_entries()` when enabling or disabling | component identity changes → everything restarts |
+| Passing `Arc<dyn Any>`, `TypeId` or concrete Rust types across the extension boundary | breaks ABI stability and language independence (§6.4/§6.6) |
+| Changing the withdrawal or notification semantics of `cairn-core` to suit a layer above | violates a load-bearing wall directly |
+| Making `cairn-core` depend on GPUI, or teaching `cairn-ui` about Kubernetes | breaks the one-way layering |
+| Introducing a dependency cycle, an unversioned key, or loading without reviewing capabilities | §6.5 / §6.6 / §6.3 |
 
 ---
 
-## 4. 每次改动的自检清单
+## 4. Self-check list for every change
 
-提交或向用户报告"完成"之前，逐条核对：
+Before committing or reporting "done" to the user, check each item:
 
-1. **新增了运行期实体吗？** → 它是 Component/fiber 吗？`inject` 声明了吗？
-   它的逆操作具体在哪一行 `on_dispose`？
-2. **停用它在 Composition 面板里会怎样？** → 所有依赖者是否同时退场（`pending`/`inactive`
-   而非报错）？重新启用是否产生新 fiber？进程是否从未重启？
-3. **有没有残留？** → 线程、订阅、绑定、注册项、全局状态是否全部撤回？
-   失败路径（加载中途出错）是否也无残留？
-4. **有没有重建整个 Entry 列表？** → 确认只是原地改 `config` / `disabled`。
-5. **涉及扩展吗？** → manifest 校验、key/schema 版本、能力声明、值协议、
-   `hot_swap` 回滚是否都覆盖（`docs/EXTENSIONS.md` §11「提交前检查清单」的 9 项）。
-6. **边界说清楚了吗？** → 不可撤回的 emission、mock/demo 数据、未实现的能力，
-   是否在文档和回复里如实标注，而不是模糊带过。
-7. **测试**：`cargo test --workspace --release`（本机 dev profile 首次编译会卡死在
-   `windows-registry`，本项目验证一律走 `--release -j 4`）。新增机制须补组合性测试，
-   而非只测 happy path。
-8. **Language**：每个新写或改动的词都是英文吗——commit message、文档、注释、
-   release notes、测试名？中文只允许留在 `README.zh-CN.md` 和被引用的外部原文里。
-   （第 0 节）
+1. **Did you add a runtime entity?** → Is it a Component/fiber? Is it declared with `inject`?
+   Which exact `on_dispose` line holds its inverse?
+2. **What happens when you disable it from the Composition panel?** → Do all dependents retire
+   at the same time (`pending`/`inactive` rather than an error)? Does re-enabling produce a
+   new fiber? Did the process never restart?
+3. **Is anything left behind?** → Are threads, subscriptions, bindings, registrations and
+   global state all withdrawn? Is the failure path (an error midway through loading) also
+   clean?
+4. **Did you rebuild the whole Entry list?** → Confirm only `config` / `disabled` were changed
+   in place.
+5. **Does it involve extensions?** → Are manifest validation, key/schema versioning,
+   capability declarations, the value protocol and the `hot_swap` rollback all covered (the
+   nine items of the pre-submission checklist in `docs/EXTENSIONS.md` §11)?
+6. **Are the boundaries stated?** → Irreversible emissions, mock/demo data, unimplemented
+   capabilities: are they labelled as such in the docs and in the reply, rather than glossed
+   over?
+7. **Tests**: `cargo test --workspace --release` (a first dev-profile build on this machine
+   hangs in `windows-registry`, so verification here always uses `--release -j 4`). A new
+   mechanism needs a composability test, not just a happy path.
+8. **Language**: is every newly written or edited word English — commit message, docs,
+   comments, release notes, test names? Chinese is allowed only in `README.zh-CN.md` and in
+   quoted external material. (§0)
 
 ---
 
-## 5. 已知偏离（诚实登记，不得扩散）
+## 5. Known deviations (registered honestly; must not spread)
 
-- `crates/cairn-kube/src/api.rs` 的动态 CRD 注册表是**进程全局**的，不是上下文绑定。
-  这是现有代码的历史事实，测试必须放在独立二进制或合并测试以避免并行互相清空。
-  新代码不得新增此类全局可变状态；改动此模块时须评估迁移到上下文绑定的方案。
+- The dynamic CRD registry in `crates/cairn-kube/src/api.rs` is **process-global**, not
+  context-bound. That is a historical fact of the existing code; tests have to live in a
+  separate binary or be merged into one test to avoid clearing each other in parallel. New
+  code must not add this kind of mutable global state, and a change to that module must
+  evaluate migrating it to a context-bound design.
 - Third-party components come in three shapes: in-process factories, native `cdylib`
   modules (`crates/cairn-ext/src/native.rs`) and WebAssembly modules
   (`crates/cairn-ext/src/wasm.rs`). The manifest, value protocol and lifecycle contract
@@ -221,32 +255,40 @@ correct.
   - No event handlers exist. A panel is a function of what is bound in the context; making
     it interactive needs a reverse channel with its own capability story, which is not in
     this build. Do not fake it by polling host state from the renderer.
-- `Loader::hot_swap` 目前只有 `cairn-core/tests/composability.rs` 与 `cairn-ext` 测试调用，
-  尚未接入 UI 入口。
-- AI 助手（`cairn-ai`）是**第一方 P1 组件**：它有自己的 manifest、走 `Loader::render`、
-  停用即撤回，但代码编进宿主，并通过具体的 `cairn.ai/session` 绑定与宿主面板通信。
-  这不符合「跨边界只传 schema + 字节」的第三方规则，也不能被第三方复用为自定义 UI 通道；
-  第三方 AI 面板需要 P2 的声明式视图协议。不得以此为理由给其他功能开同类捷径。
-- DSH 通过受管子进程运行，`on_dispose` 会 kill + join；它不是沙箱，只是进程隔离。
-  不得把「子进程」描述成安全边界。
-- AI API key 只能存 Windows Credential Manager（`CredWriteW`，DPAPI 保护）。不得写入
-  `AiConfig`、配置文件、日志、manifest 或测试数据；启动 DSH 时读取一次并经 stdin 交给
-  子进程。UI 的 `secure` 输入框与 `Forget stored key` 是这条约束的实现。
-- AI 的 Python 与 DSH SDK 运行时**随发行包分发**（`runtime/python`），激活组件不联网
-  安装依赖；`runtime/` 缺失属于打包缺陷，必须报错并提示重装 Cairn，不得退回到运行期下载。
-  卸载 AI 组件只杀 DSH 进程、撤回绑定，不删除发行包内的 `runtime/`。
+- `Loader::hot_swap` is currently called only from `cairn-core/tests/composability.rs` and
+  from `cairn-ext` tests; it is not wired to a UI entry point.
+- The AI assistant (`cairn-ai`) is a **first-party P1 component**: it has its own manifest,
+  goes through `Loader::render`, and is withdrawn when disabled, but its code is compiled
+  into the host and it talks to its host panel through a concrete `cairn.ai/session`
+  binding. That violates the third-party rule of passing only schema plus bytes across a
+  boundary, and it may not be reused as a custom-UI channel by third parties; a third-party
+  AI panel needs the P2 declarative view protocol. This is not a reason to open a similar
+  shortcut for anything else.
+- DSH runs as a supervised child process, and `on_dispose` kills and joins it; it is not a
+  sandbox, only process isolation. Do not describe "a child process" as a security boundary.
+- The AI API key may only be stored in Windows Credential Manager (`CredWriteW`, DPAPI
+  protected). It must not be written to `AiConfig`, a configuration file, a log, a manifest
+  or test data; it is read once when DSH starts and handed to the child over stdin. The
+  `secure` input field and **Forget stored key** in the UI are the implementation of this
+  constraint.
+- The AI's Python and DSH SDK runtime **ship with the distribution** (`runtime/python`), and
+  activating the component installs nothing over the network; a missing `runtime/` is a
+  packaging defect that must be reported with a prompt to reinstall Cairn, never a fallback
+  to a runtime download. Unloading the AI component only kills the DSH process and withdraws
+  bindings; it does not delete the `runtime/` inside the distribution.
 
 ---
 
-## 6. 权威资料位置
+## 6. Where the authoritative material lives
 
-| 内容 | 路径 |
+| content | path |
 |---|---|
-| 论文原文 | `A Programming Paradigm for Spatiotemporal Composability.pdf`（仅本地副本，未纳入仓库） |
-| 理论与运行库对照表 | `crates/cairn-core/src/lib.rs` 模块文档 |
-| 机制、链路、理论边界 | `docs/ARCHITECTURE.md` |
-| 第三方组件接入规范 | `docs/EXTENSIONS.md` |
-| 产品说明与边界 | `README.md` |
-| 可回滚效应 / 响应式余效应 / 装载器 | `crates/cairn-core/src/{effect,context,fiber,runtime,loader}.rs` |
+| The paper | `A Programming Paradigm for Spatiotemporal Composability.pdf` (local copy only; not in the repository) |
+| Theory-to-runtime map | module documentation in `crates/cairn-core/src/lib.rs` |
+| Mechanisms, paths, theoretical limits | `docs/ARCHITECTURE.md` |
+| Third-party component specification | `docs/EXTENSIONS.md` |
+| Product description and boundaries | `README.md` |
+| Reversible effects / reactive coeffects / loader | `crates/cairn-core/src/{effect,context,fiber,runtime,loader}.rs` |
 
-**一句话记住**：万物皆组件；装载即留痕，卸载即归零，依赖随上下文自动重连。
+**In one sentence**: everything is a component; a load leaves a trace, an unload returns to
+zero, and dependencies reconnect on their own as the context changes.
