@@ -1,376 +1,481 @@
 # Cairn
 
-**一个 Kubernetes IDE。** 用 Rust + [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 写成，
-界面组件来自 [GPUI Kit](https://github.com/longbridge/gpui-kit)，
-而它的架构直接实现了一篇论文：《A Programming Paradigm for Spatiotemporal Composability》。
+**A Kubernetes IDE.** Written in Rust with
+[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), using interface
+components from [GPUI Kit](https://github.com/longbridge/gpui-kit). Its architecture is a
+direct implementation of one paper: *A Programming Paradigm for Spatiotemporal
+Composability*.
 
-Cairn 不只是"又一个 k9s 界面"。它把论文里的两个机制当成产品的承重墙：
+**English** | [简体中文](README.zh-CN.md)
 
-- **可回滚效应（revertible effects）** —— 每一个打开的面板、每一条 watch、每一次订阅，
-  都是登记在上下文里的一次效应，携带自己的逆操作。关掉面板时没有"清理代码"要写，
-  也没有残留：运行库按 LIFO 把这次打开所做的一切原样撤回。
-- **响应式余效应（reactive coeffects）** —— 每个面板静态声明它需要什么（`cluster`、`catalog`），
-  运行库据此决定它何时激活、何时退场。把集群组件停掉，所有面板会在同一瞬间失去依赖并退场；
-  再打开，它们自己回来。进程没有重启过。
+Cairn is not "yet another k9s skin". It treats two mechanisms from that paper as
+load-bearing walls:
 
-这不是比喻。`crates/cairn-core` 就是论文 §3–§5 的运行库实现，`crates/cairn-app` 是它的第一个
-真实应用。
+- **Revertible effects** — every panel you open, every watch, every subscription is an
+  effect registered in a context, carrying its own inverse. Closing a panel requires no
+  "cleanup code" and leaves no residue: the runtime walks the inverses back in LIFO order.
+- **Reactive coeffects** — every panel declares what it needs (`cluster`, `catalog`) and
+  the runtime decides when it activates and when it retires. Disable the cluster
+  component and every panel loses its dependency in the same instant; enable it again and
+  they all come back. The process never restarts.
 
-> **贡献者与 AI Agent 必读**：本项目的所有改动都必须遵守该论文的核心思想，
-> 不得以任何理由违背。完整约束（五条公理、反模式、自检清单、已知偏离）见
-> [AGENTS.md](AGENTS.md)。
+This is not a metaphor. `crates/cairn-core` is the runtime from §3–§5 of the paper, and
+`crates/cairn-app` is its first real application.
+
+> **Contributors and AI agents must read [AGENTS.md](AGENTS.md)** before changing
+> anything. It is written in Chinese and is the binding contract: the five axioms,
+> anti-patterns, the self-check list, and the known deviations.
 
 ---
 
-## 界面
+## Install
 
-![总览](docs/screens/overview.png)
+### Windows installer (recommended)
 
-左侧是导航轨（Cluster / Workloads / Config / Network / Storage / Access / Extend），
-中间是资源表，右侧是详情抽屉，底部状态栏实时显示 fiber 数量——你能亲眼看到每个面板都是一个 fiber。
+Download **`Cairn-0.1.0-windows-x64-setup.exe`** from
+[Releases](https://github.com/youjia0721/cairn/releases/latest) and run it.
 
-- **总览**：节点健康、Pod 运行/失败数、Deployment 可用性、CPU/内存水位、最近事件。
-- **资源表**：任意资源类型的列、排序、过滤、命名空间筛选、虚拟化滚动（上万行不卡）。
-  工具栏的 Columns 菜单可以逐列显隐（名称列固定），选择按类型记住并跨重启保留，
-  窗口变窄时仍按可用宽度自动少显示几列。
-- **详情抽屉**：Metadata / Labels / Containers / Conditions / Rollout / Routing，YAML 高亮与
-  **编辑后 Apply**（LIVE 走 `PUT`，DEMO 改本地快照），对象事件；
-  Pod 的每个容器有独立卡片：状态/重启/镜像/端口/挂载/探针、requests/limits、CPU/内存实时值与 sparkline；
-  Node 显示地址、系统信息、taints、capacity/allocatable、conditions、CPU/内存/Pods 用量与该节点 Pod 列表。
-  Workload 之外的常用类型也有专门视图：Job/CronJob 的完成数与调度、Service 的 selector 与匹配 Pod、
-  Ingress 的规则与 TLS、RBAC 的 rules/subjects、ConfigMap 的键值、Secret 的键（默认掩码，可在本地解码查看）、
-  PVC/PV 的容量与绑定、HPA 的目标与当前值。CronJob 可一键 Suspend / Resume（LIVE 走 `PATCH`），
-  也可以 Run now 立刻起一个 Job；Job 可以 Rerun（都是新建对象，因为 Job 的 pod template 不可变）。
-  Deployment 的 Rollback 从它自己的 ReplicaSet 历史里挑上一个 revision——
-  和 `kubectl rollout undo` 一样整份替换 template（LIVE 走 `PUT`），没有历史时按钮不出现。
-- **日志面板**：LIVE 通过 `pods/log` 拉取真实容器日志（1 秒 tail 轮询）、容器选择、Previous、
-  错误提示；DEMO 使用合成流。级别着色、文本过滤、跟随/暂停、行数统计。
-- **Create 资源**：`Ctrl+K → New resource`，YAML 模板 + 编辑器提交；LIVE 走 `POST` 到 API server，
-  DEMO 只改内存快照，界面写明「POST 是不可撤回的 emission」。
-- **端口转发**：`Ctrl+K → Port forwards`，每条转发是一个 `cairn.net/port-forward@1` 组件 fiber，
-  注入 `cluster`、由 `ctx.effect` 的 `on_dispose` 结束 `kubectl port-forward` 子进程；
-  停止 / 关闭面板 / 停用集群都走同一个 `fiber.retire()`，DEMO 明确禁用。
-- **Helm**：直接从集群的 Secret 读 release（`helm.sh/release.v1`，gzip+base64），
-  同名 release 只显示最新 revision，状态着色；另有完整 revision 历史，并可通过本机 `helm` CLI
-  执行 install / upgrade / rollback / uninstall（仅 LIVE、Uninstall 二次确认、写明不可撤回）。
-- **Exec**：在 Pod 里执行命令。真实集群走 `kubectl exec`；没有集群时是模拟 shell。
-- **Catalog**：集群服务的全部资源类型，按类别分组，带对象计数——包括 API discovery 发现的 CRD。
-- **Composition**：运行时的 fiber 检查器——每个 fiber 的状态、声明的余效应、解析到的提供者、
-  安装的绑定、以及一条事件流。这里可以一键停用/启用集群组件，观察整个界面如何响应。
-- **命令面板**：`Ctrl+K`，输入即搜——命令、资源类型，以及集群里真实对象的名字、命名空间、
-  标签（`svc`/`deploy`/`cm` 这类别名同样识别）。回车直接打开对象详情，`↑`/`↓` 选择。
-  打开多个会话时，搜索覆盖**所有**会话的 store，命中行标出所属会话；选中会先切到那个会话
-  再打开抽屉，同分时当前会话优先。
-- **多集群热栏**：每个集群会话是一个独立的根上下文——自己的 fiber、watch、标签页、详情抽屉
-  与 AI 会话。顶栏下方的热栏一键切换，切换不重连、不丢状态；`+` 从 kubeconfig context 或
-  模拟集群新开一个会话，`×` 关闭时按 LIFO 卸载该会话的全部效应。
-- **主题**：深色/浅色。
-- **可折叠侧栏**：`Ctrl+B`，窄屏时把空间还给表格。
+- Installs per user into `%LOCALAPPDATA%\Programs\Cairn` — no administrator rights, no UAC
+  prompt.
+- Creates a Start-menu shortcut (desktop shortcut is optional), registers an uninstaller
+  in *Apps & features*, and can launch Cairn when it finishes.
+- About 216 MB installed. The bundled CPython runtime for the AI assistant is most of it.
 
-| | |
-|---|---|
-| ![资源表](docs/screens/pods.png) | ![详情抽屉](docs/screens/detail.png) |
-| 资源表：列自适应窗口宽度，行虚拟化 | 详情抽屉：元数据、YAML、事件，带操作 |
-| ![组合检查器](docs/screens/composition.png) | ![Catalog](docs/screens/catalog.png) |
-| 组合检查器：每个面板都是一个 fiber | Catalog：集群服务的全部资源类型 |
-| ![Helm](docs/screens/helm.png) | ![Exec](docs/screens/exec.png) |
-| Helm：读 release Secret，LIVE 可写 | Exec：kubectl 后端，或内置模拟 shell |
-| ![列显示定制](docs/screens/columns.png) | ![Deployment 回滚](docs/screens/rollback.png) |
-| 列菜单：逐列显隐，按类型记住 | Deployment：从 ReplicaSet 历史回滚 |
+Requirements: **Windows 10 or 11, x64**. Rust, Python, `kubectl` and `helm` are *not*
+required to start — Cairn ships its own Python for the AI panel, and only reaches for
+`kubectl` / `helm` when you use exec, port-forward, or Helm write operations, saying so
+plainly when they are missing.
 
-## 快速开始
+### Portable
+
+Unzip `Cairn-0.1.0-windows-x64-portable.zip` anywhere and run `Cairn.exe`. Keep the
+`runtime/` and `extensions/` directories next to it: they are resolved relative to the
+executable, not the working directory.
+
+### From source
 
 ```bash
-# 需要 Rust stable（GNU 或 MSVC 目标均可）
-git clone <this repo> && cd cairn
+git clone https://github.com/youjia0721/cairn.git && cd cairn
 ./scripts/run.sh
 ```
 
-首次启动会载入内置的**模拟集群**（4 个节点、13 个工作负载、40+ Pod、实时指标漂移与事件流），
-所以不需要任何真实集群就能完整体验界面。
-
-> **只有一个可执行文件，没有「演示版 / 正式版」之分。** 默认落在模拟集群，只是因为这台机器上
-> 没有可连的真实 API Server。顶栏的集群胶囊会明确标出 `DEMO` 或 `LIVE`；点开它就能在这台机器
-> 的 kubeconfig context 之间一步切换。切过去之后，所有面板读的都是真实 HTTP 请求的结果；
-> 连不上会明确报错，不会假装连上。见 [连接真实集群](#连接真实集群) 与
-> [本地验证真实链路](#本地验证真实链路)。
-
-### 构建环境（本机）
-
-这台机器上没有 MSVC 链接器，因此构建走 `x86_64-pc-windows-gnu`：
-
-- `rust-toolchain.toml` 指定工具链；
-- `.cargo/config.toml` 把链接器指向 `D:\toolchain\mingw64\bin\x86_64-w64-mingw32-gcc.exe`；
-- `scripts/build.sh` 会把 MinGW 的 `bin` 前置到 `PATH`（gcc 需要它自己的 `ld.exe`）。
-
-在装有 Visual Studio Build Tools 的机器上，删掉 `.cargo/config.toml` 的 `[target...]` 段、
-把 `rust-toolchain.toml` 的 channel 改成 `stable` 即可。
-
-GPUI 只在关闭 `debug_assertions` 时用 Windows SDK 的 `fxc.exe` 预编译 HLSL；本机没有 SDK，
-所以 `[profile.release]` 里保留了 `debug-assertions = true`，让它在启动时用系统自带的
-`d3dcompiler_47.dll` 编译同一份着色器。代价是渲染路径少几个百分点，换来的是**不需要装 MSVC
-或 Windows SDK 也能出 release 构建**：`cargo build --release` 出 31 MB 的
-`target/release/cairn-app.exe`（`dist/Cairn.exe` 就是它）。
-
-如果你装了 VS Build Tools + Windows SDK，想回到标准路径：删掉 `[profile.release]` 里的
-`debug-assertions`/`overflow-checks` 两行即可，其余不用动。
-
-### 连接真实集群
-
-`cairn-kube` 现在带一个真正的 API 客户端（`client.rs` / `live.rs`）：
-
-- 读同一份 kubeconfig，用其中的 CA、客户端证书/私钥或 bearer token 建 TLS；
-- 按 `api/v1` 与 `apis/<group>/<version>` 的路径列取 22 种资源；
-- 每 3 秒做一次全量快照（列取 → 替换该类型的本地快照），连不上时退避到 6 秒并把错误
-  一路显示到状态栏、集群胶囊和设置页。
-
-在顶栏点开**集群胶囊** → 直接选一个 context 即可连接；或 Settings → Cluster → **Connect**。
-启动时默认连接 kubeconfig 的 `current-context`（与 `kubectl` 一致）。机器上完全没有
-context 时**不会**加载模拟集群：应用以「未连接」状态启动，总览页说明原因，顶栏胶囊显示
-`disconnected`。`CAIRN_CONNECT` 用于覆盖这个默认行为：
+Cairn connects to the `current-context` in your kubeconfig at startup, exactly like
+`kubectl`. If there is no context, it starts **disconnected** and says why — it never
+invents a cluster. To explore the interface without one, ask for the built-in simulated
+cluster explicitly:
 
 ```bash
-CAIRN_CONNECT=<context-name> ./dist/Cairn.exe   # 指定 context
-CAIRN_CONNECT=auto ./dist/Cairn.exe             # 用 kubeconfig 的 current-context
-CAIRN_CONNECT=demo ./dist/Cairn.exe             # 显式使用内置模拟集群
+CAIRN_CONNECT=demo ./dist/Cairn.exe
 ```
 
-Windows PowerShell：
+> **One executable, no "demo build" and "real build".** The top-bar cluster chip always
+> says `DEMO` or `LIVE`. Switching to a kubeconfig context turns every panel into real
+> HTTP requests; if the API server cannot be reached, Cairn reports the error instead of
+> pretending. See [Connecting to a real cluster](#connecting-to-a-real-cluster).
+
+### Build environment (this checkout)
+
+This machine has no MSVC linker, so the build targets `x86_64-pc-windows-gnu`:
+
+- `rust-toolchain.toml` pins the toolchain;
+- `.cargo/config.toml` points the linker at
+  `D:\toolchain\mingw64\bin\x86_64-w64-mingw32-gcc.exe`;
+- `scripts/build.sh` prepends MinGW's `bin` to `PATH` (gcc needs its own `ld.exe`);
+- `crates/cairn-app/build.rs` embeds the icon and version resource with `windres` from the
+  same toolchain. If `windres` is not found the build still succeeds, just without an
+  icon — a cosmetic loss, never a broken artifact.
+
+On a machine with Visual Studio Build Tools, delete the `[target...]` section of
+`.cargo/config.toml` and set `rust-toolchain.toml` back to `stable`.
+
+GPUI only precompiles its HLSL with the Windows SDK's `fxc.exe` when `debug_assertions`
+is off. Without the SDK, `[profile.release]` keeps `debug-assertions = true` so the
+shader is compiled at startup by the system `d3dcompiler_47.dll`. The cost is a few
+percent of render throughput; the gain is a release build with **no MSVC or Windows SDK
+installed**: `cargo build --release` produces a 34 MB `target/release/cairn-app.exe`
+(`dist/Cairn.exe` is that file). Remove the `debug-assertions` / `overflow-checks` lines
+to go back to the standard path.
+
+## Interface
+
+![Overview](docs/screens/overview.png)
+
+A navigation rail on the left (Cluster / Workloads / Config / Network / Storage / Access /
+Extend), a resource table in the middle, a detail drawer on the right, and a status bar
+whose fiber count is live — you can watch every panel be a fiber.
+
+- **Overview**: node health, running/failed pods, Deployment availability, CPU and memory
+  levels, recent events.
+- **Resource tables**: columns, sorting, filtering, namespace scoping and virtualised
+  scrolling for any resource type (tens of thousands of rows stay responsive). The
+  **Columns** menu in the toolbar shows and hides individual columns (Name is pinned);
+  the choice is remembered per kind across restarts, and narrowing the window drops
+  columns by available width instead of clipping them.
+- **Detail drawer**: Metadata / Labels / Containers / Conditions / Rollout / Routing,
+  highlighted YAML with **edit-then-Apply** (LIVE uses `PUT`, DEMO edits the local
+  snapshot), and object events. Each Pod container gets its own card: state / restarts /
+  image / ports / mounts / probes, requests and limits, live CPU and memory with a
+  sparkline. Nodes show addresses, system info, taints, capacity/allocatable, conditions,
+  CPU/memory/pod usage and the pods on that node.
+  Common non-workload kinds have dedicated views too: Job/CronJob completions and
+  schedule, Service selectors and matching pods, Ingress rules and TLS, RBAC
+  rules/subjects, ConfigMap keys and values, Secret keys (masked by default, decoded
+  locally on request), PVC/PV capacity and binding, HPA targets and current values.
+  CronJob can be suspended/resumed with one click (LIVE uses `PATCH`) or run immediately;
+  a Job can be rerun — both create a new object, because a Job's pod template is
+  immutable. A Deployment's **Rollback** picks the previous revision from its own
+  ReplicaSet history and replaces the whole pod template, exactly like
+  `kubectl rollout undo` (LIVE uses `PUT`). No history, no button.
+- **Logs panel**: LIVE pulls real container logs through `pods/log` (1 s tail polling)
+  with container selection, Previous, and honest error text; DEMO uses a synthetic
+  stream. Severity colouring, text filter, follow/pause, line count.
+- **Create resource**: `Ctrl+K → New resource`, YAML template plus editor. LIVE `POST`s to
+  the API server; DEMO only changes the in-memory snapshot and says so, including that
+  "POST is an irreversible emission".
+- **Port forwarding**: `Ctrl+K → Port forwards`. Each forward is a
+  `cairn.net/port-forward@1` component fiber that injects `cluster` and ends its
+  `kubectl port-forward` child process in `on_dispose`; stopping, closing the panel and
+  disabling the cluster all go through the same `fiber.retire()`. Disabled on DEMO.
+- **Helm**: reads releases straight from the cluster's Secrets
+  (`helm.sh/release.v1`, gzip+base64), shows only the newest revision per release, colour
+  codes status, keeps full revision history, and runs install / upgrade / rollback /
+  uninstall through the local `helm` CLI (LIVE only, Uninstall asks twice, and the UI
+  states that it cannot be undone).
+- **Exec**: run a command inside a pod. Real clusters go through `kubectl exec`; without
+  a cluster it is a simulated shell.
+- **Catalog**: every resource type the cluster serves, grouped by category with object
+  counts — including CRDs discovered through API discovery.
+- **Composition**: the runtime's fiber inspector — state, declared coeffects, resolved
+  provider, installed bindings, and an event stream. Disable the cluster component here
+  and watch the entire interface respond.
+- **Command palette**: `Ctrl+K`, type to search commands, resource kinds, and the real
+  names, namespaces and labels of objects in the cluster (`svc` / `deploy` / `cm` aliases
+  included). Enter opens the object, `↑`/`↓` moves. With several sessions open, the search
+  covers **every** session's store, each hit names the session it lives in, and selecting
+  a remote hit switches session before opening the drawer; ties go to the current session.
+- **Multi-cluster hotbar**: each cluster session is its own root context — its own fibers,
+  watches, tabs, detail drawer and AI conversation. The bar under the top bar switches in
+  one click without reconnecting or losing state; `+` opens a session from a kubeconfig
+  context or the simulated cluster, `×` unloads every effect of that session in LIFO
+  order.
+- **Themes**: dark and light.
+- **Collapsible sidebar**: `Ctrl+B`, which gives the space back to the table on narrow
+  windows.
+
+| | |
+|---|---|
+| ![Resource table](docs/screens/pods.png) | ![Detail drawer](docs/screens/detail.png) |
+| Resource table: columns adapt to width, rows are virtualised | Detail drawer: metadata, YAML, events, actions |
+| ![Composition inspector](docs/screens/composition.png) | ![Catalog](docs/screens/catalog.png) |
+| Composition inspector: every panel is a fiber | Catalog: everything the cluster serves |
+| ![Helm](docs/screens/helm.png) | ![Exec](docs/screens/exec.png) |
+| Helm: reads release Secrets, writable on LIVE | Exec: kubectl backend, or the built-in shell |
+| ![Column menu](docs/screens/columns.png) | ![Deployment rollback](docs/screens/rollback.png) |
+| Columns: show/hide per kind, remembered | Deployment: rollback from ReplicaSet history |
+
+## Connecting to a real cluster
+
+`cairn-kube` contains a real API client (`client.rs` / `live.rs`):
+
+- it reads the same kubeconfig and builds TLS from its CA and client certificate/key, or a
+  bearer token;
+- it lists 22 resource kinds through `api/v1` and `apis/<group>/<version>` paths;
+- every 3 seconds it takes a full snapshot (list, then replace that kind's snapshot). When
+  the server is unreachable it backs off to 6 seconds and surfaces the error in the status
+  bar, the cluster chip and the settings page.
+
+Click the **cluster chip** in the top bar and pick a context, or use Settings → Cluster →
+**Connect**. At startup Cairn uses the kubeconfig's `current-context`, like `kubectl`.
+With no context at all it does **not** load the simulated cluster: it starts disconnected,
+the overview explains why, and the chip says `disconnected`. `CAIRN_CONNECT` overrides
+that:
+
+```bash
+CAIRN_CONNECT=<context-name> ./dist/Cairn.exe   # a specific context
+CAIRN_CONNECT=auto ./dist/Cairn.exe             # the kubeconfig's current-context
+CAIRN_CONNECT=demo ./dist/Cairn.exe             # the built-in simulated cluster
+```
+
+PowerShell:
 
 ```powershell
 $env:KUBECONFIG = "C:\path\to\config"; $env:CAIRN_CONNECT = "auto"; .\dist\Cairn.exe
 ```
 
-`auto` / `current` 会读 kubeconfig 的 `current-context`（读不到时退回第一个 context）。
-指定了不存在的 context 时会提示并停在未连接状态，不会静默假装成功；也没有任何 context 时
-同样是未连接状态。模拟集群只能显式进入：`CAIRN_CONNECT=demo`，或在顶栏集群菜单里选
-`cairn-demo`（`scripts/live-demo.py` 与截图脚本走的就是这条显式路径）。`KUBECONFIG`
-环境变量同样生效，
-可以指定一份独立的 kubeconfig，不必改动 `~/.kube/config`。
+`auto` / `current` read `current-context` (falling back to the first context when it is
+missing). A context that does not exist produces a message and the disconnected state —
+never a silent fake success. The simulated cluster is reachable only explicitly:
+`CAIRN_CONNECT=demo`, or `cairn-demo` in the cluster menu (`scripts/live-demo.py` and the
+screenshot scripts take that explicit route). `KUBECONFIG` works too, so you can point
+Cairn at a separate file without touching `~/.kube/config`.
 
-**API discovery**：连接后会走一遍 `/api`、`/api/v1`、`/apis` 和每个组的 preferredVersion，
-把集群实际服务的类型注册进来；自定义资源因此会出现在 Catalog 里、能被列表和同步。
-类型名在运行时 interning 成 `&'static str`（CRD 数量有界，泄漏是划算的）。
+**API discovery**: after connecting, Cairn walks `/api`, `/api/v1`, `/apis` and each
+group's preferred version, registering the types the cluster actually serves. Custom
+resources therefore appear in the Catalog and can be listed and synced. Type names are
+interned to `&'static str` at runtime; the number of CRDs is bounded, so the leak is a
+deliberate trade.
 
-**指标**：CPU 与内存来自 metrics-server（`/apis/metrics.k8s.io/v1beta1`），
-按 Kubernetes 自己的量纲解析（`123456789n` 纳核、`150m` 毫核、`512Mi`）。数字折回对象上
-（`metrics.cpu_millis` / `metrics.memory_mib`），所以表格、节点进度条和总览看的是同一份；
-总览的 CPU/内存卡片各带一条最近 60 个采样（约 3 分钟）的柱状曲线。没装 metrics-server 时
-卡片直接写"no metrics-server"，而不是画一条平线冒充 0 负载。
+**Metrics**: CPU and memory come from metrics-server
+(`/apis/metrics.k8s.io/v1beta1`), parsed with Kubernetes' own units (`123456789n` nanocores,
+`150m` millicores, `512Mi`). The numbers are folded back onto the objects
+(`metrics.cpu_millis` / `metrics.memory_mib`), so tables, node bars and the overview all
+read the same source. The overview's CPU and memory cards each carry 60 samples (about
+three minutes). Without metrics-server the card says "no metrics-server" instead of
+drawing a flat line that pretends to be zero load.
 
-**写操作**：详情抽屉里的 Delete / Scale / Restart 在真实集群上会真的发请求——
-DELETE、`/scale` 子资源的 merge-patch、以及给 Pod 模板打 `restartedAt` 注解；
-删除需要点两次（第一次是"确认"）。没有集群时改的是本地快照。
+**Writes**: Delete / Scale / Restart in the detail drawer really issue requests against a
+live cluster — `DELETE`, a merge-patch on the `/scale` subresource, and a `restartedAt`
+annotation on the pod template. Delete asks twice (the first click is a confirmation).
+Without a cluster these change the local snapshot.
 
-限制：用轮询而不是 watch（一次 list 只发一个请求、语义确定，不会像卡住的 watch 那样静默失效）；
-不支持 `insecure-skip-tls-verify`（会明确报错，要求给 CA）；exec 依赖本机的 `kubectl`
-（找不到时会说明，而不是假装有终端）。
+Limits, stated plainly: polling instead of watch (one request per list, deterministic
+semantics, and no silently dead watch); `insecure-skip-tls-verify` is not supported (it
+fails with a clear message asking for a CA); exec depends on a local `kubectl` and says so
+when it is missing rather than pretending to have a terminal.
 
-### 本地验证真实链路
+## Verifying the live path locally
 
-没有真实集群也想看正式模式，可以起一个本地 API 端点。它**不是** Kubernetes 集群，但 Cairn
-走的是与生产集群完全相同的代码路径——kubeconfig 解析、`ureq`/`rustls`、`/api` discovery、
-22 种资源的全量快照、metrics-server、DELETE / merge-patch——唯一的区别是谁在回答 HTTP 请求。
+You do not need a real cluster to exercise the LIVE code path. Cairn talks to a local API
+endpoint through exactly the same code it uses in production — kubeconfig parsing,
+`ureq`/`rustls`, `/api` discovery, 22-kind snapshots, metrics-server, DELETE and
+merge-patch. The only difference is who answers the HTTP requests.
 
 ```bash
-# 双击 dist/Cairn-live.bat，或在项目根目录：
+# Double-click dist/Cairn-live.bat, or from the repository root:
 python scripts/live-demo.py --launch dist/Cairn.exe
 ```
 
-脚本会：
+The script:
 
-- 在 `127.0.0.1:16443` 起一个标准 Kubernetes JSON API（含 CRD、Helm Secret、metrics-server 响应）；
-- 生成一份独立的 kubeconfig 到 `dist/.cairn-live/`，**不改**你自己的 `~/.kube/config`；
-- 用 `KUBECONFIG` + `CAIRN_CONNECT=cairn-live` 启动 Cairn，顶栏显示 `LIVE`；
-- 在控制台打印每一个来自 Cairn 的 HTTP 请求，包括详情抽屉里 Delete / Scale / Restart
-  发出的 DELETE 与 PATCH。
+- serves a standard Kubernetes JSON API on `127.0.0.1:16443` (with CRDs, Helm Secrets and
+  metrics-server responses);
+- writes a separate kubeconfig to `dist/.cairn-live/` and **does not touch** your
+  `~/.kube/config`;
+- starts Cairn with `KUBECONFIG` + `CAIRN_CONNECT=cairn-live`, so the chip says `LIVE`;
+- prints every HTTP request Cairn makes, including the DELETE and PATCH issued by Delete /
+  Scale / Restart in the drawer.
 
-CPU/内存采样按正弦漂移，另有一个 Pod 每 15 秒改变 phase——3 秒轮询会把服务端的变化带回
-界面，可以直接看到曲线和数据在动。`python scripts/live-demo.py --self-test` 会自检全部
-38 个端点，以及 PATCH / POST / PUT 写操作（POST 创建、PUT 替换会把 manifest 留在服务端
-状态里，下一轮同步就能看到）。验证环境的边界同样如实说明：LIVE 日志走真实的 `pods/log`
-HTTP 路径，但 live-demo 服务器提供的是合成日志行；Exec 与端口转发依赖本机 `kubectl`、
-Helm 写操作依赖本机 `helm`，缺失时界面如实报错；live-demo 没有 SPDY 端点，
-所以端口转发只能对真实集群验证。
+CPU and memory samples drift sinusoidally and one pod changes phase every 15 seconds, so
+the 3-second poll brings server-side changes back into the UI. `--self-test` checks all 38
+endpoints plus PATCH / POST / PUT (POST creates, PUT replaces, and the manifest stays in
+server state for the next sync to observe). The boundary is stated honestly too: LIVE logs
+go through the real `pods/log` HTTP path, but the demo server serves synthetic lines; exec
+and port-forward need a local `kubectl`, Helm writes need a local `helm`, and both fail
+with a message when missing; the demo server has no SPDY endpoint, so port-forward can
+only be verified against a real cluster.
 
-![正式模式：LIVE 标识、来自 /version 的版本号、来自 metrics-server 的 CPU/内存曲线](docs/screens/live-mode.png)
+![LIVE mode: the LIVE chip, the version from /version, CPU and memory from metrics-server](docs/screens/live-mode.png)
 
-### 高分屏与窗口自适应
+## High-DPI and adaptive layout
 
-GPUI 的 `viewport_size()` 已经是**逻辑像素**，显示缩放由框架在布局与绘制时统一处理。
-工作台根容器用 `size_full()` 填满父容器，顶栏、导航、内容区和状态栏用 flex 分配剩余空间，
-所以改变窗口大小、点最大化、跨不同 DPI 的显示器时，界面都会由布局引擎自动重排，
-不需要（也不能）再按 `scale_factor` 手工换算。表格列数按逻辑视口宽度决定：
-窄窗口少显示几列，宽窗口多显示几列，不会把列裁在半截。
+GPUI's `viewport_size()` is already in **logical pixels**; the framework applies the
+display scale during layout and painting. The workbench root uses `size_full()` and the
+top bar, navigation, content and status bar split the remaining space with flex, so
+resizing, maximising, and moving between monitors with different DPI all reflow through
+the layout engine. There is no (and must not be) manual `scale_factor` arithmetic. The
+table decides how many columns to show from the logical viewport width: narrow windows
+show fewer columns instead of clipping them.
 
-早期版本曾在 `render` 里按 `viewport / scale_factor` 固定根容器宽高，在 125% 缩放下
-把整个工作台缩到窗口的 80%（右下留白），并且窗口尺寸变化后不会重排；该补偿及其开关
-`CAIRN_NOFIT` 已移除。
+An early version pinned the root size to `viewport / scale_factor` inside `render`, which
+shrank the whole workbench to 80% of the window at 125% scaling (leaving a margin at the
+bottom right) and refused to reflow on resize. That compensation and its `CAIRN_NOFIT`
+switch are gone.
 
-![最大化窗口：内容铺满整块屏幕，表格按可用宽度排满 9 列](docs/screens/window-adaptive.png)
+![Maximised: content fills the screen and the table lays out all 9 columns](docs/screens/window-adaptive.png)
 
-窄窗口会自动减少列数而不是把列裁在半截（下图 8 列）；`scripts/shot.ps1 -DpiAware` 可让
-截图按物理像素抓取整个窗口——不加这个开关时，未声明 DPI 感知的进程只会看到 1/1.25 的
-窗口，反而会掩盖留白问题。
+Narrow windows drop columns rather than cutting them in half (8 columns in the screenshot
+below). `scripts/shot.ps1 -DpiAware` captures the full window in physical pixels; without
+it, a process that does not declare DPI awareness only sees 1/1.25 of the window, which
+hides exactly the bug you are looking for.
 
-### 测试
+## Tests
 
 ```bash
 cargo test -p cairn-core
 ```
 
-12 个测试，直接对应论文的定理：
+12 tests that map directly onto the paper's theorems:
 
-| 测试 | 断言的东西 |
+| Test | What it asserts |
 |---|---|
-| `effects_revert_in_lifo_order` | 逆操作按 LIFO 执行（扭结复合） |
-| `temporal_composability_recovers_the_context` | 卸载后上下文回到装载前的状态 |
-| `dependents_tear_down_before_their_provider_and_still_read_it` | 依赖者先于提供者退场，且退场时仍能读到依赖（Theorem 70） |
-| `replacing_a_provider_reactivates_dependents` | 提供者被替换（值相同、身份不同）时依赖者重新激活 |
-| `the_last_provider_restores_the_previous_binding` | 撤销覆盖式提供时恢复被覆盖的绑定 |
-| `isolation_gives_two_contexts_independent_bindings` | 隔离域互不干扰 |
-| `a_failing_component_leaves_nothing_behind` | 装载失败时部分安装被回滚 |
-| `a_dependent_waits_for_its_provider_instead_of_failing` | 依赖未满足时等待而非失败 |
-| `reconciliation_quiesces_where_a_fresh_load_would` | 增量协调的终态等于全新装载（Theorem 80） |
-| `hot_swap_rolls_back_a_failed_reload` | 热替换失败时回滚到旧配置 |
-| `unloading_everything_leaves_no_residue` | 全量卸载后没有残留 fiber 或绑定 |
-| `parent_unload_cascades_to_children` | 父组件卸载级联到子组件 |
+| `effects_revert_in_lifo_order` | inverses run in LIFO order (the twist composite) |
+| `temporal_composability_recovers_the_context` | unloading restores the pre-load context |
+| `dependents_tear_down_before_their_provider_and_still_read_it` | dependents retire first and can still read the provider (Theorem 70) |
+| `replacing_a_provider_reactivates_dependents` | a new provider identity (same value) reactivates dependents |
+| `the_last_provider_restores_the_previous_binding` | withdrawing an override restores the binding it covered |
+| `isolation_gives_two_contexts_independent_bindings` | isolated contexts do not interfere |
+| `a_failing_component_leaves_nothing_behind` | a failed load rolls back its partial install |
+| `a_dependent_waits_for_its_provider_instead_of_failing` | an unmet dependency waits rather than fails |
+| `reconciliation_quiesces_where_a_fresh_load_would` | incremental reconciliation reaches the fresh-load fixpoint (Theorem 80) |
+| `hot_swap_rolls_back_a_failed_reload` | a failed hot swap rolls back to the old configuration |
+| `unloading_everything_leaves_no_residue` | a full unload leaves no fibers or bindings |
+| `parent_unload_cascades_to_children` | unloading a parent cascades to its children |
 
-`crates/cairn-kube` 另有 28 个测试，都跑在真实数据上：
+`crates/cairn-kube` has 28 more, all against real data:
 
-- `tests/live.rs`（6 个）：起一个本地 `std::net` HTTP 服务器按真实 API 的路径回应，
-  验证列取解析、整轮同步替换陈旧对象、CRD 发现、404 上报为错误、空 server 视为配置错误，
-  以及指标只折到真实存在的对象上（不会为不存在的对象凭空造一条）。
-- `tests/discovery.rs`（2 个）：动态类型注册后能得到正确路径；清空后内置类型仍在；
-  同一个名字 interning 只分配一次。
-- 单元测试（20 个）：Helm release 的 Secret 往返、普通 Secret 不误判、多 revision 只留最新、
-  损坏 payload 被跳过、kubeconfig 解析与 `current-context` 读取，以及 metrics 的量纲解析
-  （纳核/毫核/整数核、Ki/Mi/Gi/字节）、NodeMetricsList 与 PodMetricsList 的解析
-  （Pod 总量 + 每容器明细，写回 `metrics.containers`）；另有 rollout 历史选择（只认
-  ownerReference、取当前 revision 之下最新一个、单 revision 时无目标）、rollback 的整份
-  template 替换，以及 Job 重跑/CronJob 手跑生成的清单（去掉旧 controller-uid 与 selector）；
-  还有一条直接跑在模拟集群上的断言：演示数据的 Deployment 真的能找回上一条 revision。
+- `tests/live.rs` (6): a local `std::net` HTTP server answers on the real API paths,
+  covering list parsing, a full sync replacing stale objects, CRD discovery, 404 surfaced
+  as an error, an empty server treated as a configuration error, and metrics folded only
+  onto objects that exist (never invented for one that does not).
+- `tests/discovery.rs` (2): dynamic types produce the right paths; clearing them keeps the
+  built-in types; interning the same name allocates once.
+- 20 unit tests: Helm release Secret round-trip, ordinary Secrets not misdetected, only
+  the newest of several revisions kept, corrupt payloads skipped, kubeconfig parsing and
+  `current-context`, metric units (nanocores/millicores/whole cores, Ki/Mi/Gi/bytes),
+  NodeMetricsList and PodMetricsList parsing (pod totals plus per-container detail written
+  back to `metrics.containers`), rollout history selection (owner references only, newest
+  revision below the current one, no target with a single revision), the whole-template
+  replacement of a rollback, and the manifests generated by Job rerun / CronJob run-now
+  (old controller-uid and selector removed). One assertion runs against the simulated
+  cluster and checks that a demo Deployment really can find its previous revision.
 
-`crates/cairn-ext` 另有 17 个测试，验证第三方组件边界：key 命名与 schema/major 校验、
-manifest 拒绝自依赖、panel 声明校验、值协议往返（10 个单测），以及跨厂商组件经由
-namespaced key 组合、停用提供者后依赖者级联退场并执行 `on_unload`、重新启用创建新
-fiber、加载失败无绑定残留、能力拦截与 schema 漂移、`hot_swap` 失败回滚（7 个组合性测试）。
+`crates/cairn-ext` has 17 tests for the component boundary: key naming, schema/major
+validation, manifests rejecting self-dependency, panel declaration validation, value
+protocol round-trips (10 unit tests), plus cross-vendor composition over namespaced keys,
+cascade teardown of dependents with `on_unload`, a new fiber on re-enable, no bindings
+left after a failed load, capability denial and schema drift, and `hot_swap` rollback (7
+composition tests).
 
-`crates/cairn-ai` 另有 11 个测试：动作围栏解析与白名单、Secret 脱敏、prompt 截断、
-DSH 事件协议、echo 子进程真实往返（含 delta）、Windows Credential Manager 往返、
-自带运行时发现，以及组件经 `Loader::render` 装载/撤回/重新装载。
-`cairn-app` 另有 15 个测试：`@` 词法（只在该词边界打开、附加时只移除 mention token）、
-命令面板匹配打分、会话标题去重，以及列偏好的读写往返与坏文件降级。
-**全项目合计 83 个测试**，全部通过。
+`crates/cairn-ai` has 11: action-fence parsing and allow-list, Secret redaction, prompt
+truncation, the DSH event protocol, a real echo-subprocess round-trip (including deltas),
+Windows Credential Manager round-trip, bundled-runtime discovery, and component
+load/retire/reload through `Loader::render`.
+`cairn-app` has 15: `@` tokenisation (opens only at a word boundary, removing a mention
+removes only that token), palette match scoring, session-title deduplication, and the
+column-preference round-trip including corrupt-file fallback.
+**83 tests in total across the workspace**, all passing.
 
-## 架构
+## Architecture
 
 ```
 crates/
-  cairn-core/     论文的实现：上下文、效应、余效应、fiber 状态机、声明式装载器
-  cairn-kube/     Kubernetes 领域层：对象模型、store、模拟集群、kubeconfig
-  cairn-ext/      第三方组件边界：manifest、key 命名空间、值协议、HostBridge
-  cairn-ai/       BYOK AI 组件：DSH SDK 子进程、聊天状态、动作提议
-  cairn-ui/       主题与控件库（表格、标签页、代码视图、日志视图、文本框）
-  cairn-app/      IDE 本体：工作台、导航、面板、检查器
+  cairn-core/     the paper's runtime: context, effects, coeffects, fiber state machine, declarative loader
+  cairn-kube/     the Kubernetes domain: object model, store, simulated cluster, kubeconfig
+  cairn-ext/      the component boundary: manifest, key namespaces, value protocol, HostBridge
+  cairn-ai/       the BYOK AI component: DSH SDK subprocess, chat state, action proposals
+  cairn-ui/       theme and widget library (table, tabs, code view, log view, text box)
+  cairn-app/      the IDE itself: workbench, navigation, panels, inspector
 ```
 
-依赖方向是单向的：`cairn-app → cairn-ui → (无)`、`cairn-app → cairn-kube → cairn-core`、
-`cairn-app → cairn-ext → cairn-core`、`cairn-app → cairn-ai → cairn-ext`。
-`cairn-core` 不依赖 GPUI，`cairn-ui` 不认识 Kubernetes，`cairn-ai` 不认识 GPUI。
+Dependencies point one way: `cairn-app → cairn-ui → (nothing)`,
+`cairn-app → cairn-kube → cairn-core`, `cairn-app → cairn-ext → cairn-core`,
+`cairn-app → cairn-ai → cairn-ext`. `cairn-core` does not know GPUI, `cairn-ui` does not
+know Kubernetes, and `cairn-ai` does not know GPUI.
 
-细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Chinese).
 
-## 第三方组件
+## Extensions
 
-Cairn 允许外部开发者按 [docs/EXTENSIONS.md](docs/EXTENSIONS.md) 接入组件，**不需要改动
-`cairn-core` 的任何语义**：桥接层把 manifest 翻译成普通的 `Component`，运行时就是一个
-普通 fiber，和 `kube:cluster` 平权——同样声明 `inject`、同样用 `ctx.set` 安装绑定、
-同样在 `retire()` 时按 LIFO 撤回。宿主不提供特权扩展点，只提供领域词汇。
+Cairn lets outside developers add components following
+[docs/EXTENSIONS.md](docs/EXTENSIONS.md) (Chinese), **without changing any `cairn-core`
+semantics**: the bridge translates a manifest into an ordinary `Component`, so at runtime
+it is a normal fiber, equal in standing to `kube:cluster` — it declares `inject`, installs
+bindings with `ctx.set`, and withdraws them in LIFO order on `retire()`. The host offers
+no privileged extension point, only domain vocabulary.
 
-- 一个组件 = 一个 JSON manifest + 实现 `Extension` 的代码（`on_load` / `on_unload`）。
-- key 形如 `vendor.package/name@major`，值是 `schema + JSON`，避免跨边界传 Rust 类型。
-- `inject` 即能力请求：未声明的读取在加载时就被拒绝。
-- 配置树由 `Loader::render` 协调，单个组件的启用/停用只翻转该 `Entry` 的 `disabled`
-  标志，不会重建无关组件。
+- A component is a JSON manifest plus code implementing `Extension` (`on_load` /
+  `on_unload`).
+- Keys look like `vendor.package/name@major`; values are `schema + JSON`, so no Rust type
+  crosses the boundary.
+- `inject` is a capability request: an undeclared read is denied at load time.
+- `Loader::render` reconciles the configuration tree; enabling or disabling one component
+  only flips that `Entry`'s `disabled` flag and does not rebuild unrelated components.
 
-`extensions/` 下有两个示例 manifest（`dist/extensions/` 里有同样一份，随 exe 分发）。
-侧栏 **Extend → Extensions** 可以查看并启用/停用；停掉 `acme.hello` 后，依赖它的
-`acme.report` 会在 Composition 面板里同时退场，重新启用后自己回来，进程不重启。
-宿主自己的 `cairn.host/cluster-snapshot@1` 也走同一协议，由一个 `inject(["cluster"])`
-的普通组件发布，所以第三方组件不需要特殊 API 就能读集群快照。
-界面验证：[Extensions 面板](docs/screens/extensions.png)（两个组件 active）、
-[停用 provider 之后](docs/screens/extensions-cascade.png)（依赖者转为 `pending`、
-fiber 数 7→6，进程未重启）。
+There are two sample manifests under `extensions/` (the same ones ship in
+`dist/extensions/`). **Extend → Extensions** lists them and lets you enable or disable
+each; disabling `acme.hello` retires `acme.report`, which depends on it, in the same pass —
+and re-enabling brings it back without restarting the process. The host's own
+`cairn.host/cluster-snapshot@1` uses the same protocol, published by an ordinary component
+that injects `cluster`, so third parties need no special API to read the cluster snapshot.
+Screenshots: [Extensions panel](docs/screens/extensions.png) (both active),
+[after disabling the provider](docs/screens/extensions-cascade.png) (the dependent goes
+`pending`, fibers 7→6, no restart).
 
-当前是规范里的 **P1**：组件在进程内注册、完全受信任；不加载外部 dll/WASM、不沙箱、
-不提供第三方自定义 GPUI 界面（只能声明宿主编译的通用 renderer，如 `cairn.chat`）。
-P2 的 C ABI（`abi.rs`）已经固定，届时只换加载器，manifest 与生命周期契约不变。
+This is **P1** in the specification: components are registered in-process and fully
+trusted; no external dll/WASM is loaded, nothing is sandboxed, and third parties cannot
+bring their own GPUI interface (they can only reference a host-compiled generic renderer
+such as `cairn.chat`). The P2 C ABI (`abi.rs`) is already fixed, so P2 replaces the loader
+only — manifest and lifecycle contracts stay as they are.
 
-## AI 助手（BYOK）
+## AI assistant (BYOK)
 
-**Extend → AI Assistant** 是一个按同一套扩展规范接入的第一方组件
-（`cairn.ai.assistant`）：manifest 声明面板、`cairn.ai/session@1` 和不可撤回的模型请求；
-代码是普通组件，停用它就是 `retire()` + 关闭 DSH 子进程。
+**Extend → AI Assistant** is a first-party component (`cairn.ai.assistant`) wired through
+the same extension specification: its manifest declares a panel, `cairn.ai/session@1`, and
+irreversible model requests; the code is an ordinary component, so disabling it means
+`retire()` plus closing the DSH child process.
 
-- **依赖随包自带**：`dist/runtime/python` 内置 CPython 3.12 + `deepseek-harness-sdk`
-  + DSH 运行时。激活组件即可使用，不联网下载、不要求系统 Python/pip、不需要单独安装。
-  发布时整体分发 `dist/`（exe + `runtime/` + `extensions/`），不要只复制 exe。
-- **Copilot 式停靠**：顶栏机器人图标开关右侧 AI 面板；主工作台是 flex 子项，会自适应
-  缩窄而不是被覆盖。关闭按钮收回，会话保留。
-- **BYOK**：key 存入 Windows Credential Manager（DPAPI），不写项目文件、不进日志；
-  启动受管 DSH 子进程时才读取一次交给 SDK。也支持 `DEEPSEEK_API_KEY`。
-- **DSH SDK**：通过受管的 Python 子进程调用官方 SDK；支持 `DEEPSEEK_BASE_URL`
-  指向 OpenAI 兼容端点。
-- **`@` 引用**：输入 `@` 弹出集群资源选择器，可按名称/命名空间/类型过滤
-  （`@ledger`、`@payments/ledger`）；附加的资源显示为 chip，YAML（Secret 已脱敏）
-  随问题发送。未附加/未选中对象时附集群摘要、异常 Pod 和 Warning 事件。
-- **逐 token 流式**：订阅 DSH `assistant/chunk` 的 `text-delta`，回复边生成边显示。
-- **受控操作**：模型只能提议 `delete` / `restart` / `scale`，渲染成动作卡片；第一次点击
-  进入待确认，第二次才执行。live 集群走真实 API 写，simulator 只改内存并明确提示。
-  §6.1 的边界照实说：写出去就不可撤回，没有回滚按钮。
+- **Runtime included**: `runtime/python` contains CPython 3.12 + `deepseek-harness-sdk` +
+  the DSH runtime. Activate the component and it works — no download, no system
+  Python/pip, no separate install. Ship the whole `dist/` directory (exe + `runtime/` +
+  `extensions/`), not just the exe; the installer does this for you.
+- **Copilot-style dock**: the robot icon in the top bar toggles the right-hand AI panel.
+  The workbench is a flex child, so it narrows instead of being covered. The close button
+  collapses the panel and keeps the conversation.
+- **BYOK**: the key goes into Windows Credential Manager (DPAPI), never into project
+  files or logs; it is read once when the managed DSH subprocess starts. `DEEPSEEK_API_KEY`
+  is also honoured.
+- **DSH SDK**: the official SDK runs in the managed Python subprocess;
+  `DEEPSEEK_BASE_URL` points it at any OpenAI-compatible endpoint.
+- **`@` references**: typing `@` opens a cluster resource picker filtered by
+  name/namespace/kind (`@ledger`, `@payments/ledger`); attached resources become chips and
+  their YAML (Secrets redacted) travels with the question. With nothing attached, Cairn
+  sends a cluster summary, unhealthy pods and Warning events instead.
+- **Token-by-token streaming**: subscribes to `assistant/chunk` `text-delta` events, so the
+  reply appears as it is generated.
+- **Fenced actions**: the model may only propose `delete` / `restart` / `scale`, rendered
+  as action cards. The first click arms, the second executes. Live clusters issue real API
+  writes; the simulator only changes memory and says so. The §6.1 boundary is stated as it
+  is: once it is sent, it cannot be undone, and there is no rollback button.
 
-完整安装、动作白名单、安全边界和未实现项见 [docs/AI.md](docs/AI.md)。
-没有 key 也可以验证界面：`CAIRN_AI_ECHO=1` 会返回明确标注的离线回声，不调用模型。
+Full setup, action allow-list, security boundaries and unimplemented items are in
+[docs/AI.md](docs/AI.md) (Chinese). You can verify the interface without a key:
+`CAIRN_AI_ECHO=1` returns a clearly labelled offline echo and never calls a model.
 
-界面验证：[Copilot 式右侧停靠](docs/screens/ai-dock.png)、
-[BYOK / 自带 Runtime](docs/screens/ai-byok.png)、
-[真实 DSH 就绪](docs/screens/ai-ready.png)、
-[@ 资源引用](docs/screens/ai-mention.png)、
-[逐 token 流式](docs/screens/ai-streaming.png)、
-[Pod 容器详情与监控](docs/screens/pod-containers.png)、
-[Node 详情与节点 Pod 列表](docs/screens/node-details.png)、
-[离线回声](docs/screens/ai-assistant.png)、
-[Extensions 中的 AI 组件](docs/screens/extensions-ai.png)。
+Screenshots: [Copilot-style dock](docs/screens/ai-dock.png),
+[BYOK / bundled runtime](docs/screens/ai-byok.png), [DSH ready](docs/screens/ai-ready.png),
+[@ resource reference](docs/screens/ai-mention.png),
+[token streaming](docs/screens/ai-streaming.png),
+[Pod containers and metrics](docs/screens/pod-containers.png),
+[Node detail and pods](docs/screens/node-details.png),
+[offline echo](docs/screens/ai-assistant.png),
+[the AI component in Extensions](docs/screens/extensions-ai.png).
 
-## 范围与边界
+## Scope and boundaries
 
-已实现：Freelens 的主界面结构、资源浏览、详情、YAML、事件、日志、Catalog、命令面板、
-组合检查器、主题、模拟集群的实时数据；真实集群连接（kubeconfig / TLS / discovery /
-快照轮询 / metrics-server / 写操作）与界面上 `DEMO` / `LIVE` 一步切换；第三方组件
-接入（manifest、值协议、能力中介、声明式启停、Extensions 面板）；Pod 容器级指标面板；
-以及 BYOK AI 助手（DSH SDK、上下文附加、受控动作提议）；YAML 编辑/Apply 与 Create
-（真实 `PUT` / `POST`）、基于 `kubectl` 的端口转发（作为组件 fiber 装卸）、
-Helm install/upgrade/rollback/uninstall（本机 `helm` CLI，DEMO 只读）。
+Implemented: the main Freelens-style workbench, resource browsing, details, YAML, events,
+logs, Catalog, command palette, composition inspector, themes, and live data from the
+simulated cluster; real cluster connection (kubeconfig / TLS / discovery / snapshot
+polling / metrics-server / writes) with a one-step `DEMO` / `LIVE` switch; third-party
+components (manifests, value protocol, capability mediation, declarative enable/disable,
+Extensions panel); per-container pod metrics; a BYOK AI assistant (DSH SDK, context
+attachment, fenced action proposals); YAML edit/Apply and Create (real `PUT` / `POST`);
+port forwarding through `kubectl` (mounted as a component fiber); and Helm
+install/upgrade/rollback/uninstall through the local `helm` CLI (read-only on DEMO).
 
-未实现（诚实说明）：
+Not implemented, stated honestly:
 
-- **真正的 PTY 终端**：Exec 面板一次执行一条命令（`sh -c`），没有光标寻址、全屏应用
-  （`vim`、`top`）和窗口尺寸协商。要做得对，需要 SPDY/WebSocket 多路复用 + 终端模拟器，
-  是独立子系统。端口转发虽然已可用，但走的是 `kubectl` 子进程，不是内置 SPDY 客户端。
-- **内置 SPDY / Helm 模板引擎**：端口转发与 Helm 写操作都委托本机 CLI（`kubectl` / `helm`），
-  功能真实可用、缺失时如实报错，但 Cairn 自己没有实现 SPDY 多通道复用，也没有 Helm 的
-  chart 渲染与三路合并语义；DEMO 集群上二者一律禁用，不模拟成功。
-- **外部代码动态加载与沙箱**：第三方组件目前是进程内注册、完全受信任的（P1）。要发布给
-  不重编译宿主的开发者，需要 P2 的 `cdylib` / WASM 加载器与执行边界；ABI 已定义，加载器未实现。
-- **第三方自定义界面**：组件目前提供能力与数据，界面由宿主渲染；贡献自定义 GPUI 视图需要
-  声明式渲染器或 view factory 注册。
+- **A real PTY terminal**: the Exec panel runs one command at a time (`sh -c`). No cursor
+  addressing, no full-screen applications (`vim`, `top`), no window-size negotiation.
+  Doing it properly needs SPDY/WebSocket multiplexing plus a terminal emulator — a
+  subsystem of its own. Port forwarding works but goes through the `kubectl` subprocess,
+  not a built-in SPDY client.
+- **Built-in SPDY / Helm template engine**: port forwarding and Helm writes delegate to
+  the local `kubectl` / `helm` CLIs. They are genuinely functional and fail honestly when
+  the CLI is missing, but Cairn implements neither SPDY multiplexing nor Helm's chart
+  rendering and three-way merge. Both are disabled on DEMO rather than simulated.
+- **External code loading and sandboxing**: components are in-process and fully trusted
+  (P1). Publishing to developers who do not rebuild the host needs the P2 `cdylib` / WASM
+  loader and an execution boundary; the ABI exists, the loader does not.
+- **Third-party custom interfaces**: components provide capabilities and data; the host
+  renders the UI. Contributing a new GPUI view needs a declarative renderer or a
+  controlled view-factory registration.
 
-这些都在既定的组件边界之内，接进来不需要改动 `cairn-core`——这正是分层的意义。
+All of these sit inside the component boundary: adding them does not require changing
+`cairn-core`. That is the point of the layering.
 
 ---
 
-## 许可证
+## License
 
-[Apache License 2.0](./LICENSE)。再分发或发布修改版本时，请保留根目录的 `LICENSE` 副本。
-
+[Apache License 2.0](./LICENSE). Redistributing or publishing a modified version requires
+keeping the `LICENSE` file at the root.
