@@ -3,14 +3,61 @@
 > **适用对象**：任何在本仓库中阅读、修改、生成、重构、调试或发布代码的 AI Agent
 > （以及人类贡献者）。本文件是项目级规范，不是建议。
 >
-> **唯一硬性约束**：必须遵守本项目所依据的论文
+> **最高硬性约束**：必须遵守本项目所依据的论文
 > *A Programming Paradigm for Spatiotemporal Composability*（论文原文不随仓库分发，见第 6 节）
 > 的思想，**不得以任何理由违背其核心思想**。功能实现、修 bug、赶进度、简化代码、
 > 复刻某个竞品的做法、临时绕过测试，都不构成违背的理由。
+>
+> **同样强制**：第 0 节的书面语言约定——仓库里的一切文字产物只用英文。
 
 ---
 
-## 0. 优先级与冲突处理
+## 0. Language convention (mandatory, in force since 2026-12-02)
+
+**Every written artefact in this repository is English only.** No Chinese in
+anything committed, pushed, or published.
+
+Applies to:
+
+- **Commit messages** — subject, body and trailers. Conventional Commits
+  (`feat:`, `fix(release):`, `docs:`, `release:` ...). Subject in imperative
+  mood, no trailing period, 72 characters max. The body explains *why*, not
+  *what*; the diff already shows the what.
+- Annotated tag messages, release titles, release notes.
+- Branch names, PR and issue titles/bodies, review comments.
+- All documentation: `README.md`, `docs/*.md`, `AGENTS.md`, `CLAUDE.md`,
+  `.cursorrules`, `.github/*.md`, `CHANGELOG`, and comments inside
+  `installer/*.iss` and `scripts/*`.
+- Code comments, doc comments, `//!` module docs, `TODO` / `FIXME` notes.
+- Test names, fixture descriptions, example data — use placeholders such as
+  `example-cluster` or `user@example.com`, never Chinese sample values.
+- Log lines, error messages, and any string a developer reads.
+
+Explicit exceptions — do not "correct" these:
+
+- `README.zh-CN.md` is the translation of `README.md` and stays Chinese. It is
+  a mirror, never the source: edit English first, then translate.
+- End-user UI strings follow the product's own localisation plan and are not
+  governed by this rule. If the UI is localised, the strings live in i18n
+  resources; do not hardcode either language in view code.
+- Quoted external material (a Chinese error message from a vendor tool, a user
+  report) may appear verbatim inside a code block or quotation, with English
+  explanation around it.
+
+Legacy Chinese text is debt, not precedent:
+
+- Never add a new Chinese paragraph, section, or file.
+- When a document is substantially rewritten, convert the whole file to
+  English in that same change.
+- Do not run a mass translation sweep as a drive-by change — it buries the
+  real edits in the diff.
+
+A commit that violates this convention is rejected even when the code is
+correct.
+
+---
+
+## 0.5 优先级与冲突处理
 
 1. 优先级链（由高到低）：论文原文 → `crates/cairn-core/src/lib.rs` 模块文档 →
    `docs/ARCHITECTURE.md` → `docs/EXTENSIONS.md` → `README.md` → 现有代码。
@@ -128,6 +175,9 @@
 7. **测试**：`cargo test --workspace --release`（本机 dev profile 首次编译会卡死在
    `windows-registry`，本项目验证一律走 `--release -j 4`）。新增机制须补组合性测试，
    而非只测 happy path。
+8. **Language**：每个新写或改动的词都是英文吗——commit message、文档、注释、
+   release notes、测试名？中文只允许留在 `README.zh-CN.md` 和被引用的外部原文里。
+   （第 0 节）
 
 ---
 
