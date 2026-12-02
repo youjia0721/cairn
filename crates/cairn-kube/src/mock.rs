@@ -152,6 +152,25 @@ fn push(store: &Store, kind: &'static str, value: Value) {
     }
 }
 
+/// An image one or more releases behind `image`, so a simulated Deployment has
+/// believable history: `gateway:1.8.2` → `gateway:1.8.1`. A tag that does not
+/// end in a number falls back to a `-prev` suffix rather than inventing one.
+fn earlier_image(image: &str, steps: u32) -> String {
+    let Some((repository, tag)) = image.rsplit_once(':') else {
+        return format!("{image}-prev");
+    };
+    let mut parts: Vec<String> = tag.split('.').map(str::to_string).collect();
+    if let Some(last) = parts.last_mut() {
+        if let Ok(number) = last.parse::<i64>() {
+            if number > steps as i64 {
+                *last = (number - steps as i64).to_string();
+                return format!("{repository}:{}", parts.join("."));
+            }
+        }
+    }
+    format!("{repository}:{tag}-prev")
+}
+
 fn seed(store: &Store, rng: &mut Rng) {
     for ns in NAMESPACES {
         let created = rng.range(2_000_000, 9_000_000) as i64;
@@ -370,13 +389,109 @@ fn seed(store: &Store, rng: &mut Rng) {
             );
         }
 
+        // The Deployment exists before its ReplicaSets here, because history is
+        // linked by owner reference and a rollback can only find it that way.
+        let ready = pod_statuses.iter().filter(|s| *s == "Running").count();
+        let deployment_uid = rng.uid();
+        let mut deployment = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": meta(rng, app.name, Some(app.namespace), created, json!({"app": app.name})),
+            "spec": {
+                "replicas": app.replicas,
+                "selector": {"matchLabels": selector},
+                "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}},
+                "template": {
+                    "metadata": {"labels": template_labels},
+                    "spec": {"containers": [{"name": app.name, "image": app.image, "ports": [{"containerPort": app.port}]}]},
+                },
+            },
+            "status": {
+                "observedGeneration": rng.range(1, 9),
+                "replicas": app.replicas,
+                "updatedReplicas": app.replicas,
+                "readyReplicas": ready,
+                "availableReplicas": ready,
+                "conditions": [{
+                    "type": "Available",
+                    "status": if ready as u32 >= app.replicas { "True" } else { "False" },
+                    "reason": "MinimumReplicasAvailable",
+                }],
+            },
+        });
+        deployment["metadata"]["uid"] = json!(deployment_uid);
+        // Revision 3 is live. The controller keeps the two before it as scaled
+        // to zero ReplicaSets, which is exactly the history `rollout undo` reads.
+        deployment["metadata"]["annotations"] = json!({
+            "deployment.kubernetes.io/revision": "3",
+        });
+
+        for revision in [1, 2] {
+            push(
+                store,
+                "ReplicaSet",
+                json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "metadata": {
+                        "name": format!("{}-{}", app.name, suffix(rng, 9)),
+                        "namespace": app.namespace,
+                        "uid": rng.uid(),
+                        "creationTimestamp": ts(created + (3 - revision) * 86_400),
+                        "labels": {"app": app.name},
+                        "annotations": {
+                            "deployment.kubernetes.io/revision": revision.to_string(),
+                        },
+                        "ownerReferences": [{
+                            "apiVersion": "apps/v1",
+                            "kind": "Deployment",
+                            "name": app.name,
+                            "uid": deployment_uid,
+                            "controller": true,
+                            "blockOwnerDeletion": true,
+                        }],
+                        "resourceVersion": rng.range(10000, 900000).to_string(),
+                    },
+                    "spec": {
+                        "replicas": 0,
+                        "selector": {"matchLabels": selector},
+                        "template": {
+                            "metadata": {"labels": {"app": app.name}},
+                            "spec": {"containers": [{
+                                "name": app.name,
+                                "image": earlier_image(app.image, (3 - revision) as u32),
+                                "ports": [{"containerPort": app.port}],
+                            }]},
+                        },
+                    },
+                    "status": {"replicas": 0, "readyReplicas": 0, "availableReplicas": 0},
+                }),
+            );
+        }
+
         push(
             store,
             "ReplicaSet",
             json!({
                 "apiVersion": "apps/v1",
                 "kind": "ReplicaSet",
-                "metadata": meta(rng, &rs_name, Some(app.namespace), created, json!({"app": app.name})),
+                "metadata": {
+                    "name": rs_name,
+                    "namespace": app.namespace,
+                    "uid": rng.uid(),
+                    "creationTimestamp": ts(created),
+                    "labels": {"app": app.name},
+                    "annotations": {"deployment.kubernetes.io/revision": "3"},
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": app.name,
+                        "uid": deployment_uid,
+                        "controller": true,
+                        "blockOwnerDeletion": true,
+                    }],
+                    "resourceVersion": rng.range(10000, 900000).to_string(),
+                },
                 "spec": {
                     "replicas": app.replicas,
                     "selector": {"matchLabels": selector},
@@ -390,37 +505,7 @@ fn seed(store: &Store, rng: &mut Rng) {
             }),
         );
 
-        let ready = pod_statuses.iter().filter(|s| *s == "Running").count();
-        push(
-            store,
-            "Deployment",
-            json!({
-                "apiVersion": "apps/v1",
-                "kind": "Deployment",
-                "metadata": meta(rng, app.name, Some(app.namespace), created, json!({"app": app.name})),
-                "spec": {
-                    "replicas": app.replicas,
-                    "selector": {"matchLabels": selector},
-                    "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}},
-                    "template": {
-                        "metadata": {"labels": template_labels},
-                        "spec": {"containers": [{"name": app.name, "image": app.image, "ports": [{"containerPort": app.port}]}]},
-                    },
-                },
-                "status": {
-                    "observedGeneration": rng.range(1, 9),
-                    "replicas": app.replicas,
-                    "updatedReplicas": app.replicas,
-                    "readyReplicas": ready,
-                    "availableReplicas": ready,
-                    "conditions": [{
-                        "type": "Available",
-                        "status": if ready as u32 >= app.replicas { "True" } else { "False" },
-                        "reason": "MinimumReplicasAvailable",
-                    }],
-                },
-            }),
-        );
+        push(store, "Deployment", deployment);
 
         if rng.chance(70) {
             push(
@@ -597,8 +682,31 @@ fn seed(store: &Store, rng: &mut Rng) {
             "apiVersion": "batch/v1",
             "kind": "CronJob",
             "metadata": meta(rng, "nightly-backup", Some("payments"), 3_000_000, json!({})),
-            "spec": {"schedule": "0 2 * * *", "suspend": false},
-            "status": {"lastScheduleTime": ts(28_000), "active": []},
+            "spec": {
+                "schedule": "0 2 * * *",
+                "suspend": false,
+                "concurrencyPolicy": "Forbid",
+                "successfulJobsHistoryLimit": 3,
+                "failedJobsHistoryLimit": 1,
+                "jobTemplate": {
+                    "metadata": {"labels": {"app": "nightly-backup"}},
+                    "spec": {
+                        "backoffLimit": 2,
+                        "template": {
+                            "metadata": {"labels": {"app": "nightly-backup"}},
+                            "spec": {
+                                "restartPolicy": "OnFailure",
+                                "containers": [{
+                                    "name": "backup",
+                                    "image": "ghcr.io/cairn/pg-backup:1.4.0",
+                                    "args": ["--database", "ledger", "--to", "s3://cairn-backups"],
+                                }],
+                            },
+                        },
+                    },
+                },
+            },
+            "status": {"lastScheduleTime": ts(28_000), "lastSuccessfulTime": ts(28_600), "active": []},
         }),
     );
 
@@ -900,5 +1008,28 @@ fn percent(used: i64, capacity: i64) -> f32 {
         0.0
     } else {
         (used as f32 / capacity as f32) * 100.0
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::{Rng, Store, seed};
+
+    #[test]
+    fn the_demo_deployments_have_rollback_history() {
+        let store = Store::new();
+        let mut rng = Rng::new(0x9e37_79b9_7f4a_7c15);
+        seed(&store, &mut rng);
+        let deployment = store
+            .get_by("Deployment", Some("platform"), "gateway")
+            .expect("gateway deployment");
+        assert_eq!(
+            crate::rollout::revision_of(&deployment),
+            Some(3),
+            "the deployment must carry its revision"
+        );
+        let history = store.list("ReplicaSet", Some("platform"));
+        let target = crate::rollout::previous_revision(&deployment, &history);
+        assert!(target.is_some(), "replica sets seen: {}", history.len());
     }
 }

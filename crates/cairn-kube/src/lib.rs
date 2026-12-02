@@ -11,6 +11,7 @@ pub mod live;
 pub mod metrics;
 pub mod mock;
 pub mod object;
+pub mod rollout;
 pub mod store;
 
 pub use client::{ClientError, KubeClient};

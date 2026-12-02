@@ -356,8 +356,33 @@ fn node_roles(v: &Value) -> String {
     }
 }
 
-fn simple_status(v: &Value) -> String {
-    for path in [
+/// A Job's outcome, from the counts the controller keeps for it.
+fn job_status(v: &Value) -> String {
+    let active = jint(v, "status.active").unwrap_or(0);
+    let succeeded = jint(v, "status.succeeded").unwrap_or(0);
+    let failed = jint(v, "status.failed").unwrap_or(0);
+    if active > 0 {
+        "Running".into()
+    } else if failed > 0 && succeeded == 0 {
+        "Failed".into()
+    } else if succeeded > 0 {
+        "Complete".into()
+    } else {
+        "Pending".into()
+    }
+}
+
+fn cronjob_status(v: &Value) -> String {
+    if jbool(v, "spec.suspend").unwrap_or(false) {
+        "Suspended".into()
+    } else if !jarr(v, "status.active").is_empty() {
+        "Running".into()
+    } else {
+        "Scheduled".into()
+    }
+}
+
+fn simple_status(v: &Value) -> String {    for path in [
         "status.phase",
         "status.reason",
         "status.conditions.0.reason",
@@ -497,6 +522,39 @@ static GENERIC_COLUMNS: &[Column] = &[
     Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
+/// A Job's status is its completion counts, not a `status.phase` it never has.
+static JOB_COLUMNS: &[Column] = &[
+    Column::text("Name", 260.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Status", 100.0, job_status),
+    Column::text("Completions", 100.0, |v| {
+        let done = jint(v, "status.succeeded").unwrap_or(0);
+        match jint(v, "spec.completions") {
+            Some(total) => format!("{done}/{total}"),
+            None => done.to_string(),
+        }
+    }),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
+/// A CronJob has no run of its own; what matters is when it runs and whether it
+/// is paused.
+static CRONJOB_COLUMNS: &[Column] = &[
+    Column::text("Name", 240.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Schedule", 120.0, |v| {
+        jstr(v, "spec.schedule").unwrap_or("—").to_string()
+    }),
+    Column::text("Status", 90.0, cronjob_status),
+    Column::text("Last schedule", 120.0, |v| {
+        jstr(v, "status.lastScheduleTime")
+            .and_then(parse_rfc3339)
+            .map(|at| format!("{} ago", format_age(now_secs() - at)))
+            .unwrap_or_else(|| "—".to_string())
+    }),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
 /// The kinds Cairn ships first-class support for. Anything else is rendered
 /// through the generic columns — an IDE must not need a release to show a CRD.
 pub static KINDS: &[KindInfo] = &[
@@ -545,7 +603,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "batch/v1",
         namespaced: true,
         category: Category::Workloads,
-        columns: GENERIC_COLUMNS,
+        columns: JOB_COLUMNS,
         summary: "Run to completion",
     },
     KindInfo {
@@ -553,7 +611,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "batch/v1",
         namespaced: true,
         category: Category::Workloads,
-        columns: GENERIC_COLUMNS,
+        columns: CRONJOB_COLUMNS,
         summary: "Jobs on a schedule",
     },
     KindInfo {
@@ -797,6 +855,10 @@ impl Resource {
                     "Progressing".into()
                 }
             }
+            // A Job has no readyReplicas; its outcome is the count the
+            // controller keeps for it.
+            "Job" => job_status(&self.raw),
+            "CronJob" => cronjob_status(&self.raw),
             _ => simple_status(&self.raw),
         }
     }
@@ -810,7 +872,7 @@ impl Resource {
             .any(|bad| lower.contains(bad))
         {
             2
-        } else if ["pending", "progressing", "unknown", "terminating", "notready"]
+        } else if ["pending", "progressing", "unknown", "terminating", "notready", "suspended"]
             .iter()
             .any(|warn| lower.contains(warn))
         {
