@@ -62,8 +62,15 @@ impl ExecView {
                 if command.is_empty() {
                     return;
                 }
-                let _ = weak_submit.update(cx, |this, cx| {
-                    this.submit(command, cx);
+                // The text box is still leased while it dispatches this, and
+                // `submit` clears it. Updating an entity from inside its own
+                // callback is a double-lease panic, and a panic raised here
+                // aborts the process instead of unwinding to the window loop.
+                let weak = weak_submit.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, move |this, cx| {
+                        this.submit(command, cx);
+                    });
                 });
             }));
         });
@@ -105,6 +112,7 @@ impl ExecView {
     }
 
     fn submit(&mut self, command: String, cx: &mut gpui_kit::Context<Self>) {
+        crate::startup::note(format!("exec {} in {}", command, self.pod));
         self.push(LogLevel::Info, format!("$ {command}"));
         self.history.push(command.clone());
         self.input.update(cx, |input, cx| input.clear(cx));

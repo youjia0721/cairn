@@ -154,6 +154,34 @@ impl Theme {
 
 pub fn init(cx: &mut App) {
     cx.set_global(Theme::dark());
+    sync_component_theme(cx, Mode::Dark);
+}
+
+/// Switch Cairn's mode and every component that keeps its own copy of it.
+pub fn toggle(cx: &mut App) {
+    let next = match cx.global::<Theme>().mode {
+        Mode::Dark => Theme::light(),
+        Mode::Light => Theme::dark(),
+    };
+    let mode = next.mode;
+    cx.set_global(next);
+    sync_component_theme(cx, mode);
+}
+
+/// Project Cairn's mode onto `gpui-component`'s theme.
+///
+/// The textarea used by the YAML editor and the Create pane is a component
+/// library widget, and that library keeps a *separate* theme global which
+/// `gpui_kit::init` sets to **light**. Cairn's own palette is dark and
+/// independent, so without this the editor draws near-black text on a
+/// near-black panel: readable nowhere, obvious nowhere else, because every other
+/// widget in the window is Cairn's own.
+fn sync_component_theme(cx: &mut App, mode: Mode) {
+    let mode = match mode {
+        Mode::Dark => gpui_kit::component::ThemeMode::Dark,
+        Mode::Light => gpui_kit::component::ThemeMode::Light,
+    };
+    gpui_kit::component::Theme::change(mode, None, cx);
 }
 
 pub fn theme(cx: &App) -> &Theme {

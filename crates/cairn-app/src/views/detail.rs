@@ -408,7 +408,12 @@ impl Render for DetailView {
                 if self.editing {
                     self.yaml_editor(cx)
                 } else {
+                    // A bare `flex_1` div is not a flex container: the list
+                    // inside it had no height to fill and the YAML tab rendered
+                    // as an empty panel.
                     div()
+                        .flex()
+                        .flex_col()
                         .flex_1()
                         .min_h_0()
                         .child(yaml_view(cx, &resource.yaml(), self.yaml_scroll.clone()))

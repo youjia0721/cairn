@@ -333,17 +333,33 @@ impl Cairn {
         // input while the selection moves.
         let palette_weak = cx.entity().downgrade();
         view.palette_input.update(cx, |input, _| {
+            // Every one of these is dispatched from inside the field's own
+            // update, and the field is leased until that returns. Reading or
+            // writing it here panics — gpui reports it as a double lease and a
+            // panic raised inside the field's dispatch aborts the process
+            // instead of unwinding to the window loop. The query therefore
+            // travels with the callback and the work happens after the frame.
             let submit = palette_weak.clone();
-            input.set_on_submit(Box::new(move |_, window, cx| {
-                let _ = submit.update(cx, |this, cx| this.palette_submit(window, cx));
+            input.set_on_submit(Box::new(move |text, window, cx| {
+                let query = text.to_string();
+                let submit = submit.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = submit.update(cx, |this, cx| this.palette_submit(query, window, cx));
+                });
             }));
             let up = palette_weak.clone();
             input.set_on_up(Box::new(move |_, cx| {
-                let _ = up.update(cx, |this, cx| this.palette_step(-1, cx));
+                let up = up.clone();
+                cx.defer(move |cx| {
+                    let _ = up.update(cx, |this, cx| this.palette_step(-1, cx));
+                });
             }));
             let down = palette_weak.clone();
             input.set_on_down(Box::new(move |_, cx| {
-                let _ = down.update(cx, |this, cx| this.palette_step(1, cx));
+                let down = down.clone();
+                cx.defer(move |cx| {
+                    let _ = down.update(cx, |this, cx| this.palette_step(1, cx));
+                });
             }));
             let changed = palette_weak.clone();
             input.set_on_change(Box::new(move |_, _, cx| {
@@ -354,10 +370,13 @@ impl Cairn {
             }));
             let cancel = palette_weak;
             input.set_on_cancel(Box::new(move |window, cx| {
-                let _ = cancel.update(cx, |this, cx| {
-                    this.palette_open = false;
-                    this.focus.focus(window, cx);
-                    cx.notify();
+                let cancel = cancel.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = cancel.update(cx, |this, cx| {
+                        this.palette_open = false;
+                        this.focus.focus(window, cx);
+                        cx.notify();
+                    });
                 });
             }));
         });
@@ -473,6 +492,7 @@ impl Cairn {
     }
 
     pub fn open(&mut self, kind: TabKind, window: &mut Window, cx: &mut Context<Self>) {
+        crate::startup::note(format!("open pane {}", kind.key()));
         // The chat renderer is a dock, not a page: opening its manifest panel
         // toggles the Copilot-style right column instead of replacing the
         // operator's current tab.
@@ -695,6 +715,7 @@ impl Cairn {
     /// fiber, every pane reacts, and nothing else in the process is disturbed.
     pub fn connect(&mut self, source: cairn_kube::ClusterSource, cx: &mut Context<Self>) {
         let label = source.label();
+        crate::startup::note(format!("connect to {label}"));
         self.workspace.set_cluster_source(source);
         let title = self.unique_session_title(&label, true);
         self.sessions[self.active_session].title = title;
@@ -1232,8 +1253,7 @@ impl Cairn {
         cx.notify();
     }
 
-    fn palette_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.palette_input.read(cx).text().to_string();
+    fn palette_submit(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         let hits = self.palette_hits(&query);
         if hits.is_empty() {
             return;

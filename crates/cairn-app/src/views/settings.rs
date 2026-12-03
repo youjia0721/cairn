@@ -83,9 +83,7 @@ impl Render for SettingsView {
                             .hover(|s| s.bg(p.hover))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 let _ = weak_theme.update(cx, |_, cx| {
-                                    let mut theme = cx.global::<Theme>().clone_for_update();
-                                    theme.toggle();
-                                    cx.set_global(theme);
+                                    cairn_ui::theme::toggle(cx);
                                     cx.notify();
                                 });
                             })

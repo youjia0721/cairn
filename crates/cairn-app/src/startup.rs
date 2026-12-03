@@ -139,6 +139,44 @@ impl log::Log for Logger {
     fn flush(&self) {}
 }
 
+/// The last few things the operator did, kept so a crash report says *which*
+/// action died rather than only where the panic happened.
+///
+/// A panic and an access violation leave different evidence, and neither names
+/// the click that caused it. Twelve short strings cost nothing to keep and are
+/// the difference between "it crashed" and "it crashed while switching to
+/// context `prod` with the drawer open".
+static BREADCRUMBS: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> =
+    std::sync::OnceLock::new();
+
+fn breadcrumbs() -> &'static std::sync::Mutex<std::collections::VecDeque<String>> {
+    BREADCRUMBS.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+/// Record one user-visible action. Called from the paths that can crash.
+pub fn note(action: impl Into<String>) {
+    let Ok(mut trail) = breadcrumbs().lock() else {
+        return;
+    };
+    if trail.len() == 16 {
+        trail.pop_front();
+    }
+    trail.push_back(format!("{} {}", stamp(), action.into()));
+}
+
+fn trail() -> String {
+    let Ok(trail) = breadcrumbs().lock() else {
+        return String::new();
+    };
+    if trail.is_empty() {
+        return "  (nothing recorded)\n".to_string();
+    }
+    trail
+        .iter()
+        .map(|line| format!("  {line}\n"))
+        .collect::<String>()
+}
+
 /// A panic before the window exists is the same problem as a failed window:
 /// nobody sees it. This replaces the default hook, so the message is logged and
 /// shown before the process ends.
@@ -146,10 +184,13 @@ pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let mut body = format!("{info}");
-        if std::env::var_os("CAIRN_BACKTRACE").is_some() {
-            body.push_str("\n\n");
-            body.push_str(&format!("{}", std::backtrace::Backtrace::force_capture()));
-        }
+        // Always, not on request: a crash report without a stack is a guess, and
+        // the cost is a few kilobytes in a log nobody reads until something
+        // breaks.
+        body.push_str("\n\nrecent actions:\n");
+        body.push_str(&trail());
+        body.push_str("\nbacktrace:\n");
+        body.push_str(&format!("{}", std::backtrace::Backtrace::force_capture()));
         append_to_log("panic", &body);
         eprintln!("cairn: {body}");
         alert("Cairn stopped unexpectedly", &body);

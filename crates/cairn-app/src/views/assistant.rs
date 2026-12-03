@@ -98,7 +98,13 @@ impl AssistantView {
         let weak_submit = cx.entity().downgrade();
         input.update(cx, |text_box, _| {
             text_box.set_on_submit(Box::new(move |_, _, cx| {
-                let _ = weak_submit.update(cx, |this, cx| this.send(cx));
+                // `send` clears this very box, and it is still leased while the
+                // key event is being dispatched: updating it from inside its own
+                // callback panics, and a panic here aborts the process.
+                let weak = weak_submit.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| this.send(cx));
+                });
             }));
         });
         for field in [&key_input, &base_input, &model_input] {
