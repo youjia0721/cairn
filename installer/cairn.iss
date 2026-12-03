@@ -6,7 +6,7 @@
 ; extensions/ relative to its own directory, so those names are not cosmetic.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.2"
+  #define AppVersion "0.1.3"
 #endif
 
 #define AppName "Cairn"
