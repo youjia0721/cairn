@@ -554,7 +554,15 @@ impl Cairn {
             return;
         }
         let weak = cx.entity().downgrade();
-        let view = views::create(&kind, weak, self.workspace.ctx.clone(), window, cx);
+        // This constructor runs while the workbench entity is leased (at
+        // startup, before it is even inserted). Hand the coeffects down as
+        // owned values instead of letting a pane read back into its parent:
+        // that read is a double-lease panic, and a panic in dispatch aborts.
+        let seed = views::PaneSeed {
+            cluster: self.workspace.cluster(),
+            namespace: self.workspace.namespace.clone(),
+        };
+        let view = views::create(&kind, seed, weak, self.workspace.ctx.clone(), window, cx);
         self.counter += 1;
         let id = format!("pane-{}-{}", self.counter, key.replace(':', "-"));
         let fiber = mount_pane(&self.workspace, &id);

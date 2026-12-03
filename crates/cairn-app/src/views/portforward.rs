@@ -31,6 +31,7 @@ use gpui_kit::{
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
+use crate::views::PaneSeed;
 
 #[derive(Debug, Default)]
 struct ForwardStatus {
@@ -84,12 +85,12 @@ impl PortForwardView {
     pub fn new(
         workbench: WeakEntity<Cairn>,
         core: CoreContext,
+        seed: PaneSeed,
         cx: &mut gpui_kit::Context<Self>,
     ) -> PortForwardView {
-        let namespace_value = workbench
-            .upgrade()
-            .and_then(|wb| wb.read(cx).workspace.namespace.clone())
-            .unwrap_or_else(|| "default".into());
+        // Injected by `open`: reading the workbench here would double-lease the
+        // entity that is currently constructing this pane.
+        let namespace_value = seed.namespace.clone().unwrap_or_else(|| "default".into());
         let namespace = cx.new(|cx| {
             let mut box_state = TextBox::new("namespace", cx);
             box_state.set_text(namespace_value, cx);

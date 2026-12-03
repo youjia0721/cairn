@@ -17,6 +17,7 @@ use gpui_kit::{
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
+use crate::views::PaneSeed;
 
 /// Starter manifests. They are deliberately minimal and carry no fake
 /// credentials: an operator edits them before pressing Create.
@@ -45,12 +46,12 @@ impl CreateView {
         workbench: WeakEntity<Cairn>,
         core: CoreContext,
         window: &mut Window,
+        seed: PaneSeed,
         cx: &mut gpui_kit::Context<Self>,
     ) -> CreateView {
-        let namespace = workbench
-            .upgrade()
-            .map(|wb| wb.read(cx).workspace.namespace.clone().unwrap_or_default())
-            .unwrap_or_default();
+        // Injected by `open`: reading the workbench here would double-lease the
+        // entity that is currently constructing this pane.
+        let namespace = seed.namespace.clone().unwrap_or_default();
         let (template, yaml) = manifest_for("ConfigMap", &namespace);
         let editor = cx.new(|cx| TextareaState::new(window, cx).default_value(yaml));
         CreateView {

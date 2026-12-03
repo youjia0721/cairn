@@ -8,7 +8,6 @@
 use std::time::{Duration, Instant};
 
 use cairn_core::Context as CoreContext;
-use cairn_kube::object::{jarr, jstr};
 use cairn_ui::theme::{FONT_MONO, palette};
 use cairn_ui::widget::code::{LogLevel, LogLine, log_view};
 use cairn_ui::widget::{badge, dot, icon, icon_button};
@@ -19,6 +18,7 @@ use gpui_kit::{
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
+use crate::views::PaneSeed;
 
 pub struct LogsView {
     workbench: WeakEntity<Cairn>,
@@ -34,6 +34,9 @@ pub struct LogsView {
     loading: bool,
     error: Option<String>,
     fetch_seq: u64,
+    /// The first `pods/log` request happens on the first frame. Starting it in
+    /// `new` would read the workbench while it is still leased by `open`.
+    pending_first_fetch: bool,
     started: Instant,
     shown: usize,
     lines: Vec<LogLine>,
@@ -51,6 +54,7 @@ impl LogsView {
         namespace: String,
         pod: String,
         container: Option<String>,
+        seed: PaneSeed,
         cx: &mut gpui_kit::Context<Self>,
     ) -> LogsView {
         let filter = cx.new(|cx| cairn_ui::widget::TextBox::new("Filter lines", cx));
@@ -60,28 +64,11 @@ impl LogsView {
                 let _ = weak.update(cx, |_, cx| cx.notify());
             }));
         });
-        let containers: Vec<String> = workbench
-            .upgrade()
-            .and_then(|wb| {
-                let state = wb.read(cx);
-                let cluster = state.cluster()?;
-                let pod_object = cluster
-                    .store()
-                    .get_by("Pod", Some(&namespace), &pod)?;
-                Some(
-                    jarr(&pod_object.raw, "spec.containers")
-                        .iter()
-                        .filter_map(|container| jstr(container, "name").map(str::to_string))
-                        .collect(),
-                )
-            })
-            .unwrap_or_default();
+        // Both values come from the coeffects injected by `open`. Reading the
+        // workbench entity here would be a double-lease panic.
+        let containers = seed.pod_containers(&namespace, &pod);
         let container = container.or_else(|| containers.first().cloned());
-        let live = workbench
-            .upgrade()
-            .and_then(|wb| wb.read(cx).cluster())
-            .map(|cluster| cluster.info().provider != "demo")
-            .unwrap_or(false);
+        let live = seed.is_live();
         let mut view = LogsView {
             workbench,
             core,
@@ -95,6 +82,7 @@ impl LogsView {
             loading: false,
             error: None,
             fetch_seq: 0,
+            pending_first_fetch: live,
             started: Instant::now(),
             shown: 40,
             lines: Vec::new(),
@@ -102,9 +90,6 @@ impl LogsView {
             scroll: UniformListScrollHandle::new(),
             _poll: None,
         };
-        if view.live {
-            view.fetch(cx, true);
-        }
         let weak = cx.entity().downgrade();
         let poll = cx.spawn(async move |_, cx| {
             loop {
@@ -222,6 +207,13 @@ impl LogsView {
 
 impl Render for LogsView {
     fn render(&mut self, _window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        // The first fetch is a request to the API server, and it resolves the
+        // cluster through the workbench. It must wait until this pane is a real
+        // entity in a frame, not run inside `Cairn::open`'s constructor.
+        if self.pending_first_fetch {
+            self.pending_first_fetch = false;
+            self.fetch(cx, true);
+        }
         let p = palette(cx);
         self.refresh_lines(cx);
         let query = self.filter.read(cx).text().to_lowercase();

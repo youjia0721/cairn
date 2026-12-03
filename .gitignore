@@ -27,3 +27,6 @@ desktop.ini
 
 # Scratch config directory for the screenshot script (CAIRN_CONFIG_DIR points here).
 /.screens/config/
+
+# Real-click smoke-test screenshots and logs; not source.
+/.screens/probe/
