@@ -279,7 +279,23 @@ Before committing or reporting "done" to the user, check each item:
 
 ---
 
-## 6. Where the authoritative material lives
+## 6. Release numbering (in force since 2026-12-03)
+
+A build that exists so someone else can check a bug fix is a **pre-release**, not a
+release:
+
+- version `X.Y.Z-beta.N` in `Cargo.toml` and `installer/cairn.iss`, tag `vX.Y.Z-beta.N`,
+  GitHub release with `prerelease: true`;
+- the notes say plainly what is unverified and what to report back;
+- only after the reporter confirms the fix does the same content get a final `X.Y.Z` —
+  a fresh tag, a non-prerelease entry, and a note saying what was confirmed on which
+  machine.
+
+A final number is a claim that this is the version people should run, and it is made by
+the person who verified it, not by the person who wrote the patch. Feature releases are
+exempt: their scope is the release itself, not a single fix awaiting confirmation.
+
+## 7. Where the authoritative material lives
 
 | content | path |
 |---|---|
