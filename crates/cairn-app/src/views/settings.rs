@@ -211,8 +211,14 @@ impl Render for SettingsView {
                             .cursor_pointer()
                             .hover(|s| s.bg(p.hover))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                let _ = weak_demo.update(cx, |this, cx| {
-                                    this.connect(cairn_kube::ClusterSource::Demo, cx);
+                                let weak = weak_demo.clone();
+                                // Same reason as the per-context Connect button:
+                                // switching the cluster rebuilds this page, so it
+                                // cannot happen while this page is dispatching.
+                                cx.defer(move |cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.connect(cairn_kube::ClusterSource::Demo, cx);
+                                    });
                                 });
                             })
                             .child(icon(IconName::Play, 11.0, p.text_muted))
@@ -295,13 +301,24 @@ impl Render for SettingsView {
                                         let name = name.clone();
                                         move |_, _, cx| {
                                             let source = cairn_kube::ClusterSource::from_context(&context);
-                                            let _ = weak.update(cx, |this, cx| {
-                                                this.toast(
-                                                    format!("connecting to {name}…"),
-                                                    1,
-                                                    cx,
-                                                );
-                                                this.connect(source, cx);
+                                            // Connecting rebuilds the cluster fiber and
+                                            // refreshes every pane, this view included.
+                                            // Doing that inside this view's own mouse
+                                            // handler destroys the entity that is still
+                                            // being dispatched to, which is a hard
+                                            // access violation in a release build. One
+                                            // frame later the dispatch is over.
+                                            let weak = weak.clone();
+                                            let name = name.clone();
+                                            cx.defer(move |cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.toast(
+                                                        format!("connecting to {name}…"),
+                                                        1,
+                                                        cx,
+                                                    );
+                                                    this.connect(source, cx);
+                                                });
                                             });
                                         }
                                     })

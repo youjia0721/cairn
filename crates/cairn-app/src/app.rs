@@ -1447,13 +1447,15 @@ impl Render for Cairn {
                         this.sidebar_open = !this.sidebar_open;
                         cx.notify();
                     }))
-            .child(self.topbar(info.as_ref(), ns.as_deref(), status, cx))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .min_h_0()
+                    // The topbar is painted after this, not above it in layout:
+                    // its popovers have to be able to overflow the content.
+                    .pt(px(TOPBAR_HEIGHT))
                     .child(self.rail(cx))
                     .when(self.sidebar_open, |el| el.child(self.sidebar(cx)))
                     .child(
@@ -1480,6 +1482,18 @@ impl Render for Cairn {
                     .when(ai_open, |el| el.child(self.ai_dock(window, cx))),
             )
                     .child(self.statusbar(cx))
+                    // Absolute and last, so the cluster and namespace menus it
+                    // hosts paint over the workbench. Doing this with
+                    // `deferred` painted correctly but crashed the release
+                    // build the moment a menu was dismissed by a rebuild.
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .child(self.topbar(info.as_ref(), ns.as_deref(), status, cx)),
+                    )
                     .when(self.palette_open, |el| el.child(self.palette(window, cx))),
             )
     }
@@ -1550,82 +1564,99 @@ impl Cairn {
             // cluster pill
             .child(
                 div()
-                    .id("cluster-pill")
                     .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .rounded(px(6.0))
-                    .bg(p.elevated)
-                    .border_1()
-                    .border_color(p.border)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.menu = if this.menu == Menu::Cluster { Menu::None } else { Menu::Cluster };
-                        if this.menu == Menu::Cluster {
-                            this.contexts = cairn_kube::kubeconfig::discover();
-                        }
-                        cx.notify();
-                    }))
-                    .child(dot(
-                        if connected {
-                            p.success
-                        } else if connecting {
-                            p.warning
-                        } else {
-                            p.danger
-                        },
-                        7.0,
-                    ))
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .child(name),
-                    )
-                    .when_some(info, |el, info| {
-                        // The one thing a demo must never do is look like a real
-                        // connection. Say which source is feeding every pane.
-                        let demo = info.provider == "demo";
-                        el.child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(if demo { p.warning } else { p.success })
-                                .child(
+                            .id("cluster-pill")
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .h(px(28.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .bg(p.elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.menu = if this.menu == Menu::Cluster { Menu::None } else { Menu::Cluster };
+                                if this.menu == Menu::Cluster {
+                                    this.contexts = cairn_kube::kubeconfig::discover();
+                                }
+                                cx.notify();
+                            }))
+                            .child(dot(
+                                if connected {
+                                    p.success
+                                } else if connecting {
+                                    p.warning
+                                } else {
+                                    p.danger
+                                },
+                                7.0,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .child(name),
+                            )
+                            .when_some(info, |el, info| {
+                                // The one thing a demo must never do is look like a real
+                                // connection. Say which source is feeding every pane.
+                                let demo = info.provider == "demo";
+                                el.child(
                                     div()
-                                        .text_size(px(8.5))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(gpui_kit::rgb(0x0b0e13))
-                                        .child(if demo { "DEMO" } else { "LIVE" }),
-                                ),
-                        )
-                    })
-                    .child(icon(IconName::ChevronDown, 12.0, p.text_faint)),
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(if demo { p.warning } else { p.success })
+                                        .child(
+                                            div()
+                                                .text_size(px(8.5))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(gpui_kit::rgb(0x0b0e13))
+                                                .child(if demo { "DEMO" } else { "LIVE" }),
+                                        ),
+                                )
+                            })
+                            .child(icon(IconName::ChevronDown, 12.0, p.text_faint)),
+                    )
+                    // Anchored to the pill it belongs to, painted above the
+                    // workbench: `deferred` is what stops the content below from
+                    // drawing over the open menu.
+                    .when(self.menu == Menu::Cluster, |el| {
+                        el.child(self.menu_overlay(cx))
+                    }),
             )
             .child(
                 div()
-                    .id("namespace-pill")
                     .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.menu = if this.menu == Menu::Namespace { Menu::None } else { Menu::Namespace };
-                        cx.notify();
-                    }))
-                    .child(icon(IconName::Folder, 12.0, p.text_faint))
-                    .child(div().text_size(px(11.5)).text_color(p.text_muted).child(namespace))
-                    .child(icon(IconName::ChevronDown, 12.0, p.text_faint)),
+                    .child(
+                        div()
+                            .id("namespace-pill")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(28.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.menu = if this.menu == Menu::Namespace { Menu::None } else { Menu::Namespace };
+                                cx.notify();
+                            }))
+                            .child(icon(IconName::Folder, 12.0, p.text_faint))
+                            .child(div().text_size(px(11.5)).text_color(p.text_muted).child(namespace))
+                            .child(icon(IconName::ChevronDown, 12.0, p.text_faint)),
+                    )
+                    .when(self.menu == Menu::Namespace, |el| {
+                        el.child(self.menu_overlay(cx))
+                    }),
             )
             .child(div().flex_1())
             .child(
@@ -1680,13 +1711,9 @@ impl Cairn {
                 p.text_muted,
                 cx.listener(|this, _, window, cx| this.open(TabKind::Settings, window, cx)),
             ))
-            .when(!matches!(self.menu, Menu::None), |el| {
-                el.child(self.menu_overlay(cx))
-            })
     }
 
-    fn menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette(cx);
+    fn menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {        let p = palette(cx);
         let current = self.workspace.cluster().map(|c| c.info().clone());
 
         // The cluster menu is a real switch, not a link to Settings: it lists
@@ -1780,8 +1807,11 @@ impl Cairn {
         div()
             .id("menu-overlay")
             .absolute()
-            .top(px(TOPBAR_HEIGHT - 4.0))
-            .right(px(64.0))
+            // Relative to the pill that opened it: the wrapper around each pill
+            // is the containing block, so the menu drops from the button the
+            // operator clicked instead of floating at a fixed offset.
+            .top(px(34.0))
+            .left(px(0.0))
             .w(px(360.0))
             .rounded(px(8.0))
             .bg(p.elevated)
@@ -1814,57 +1844,35 @@ impl Cairn {
                     .hover(|s| s.bg(p.hover))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                         this.menu = Menu::None;
-                        match &action {
+                        cx.notify();
+                        match action.clone() {
                             MenuAction::None => {}
-                            MenuAction::Demo => {
-                                this.connect(cairn_kube::ClusterSource::Demo, cx);
+                            // A filter change touches no fiber, so it can happen
+                            // in place.
+                            MenuAction::Namespace(namespace) => {
+                                this.workspace.namespace = namespace;
+                                cx.notify();
                             }
+                            // Opening a session mounts a fresh context; it retires
+                            // nothing, so it can keep the window it was clicked in.
                             MenuAction::NewSession(name) => {
-                                let name = name.clone();
-                                let source = if name.eq_ignore_ascii_case("demo") {
-                                    Some(cairn_kube::ClusterSource::Demo)
-                                } else {
-                                    cairn_kube::kubeconfig::discover()
-                                        .into_iter()
-                                        .find(|candidate| candidate.name == name)
-                                        .map(|context| {
-                                            cairn_kube::ClusterSource::from_context(&context)
-                                        })
-                                };
-                                match source {
-                                    Some(source) => this.open_session(source, window, cx),
-                                    None => this.toast(
-                                        format!("context {name} is no longer available"),
-                                        2,
-                                        cx,
-                                    ),
-                                }
+                                cx.on_next_frame(window, move |this, window, cx| {
+                                    this.open_session_by_name(name, window, cx);
+                                });
                             }
-                            MenuAction::Context(name) => {
-                                let name = name.clone();
-                                let found = cairn_kube::kubeconfig::discover()
-                                    .into_iter()
-                                    .find(|candidate| candidate.name == name);
-                                match found {
-                                    Some(context) => {
-                                        this.toast(format!("connecting to {name}…"), 1, cx);
-                                        this.connect(
-                                            cairn_kube::ClusterSource::from_context(&context),
-                                            cx,
-                                        );
-                                    }
-                                    None => this.toast(
-                                        format!("context {name} is no longer available"),
-                                        2,
-                                        cx,
-                                    ),
-                                }
-                            }
-                            MenuAction::Namespace(ns) => {
-                                this.workspace.namespace = ns.clone();
+                            // Switching the cluster of a live workspace retires
+                            // fibres and drops their views, including this menu.
+                            // Release builds die on that when it happens inside
+                            // the click, so it runs after the frame.
+                            source @ (MenuAction::Demo | MenuAction::Context(_)) => {
+                                let weak = cx.entity().downgrade();
+                                cx.defer(move |cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.connect_from_menu(source, cx);
+                                    });
+                                });
                             }
                         }
-                        cx.notify();
                     }))
                     .child(
                         div()
@@ -1893,6 +1901,56 @@ impl Cairn {
                         )
                     })
             }))
+    }
+
+    /// Apply the two menu actions that change which cluster is connected.
+    ///
+    /// Kept out of the row's handler because they replace the mounted
+    /// workspace: every pane is retired, including the menu that dispatched the
+    /// click. Doing that inside the dispatch crashed release builds (a silent
+    /// access violation, no panic, no log line), so it runs after the frame.
+    fn connect_from_menu(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        match action {
+            MenuAction::Demo => self.connect(cairn_kube::ClusterSource::Demo, cx),
+            MenuAction::Context(name) => {
+                let found = cairn_kube::kubeconfig::discover()
+                    .into_iter()
+                    .find(|candidate| candidate.name == name);
+                match found {
+                    Some(context) => {
+                        self.toast(format!("connecting to {name}\u{2026}"), 1, cx);
+                        self.connect(cairn_kube::ClusterSource::from_context(&context), cx);
+                    }
+                    None => self.toast(
+                        format!("context {name} is no longer available"),
+                        2,
+                        cx,
+                    ),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Open a session from the `+` menu, by context name.
+    fn open_session_by_name(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = if name.eq_ignore_ascii_case("demo") {
+            Some(cairn_kube::ClusterSource::Demo)
+        } else {
+            cairn_kube::kubeconfig::discover()
+                .into_iter()
+                .find(|candidate| candidate.name == name)
+                .map(|context| cairn_kube::ClusterSource::from_context(&context))
+        };
+        match source {
+            Some(source) => self.open_session(source, window, cx),
+            None => self.toast(format!("context {name} is no longer available"), 2, cx),
+        }
     }
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
