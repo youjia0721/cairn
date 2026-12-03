@@ -370,6 +370,16 @@ impl Render for SettingsView {
                 }),
             );
 
+        // Which build is running, and from where. A bug report that cannot say
+        // this costs a round trip: "it still crashes" and "you are running last
+        // week's binary" look identical from the outside.
+        let version_line = format!(
+            "{} · {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::current_exe()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "unknown executable".into())
+        );
         let about = div()
             .flex()
             .flex_col()
@@ -380,6 +390,13 @@ impl Render for SettingsView {
                     .text_size(px(11.0))
                     .text_color(p.text_muted)
                     .child("Cairn — a Kubernetes IDE built on GPUI and on the context paradigm."),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .font_family(cairn_ui::theme::FONT_MONO)
+                    .text_color(p.text_muted)
+                    .child(version_line),
             )
             .child(
                 div()

@@ -6,7 +6,7 @@
 ; extensions/ relative to its own directory, so those names are not cosmetic.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.4-beta.2"
+  #define AppVersion "0.1.4-beta.3"
 #endif
 
 ; Windows version resources are four numbers; a pre-release suffix is not one.
