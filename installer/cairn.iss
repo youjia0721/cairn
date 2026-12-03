@@ -6,7 +6,13 @@
 ; extensions/ relative to its own directory, so those names are not cosmetic.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.3"
+  #define AppVersion "0.1.4-beta.1"
+#endif
+
+; Windows version resources are four numbers; a pre-release suffix is not one.
+; Pass /DAppVersionNumeric when building a pre-release.
+#ifndef AppVersionNumeric
+  #define AppVersionNumeric "0.1.4"
 #endif
 
 #define AppName "Cairn"
@@ -39,7 +45,7 @@ MinVersion=10.0
 PrivilegesRequired=lowest
 UninstallDisplayIcon={app}\Cairn.exe
 UninstallDisplayName={#AppName} {#AppVersion}
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#AppVersionNumeric}.0
 VersionInfoProductName={#AppName}
 VersionInfoCompany=Cairn contributors
 VersionInfoDescription=Cairn installer
