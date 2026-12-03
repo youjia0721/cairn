@@ -200,6 +200,15 @@ fn the_example_component_reads_a_declared_key_and_is_denied_an_undeclared_one() 
         logs.iter().any(|(_, line)| line.contains("unloading")),
         "cairn_on_unload runs before the instance is dropped: {logs:?}"
     );
+    // The example reads a binding from `cairn_on_unload` on purpose. Bindings
+    // are withdrawn by then, so the import must refuse — and the instance must
+    // still exist, because the read happens in freedom, not in a freed frame.
+    assert!(
+        !logs
+            .iter()
+            .any(|(_, line)| line.contains("teardown read returned")),
+        "a guest must not read bindings while unloading: {logs:?}"
+    );
 
     // Every activation is a fresh instance; a second load gets a fresh handle
     // and starts from an empty heap.

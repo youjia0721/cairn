@@ -67,7 +67,62 @@ impl std::error::Error for ExtError {}
 pub struct HostApi {
     declared: BTreeMap<String, KeySpec>,
     resolved: BTreeMap<String, ExtValue>,
-    logs: Mutex<Vec<(u8, String)>>,
+    /// Shared with every [`HostSnapshot`] taken from this API, so a guest that
+    /// logs while unloading still lands in the same buffer.
+    logs: Arc<Mutex<Vec<(u8, String)>>>,
+}
+
+/// A copy of what a guest may read, owned by the activation rather than
+/// borrowed from the `on_load` stack frame.
+///
+/// The WASM loader used to hand the guest a raw pointer to the API for the whole
+/// life of the instance. `on_load` returns, the API is dropped, and a component
+/// that read a binding from `cairn_on_unload` dereferenced freed memory — an
+/// access violation that only appeared in release builds, only when a cluster
+/// was switched, and looked like the window vanishing. This type removes the
+/// lifetime assumption: the data is owned, so it is valid for as long as the
+/// instance exists.
+/// Where a guest's log lines go. Shared between the API and every snapshot
+/// taken from it, so teardown messages are not lost.
+pub type LogSink = Arc<Mutex<Vec<(u8, String)>>>;
+
+#[derive(Clone)]
+pub struct HostSnapshot {
+    declared: BTreeMap<String, KeySpec>,
+    resolved: BTreeMap<String, ExtValue>,
+    logs: Arc<Mutex<Vec<(u8, String)>>>,
+}
+
+impl HostSnapshot {
+    pub fn get(&self, key: &str) -> Result<ExtValue, ExtError> {
+        let spec = self
+            .declared
+            .get(key)
+            .ok_or_else(|| ExtError::Denied(key.to_string()))?;
+        let value = self
+            .resolved
+            .get(key)
+            .cloned()
+            .ok_or_else(|| ExtError::Missing(key.to_string()))?;
+        if value.schema != spec.schema {
+            return Err(ExtError::SchemaMismatch {
+                key: key.to_string(),
+                expected: spec.schema.clone(),
+                found: value.schema,
+            });
+        }
+        Ok(value)
+    }
+
+    pub fn log(&self, level: u8, message: impl Into<String>) {
+        self.logs.lock().push((level, message.into()));
+    }
+
+    /// The buffer this snapshot logs into. Kept separately so a guest can still
+    /// be heard while unloading, when the bindings are already withdrawn.
+    pub fn sink(&self) -> LogSink {
+        self.logs.clone()
+    }
 }
 
 impl HostApi {
@@ -78,7 +133,7 @@ impl HostApi {
         HostApi {
             declared,
             resolved,
-            logs: Mutex::new(Vec::new()),
+            logs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -110,6 +165,16 @@ impl HostApi {
 
     pub fn logs(&self) -> Vec<(u8, String)> {
         self.logs.lock().clone()
+    }
+
+    /// Everything a guest may read, owned by the caller. See [`HostSnapshot`]
+    /// for why this is not a reference.
+    pub fn snapshot(&self) -> HostSnapshot {
+        HostSnapshot {
+            declared: self.declared.clone(),
+            resolved: self.resolved.clone(),
+            logs: self.logs.clone(),
+        }
     }
 }
 

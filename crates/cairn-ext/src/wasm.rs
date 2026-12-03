@@ -66,7 +66,10 @@ use crate::abi::{
     ABI_VERSION, EXT_ERR_BUFFER_TOO_SMALL, EXT_ERR_DENIED, EXT_ERR_FAILED, EXT_ERR_MISSING,
     EXT_ERR_SCHEMA,
 };
-use crate::host::{ExtError, Extension, ExtensionHandle, ExtensionRef, HostApi, LoadOutcome, Provided};
+use crate::host::{
+    ExtError, Extension, ExtensionHandle, ExtensionRef, HostApi, HostSnapshot, LoadOutcome,
+    LogSink, Provided,
+};
 use crate::manifest::ExtensionManifest;
 use crate::trust::{TrustPolicy, TrustVerdict};
 use crate::value::ExtValue;
@@ -99,18 +102,18 @@ struct ProvidedJson {
     payload: serde_json::Value,
 }
 
-/// Store data. `host` is only dereferenced from inside the `on_load` call that
-/// created the store, which is the same lifetime rule the native vtable has.
+/// Store data.
+///
+/// `host` is an owned snapshot, not a pointer into the `on_load` frame. The
+/// difference matters: a guest may call back into the host from
+/// `cairn_on_unload`, and a borrowed pointer was dead by then. `log` stays
+/// available during teardown so a component can still say what it is doing.
 struct GuestCtx {
-    host: *const HostApi,
+    host: Option<HostSnapshot>,
+    log: LogSink,
     memory: Option<Memory>,
     limits: StoreLimits,
 }
-
-/// SAFETY: the raw pointer is only read while the `Store` that owns this value
-/// is alive, and that is always inside one `on_load` call on the calling
-/// thread. The `Store` itself never leaves the mutex-guarded activation list.
-unsafe impl Send for GuestCtx {}
 
 struct Activation {
     store: Store<GuestCtx>,
@@ -213,10 +216,13 @@ impl WasmExtension {
             .memory_size(MAX_GUEST_MEMORY)
             .instances(1)
             .build();
+        let snapshot = host.snapshot();
+        let log = snapshot.sink();
         let mut store = Store::new(
             &self.engine,
             GuestCtx {
-                host: host as *const HostApi,
+                host: Some(snapshot),
+                log,
                 memory: None,
                 limits,
             },
@@ -524,6 +530,13 @@ impl Extension for WasmExtension {
         let Some(mut activation) = activation else {
             return;
         };
+        // The host API belongs to the `on_load` call that created this store;
+        // by now that call is long gone. Handing the guest a dangling pointer
+        // and hoping its teardown does not use it is not a plan: a guest that
+        // calls `cairn.host_get` while unloading reads freed memory. Null it,
+        // and let the imports report a missing host.
+        // Bindings are withdrawn before teardown; the log sink stays.
+        activation.store.data_mut().host = None;
         // Best effort: a component that traps here is already gone, and its
         // memory is dropped on the next line either way.
         if let Ok(teardown) = activation
@@ -569,7 +582,11 @@ fn guest_get(caller: &mut Caller<'_, GuestCtx>, key_ptr: i32, key_len: i32, out_
     let Some(key) = read_string(caller, memory, key_ptr, key_len) else {
         return EXT_ERR_FAILED;
     };
-    let host = unsafe { &*caller.data().host };
+    // Unavailable while unloading: the activation owns a snapshot, and the
+    // bindings are withdrawn before `cairn_on_unload` runs.
+    let Some(host) = caller.data().host.as_ref() else {
+        return EXT_ERR_MISSING;
+    };
     let value = match host.get(&key) {
         Ok(value) => value,
         Err(ExtError::Denied(_)) => return EXT_ERR_DENIED,
@@ -605,8 +622,11 @@ fn guest_log(caller: &mut Caller<'_, GuestCtx>, level: i32, ptr: i32, len: i32) 
         return;
     }
     if let Ok(message) = String::from_utf8(buffer) {
-        let host = unsafe { &*caller.data().host };
-        host.log(level.clamp(0, 255) as u8, message);
+        let level = level.clamp(0, 255) as u8;
+        match caller.data().host.as_ref() {
+            Some(host) => host.log(level, message),
+            None => caller.data().log.lock().push((level, message)),
+        }
     }
 }
 

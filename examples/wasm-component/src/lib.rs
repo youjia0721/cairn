@@ -38,6 +38,8 @@ const DECLARED_KEY: &str = "cairn.host/cluster-snapshot@1";
 const UNDECLARED_KEY: &str = "cairn.host/secret@1";
 
 const EXT_ERR_BUFFER_TOO_SMALL: i32 = -6;
+/// No host is attached: what an import returns during teardown.
+const EXT_ERR_MISSING: i32 = -3;
 
 #[link(wasm_import_module = "cairn")]
 unsafe extern "C" {
@@ -141,4 +143,14 @@ pub extern "C" fn cairn_on_load(
 #[unsafe(no_mangle)]
 pub extern "C" fn cairn_on_unload(_handle: i32) {
     log("acme.wasm-hello: unloading");
+    // The host API belongs to the `cairn_on_load` call that created this
+    // instance, so by teardown there is nothing to read. The import must refuse
+    // instead of dereferencing what used to be there — this call is here to
+    // keep that promise honest, and a build that hands back a stale pointer
+    // fails the loader's round-trip test instead of crashing a user's window on
+    // the next cluster switch.
+    let (status, _) = read_key("cairn.host/cluster-snapshot@1");
+    if status != EXT_ERR_MISSING {
+        log("acme.wasm-hello: teardown read returned something other than MISSING");
+    }
 }
