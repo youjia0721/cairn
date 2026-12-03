@@ -193,7 +193,13 @@ impl Cairn {
         // kubectl, any other value names a context. Without it the kubeconfig's
         // current context is used, and with no context at all the app starts
         // disconnected — a normal build must never open on simulated objects.
-        let contexts = cairn_kube::kubeconfig::discover();
+        let discovery = cairn_kube::kubeconfig::discover_report();
+        for error in &discovery.errors {
+            // The settings page shows these too, but a startup log is what makes
+            // "no cluster" diagnosable from a user's `startup.log` alone.
+            eprintln!("cairn: kubeconfig: {error}");
+        }
+        let contexts = discovery.contexts;
         let requested = std::env::var("CAIRN_CONNECT").ok();
         let explicit = requested
             .as_deref()

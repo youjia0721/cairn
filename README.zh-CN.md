@@ -172,7 +172,9 @@ Cairn.exe --diagnose
   一路显示到状态栏、集群胶囊和设置页；
 - 连接不再阻塞窗口：凭据解析、discovery 与首次快照都在工作线程上，数据到达前面板显示
   「连接中」；被拒绝的请求会写明用的是哪种凭据——`credentials: bearer token · the
-  kubeconfig token may have expired`——而不是一个孤零零的 `401`。
+  kubeconfig token may have expired`——而不是一个孤零零的 `401`；
+- 读不全的 kubeconfig 仍会列出它的 context：能解析的部分保留，设置页给出文件名与**具体
+  哪个字段**失败——因为「检测到 0 个 context」和「这台机器没有 kubeconfig」看起来一样。
 
 在顶栏点开**集群胶囊** → 直接选一个 context 即可连接；或 Settings → Cluster → **Connect**。
 启动时默认连接 kubeconfig 的 `current-context`（与 `kubectl` 一致）。机器上完全没有

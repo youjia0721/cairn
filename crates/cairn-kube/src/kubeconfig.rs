@@ -44,7 +44,7 @@ pub struct ClusterEntry {
     pub certificate_authority: Option<String>,
     #[serde(rename = "certificate-authority-data", default)]
     pub certificate_authority_data: Option<String>,
-    #[serde(rename = "insecure-skip-tls-verify", default)]
+    #[serde(rename = "insecure-skip-tls-verify", default, deserialize_with = "lenient_bool")]
     pub insecure_skip_tls_verify: bool,
 }
 
@@ -68,13 +68,13 @@ pub struct UserEntry {
     pub client_key: Option<String>,
     #[serde(rename = "client-key-data", default)]
     pub client_key_data: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub token: Option<String>,
     #[serde(rename = "tokenFile", default)]
     pub token_file: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub username: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub password: Option<String>,
     /// A command the cluster's vendor ships: `aws`, `gke-gcloud-auth-plugin`,
     /// `kubelogin`, `oidc-login`, … It prints an `ExecCredential`.
@@ -87,36 +87,94 @@ pub struct UserEntry {
     pub auth_provider: Option<AuthProviderEntry>,
 }
 
+/// Read a field that is allowed to be `null`.
+///
+/// `#[serde(default)]` covers a *missing* key; an explicit `null` still fails a
+/// `Vec` or a map. `kubelogin` and `aws eks update-kubeconfig` both write
+/// `env: null` and `args: null` into real kubeconfigs, so "missing" and "null"
+/// have to behave the same or an otherwise valid file is rejected whole.
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Accept a string where a string is expected, and a number as its text. Any
+/// other type is dropped rather than failing the file: a credential that cannot
+/// be read should cost that credential, not every context in the kubeconfig.
+fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<serde_yaml::Value>::deserialize(deserializer)? {
+        Some(serde_yaml::Value::String(text)) => Some(text),
+        Some(serde_yaml::Value::Number(number)) => Some(number.to_string()),
+        Some(serde_yaml::Value::Bool(flag)) => Some(flag.to_string()),
+        _ => None,
+    })
+}
+
+/// Accept `true` as well as `"true"`. Hand-written and tool-generated
+/// kubeconfigs both appear in the wild with the quoted form.
+fn lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<serde_yaml::Value>::deserialize(deserializer)? {
+        Some(serde_yaml::Value::Bool(flag)) => flag,
+        Some(serde_yaml::Value::String(text)) => text.eq_ignore_ascii_case("true"),
+        _ => false,
+    })
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ExecConfig {
-    #[serde(default)]
-    pub command: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub command: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub env: Vec<ExecEnv>,
-    #[serde(rename = "apiVersion", default)]
+    #[serde(rename = "apiVersion", default, deserialize_with = "lenient_string")]
     pub api_version: Option<String>,
-    #[serde(rename = "interactiveMode", default)]
+    #[serde(rename = "interactiveMode", default, deserialize_with = "lenient_string")]
     pub interactive_mode: Option<String>,
-    #[serde(rename = "provideClusterInfo", default)]
+    #[serde(rename = "provideClusterInfo", default, deserialize_with = "lenient_bool")]
     pub provide_cluster_info: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ExecEnv {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub value: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub value: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct AuthProviderEntry {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub config: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub config: BTreeMap<String, serde_yaml::Value>,
+}
+
+impl AuthProviderEntry {
+    /// The token this block stored, as text. OIDC keeps `id-token`; the legacy
+    /// GCP and Azure blocks keep `access-token`.
+    fn token(&self) -> Option<String> {
+        self.config
+            .get("id-token")
+            .or_else(|| self.config.get("access-token"))
+            .and_then(|value| match value {
+                serde_yaml::Value::String(text) if !text.trim().is_empty() => {
+                    Some(text.trim().to_string())
+                }
+                _ => None,
+            })
+    }
 }
 
 /// Everything needed to run an exec credential plugin, flattened at parse time
@@ -280,61 +338,131 @@ pub fn parse(text: &str) -> Result<Vec<KubeContext>, String> {
 
 /// Parse a kubeconfig whose relative paths are relative to `base_dir`.
 pub fn parse_in(text: &str, base_dir: &Path) -> Result<Vec<KubeContext>, String> {
-    let config: KubeConfig = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for ctx in &config.contexts {
-        let Some(entry) = ctx.context.as_ref() else {
-            continue;
-        };
-        let cluster = config
-            .clusters
-            .iter()
-            .find(|c| c.name == entry.cluster)
-            .and_then(|c| c.cluster.as_ref());
-        let user = config
-            .users
-            .iter()
-            .find(|u| u.name == entry.user)
-            .and_then(|u| u.user.as_ref());
-        let server = cluster.map(|c| c.server.clone()).unwrap_or_default();
-        out.push(KubeContext {
-            name: ctx.name.clone(),
-            cluster: entry.cluster.clone(),
-            exec: user
-                .and_then(|u| u.exec.as_ref())
-                .map(|exec| exec_spec(exec, cluster, &server)),
-            auth_provider: user.and_then(|u| u.auth_provider.as_ref()).map(|provider| {
-                let token = provider
-                    .config
-                    .get("id-token")
-                    .or_else(|| provider.config.get("access-token"))
-                    .cloned();
-                (provider.name.clone(), token)
-            }),
-            username: user.and_then(|u| u.username.clone()).filter(|u| !u.is_empty()),
-            password: user.and_then(|u| u.password.clone()),
-            server,
-            user: entry.user.clone(),
-            namespace: entry.namespace.clone().unwrap_or_else(|| "default".into()),
-            token: user.and_then(|u| u.token.clone()).or_else(|| {
-                user.and_then(|u| u.token_file.as_ref())
-                    .map(|p| resolve(base_dir, p))
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .map(|s| s.trim().to_string())
-            }),
-            ca_path: cluster.and_then(|c| c.certificate_authority.clone()).map(|p| resolve(base_dir, &p)),
-            ca_data: cluster.and_then(|c| c.certificate_authority_data.clone()),
-            cert_path: user
-                .and_then(|u| u.client_certificate.clone())
-                .map(|p| resolve(base_dir, &p)),
-            cert_data: user.and_then(|u| u.client_certificate_data.clone()),
-            key_path: user.and_then(|u| u.client_key.clone()).map(|p| resolve(base_dir, &p)),
-            key_data: user.and_then(|u| u.client_key_data.clone()),
-            insecure: cluster.map(|c| c.insecure_skip_tls_verify).unwrap_or(false),
-            base_dir: base_dir.to_path_buf(),
-        });
+    let (contexts, error) = parse_report(text, base_dir);
+    match error {
+        // An error only counts as a failure when it left nothing to show.
+        Some(error) if contexts.is_empty() => Err(error),
+        _ => Ok(contexts),
     }
-    Ok(out)
+}
+
+/// Parse a kubeconfig, degrading instead of disappearing.
+///
+/// Returns the contexts that could be read and, when the file was not fully
+/// understood, why. A credential block is the most likely thing to be shaped
+/// differently than expected (a vendor CLI emits `env: null`, an old tool writes
+/// `"true"`), and losing the file over it hides *every* context — which reads on
+/// screen as "0 kubeconfig contexts detected on this machine", i.e. exactly like
+/// having no kubeconfig. So: read what can be read, say what could not, and let
+/// the operator see a context that fails to authenticate rather than no context
+/// at all.
+pub fn parse_report(text: &str, base_dir: &Path) -> (Vec<KubeContext>, Option<String>) {
+    match serde_yaml::from_str::<KubeConfig>(text) {
+        Ok(config) => {
+            let contexts = config
+                .contexts
+                .iter()
+                .filter_map(|ctx| {
+                    let entry = ctx.context.as_ref()?;
+                    let cluster = find_cluster(&config.clusters, &entry.cluster);
+                    let user = config
+                        .users
+                        .iter()
+                        .find(|u| u.name == entry.user)
+                        .and_then(|u| u.user.as_ref());
+                    Some(flatten(ctx.name.clone(), entry, cluster, user, base_dir))
+                })
+                .collect();
+            (contexts, None)
+        }
+        Err(error) => {
+            // Second attempt with only the parts every kubeconfig must have:
+            // clusters and contexts, no users. If that works, the operator gets
+            // a context list and an honest note that its credentials were not
+            // understood.
+            let skeleton: Skeleton = match serde_yaml::from_str(text) {
+                Ok(skeleton) => skeleton,
+                Err(_) => return (Vec::new(), Some(error.to_string())),
+            };
+            let contexts = skeleton
+                .contexts
+                .iter()
+                .filter_map(|ctx| {
+                    let entry = ctx.context.as_ref()?;
+                    let cluster = find_cluster(&skeleton.clusters, &entry.cluster);
+                    Some(flatten(ctx.name.clone(), entry, cluster, None, base_dir))
+                })
+                .collect();
+            (
+                contexts,
+                Some(format!(
+                    "{error} — partial read: clusters and contexts were kept, credentials were not \
+                     understood"
+                )),
+            )
+        }
+    }
+}
+
+fn find_cluster<'a>(clusters: &'a [Named<ClusterEntry>], name: &str) -> Option<&'a ClusterEntry> {
+    clusters
+        .iter()
+        .find(|candidate| candidate.name == name)
+        .and_then(|candidate| candidate.cluster.as_ref())
+}
+
+/// `parse_report`'s fallback shape: no `users` at all, so a damaged credential
+/// block cannot take the context list with it.
+#[derive(Debug, Default, Deserialize)]
+struct Skeleton {
+    #[serde(default)]
+    clusters: Vec<Named<ClusterEntry>>,
+    #[serde(default)]
+    contexts: Vec<Named<ContextEntry>>,
+}
+
+fn flatten(
+    name: String,
+    entry: &ContextEntry,
+    cluster: Option<&ClusterEntry>,
+    user: Option<&UserEntry>,
+    base_dir: &Path,
+) -> KubeContext {
+    let server = cluster.map(|c| c.server.clone()).unwrap_or_default();
+    KubeContext {
+        name,
+        cluster: entry.cluster.clone(),
+        exec: user
+            .and_then(|u| u.exec.as_ref())
+            .map(|exec| exec_spec(exec, cluster, &server)),
+        auth_provider: user.and_then(|u| u.auth_provider.as_ref()).map(|provider| {
+            (
+                provider.name.clone().unwrap_or_else(|| "auth-provider".into()),
+                provider.token(),
+            )
+        }),
+        username: user.and_then(|u| u.username.clone()).filter(|u| !u.is_empty()),
+        password: user.and_then(|u| u.password.clone()),
+        server,
+        user: entry.user.clone(),
+        namespace: entry.namespace.clone().unwrap_or_else(|| "default".into()),
+        token: user.and_then(|u| u.token.clone()).or_else(|| {
+            user.and_then(|u| u.token_file.as_ref())
+                .map(|p| resolve(base_dir, p))
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim().to_string())
+        }),
+        ca_path: cluster.and_then(|c| c.certificate_authority.clone()).map(|p| resolve(base_dir, &p)),
+        ca_data: cluster.and_then(|c| c.certificate_authority_data.clone()),
+        cert_path: user
+            .and_then(|u| u.client_certificate.clone())
+            .map(|p| resolve(base_dir, &p)),
+        cert_data: user.and_then(|u| u.client_certificate_data.clone()),
+        key_path: user.and_then(|u| u.client_key.clone()).map(|p| resolve(base_dir, &p)),
+        key_data: user.and_then(|u| u.client_key_data.clone()),
+        insecure: cluster.map(|c| c.insecure_skip_tls_verify).unwrap_or(false),
+        base_dir: base_dir.to_path_buf(),
+    }
 }
 
 /// Resolve a path the way `kubectl` does: relative entries are relative to the
@@ -389,13 +517,20 @@ fn exec_spec(
         None
     };
     ExecSpec {
-        command: exec.command.clone(),
+        command: exec.command.clone().unwrap_or_default(),
         args: exec.args.clone(),
         env: exec
             .env
             .iter()
-            .filter(|env| !env.name.is_empty())
-            .map(|env| (env.name.clone(), env.value.clone()))
+            .filter_map(|env| {
+                // A half-written env entry is not a reason to drop the whole
+                // plugin; it is one variable the plugin will not see.
+                let name = env.name.clone()?;
+                if name.is_empty() {
+                    return None;
+                }
+                Some((name, env.value.clone().unwrap_or_default()))
+            })
             .collect(),
         api_version,
         interactive_mode,
@@ -407,6 +542,12 @@ fn exec_spec(
 /// `kubectl` uses this when no context is given; Cairn uses it for
 /// `CAIRN_CONNECT=auto`.
 pub fn current_context_name() -> Option<String> {
+    #[derive(Deserialize)]
+    struct Current {
+        #[serde(rename = "current-context", default)]
+        current_context: Option<String>,
+    }
+
     for path in candidates() {
         if !path.exists() {
             continue;
@@ -414,7 +555,10 @@ pub fn current_context_name() -> Option<String> {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(config) = serde_yaml::from_str::<KubeConfig>(&text) else {
+        // A dedicated shape, not `KubeConfig`: serde skips unknown fields
+        // without type-checking them, so a credential block this build does not
+        // understand cannot cost the operator their default context.
+        let Ok(config) = serde_yaml::from_str::<Current>(&text) else {
             continue;
         };
         if let Some(name) = config.current_context {
@@ -428,15 +572,39 @@ pub fn current_context_name() -> Option<String> {
 
 /// Every context discoverable on this machine.
 pub fn discover() -> Vec<KubeContext> {
-    let mut all = Vec::new();
+    discover_report().contexts
+}
+
+/// What discovery found, and what it could not read.
+///
+/// The errors are not incidental: a kubeconfig that fails to parse used to make
+/// the whole machine look like it had no kubeconfig, and the settings page said
+/// "0 contexts detected" with no hint that anything had gone wrong. A file that
+/// could not be fully read now says so, next to the contexts that survived.
+#[derive(Clone, Debug, Default)]
+pub struct Discovery {
+    pub contexts: Vec<KubeContext>,
+    pub errors: Vec<String>,
+}
+
+pub fn discover_report() -> Discovery {
+    let mut discovery = Discovery::default();
     for path in candidates() {
-        if path.exists() {
-            if let Ok(mut found) = load(&path) {
-                all.append(&mut found);
-            }
+        if !path.exists() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            discovery.errors.push(format!("{}: cannot be read", path.display()));
+            continue;
+        };
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let (mut contexts, error) = parse_report(&text, dir);
+        discovery.contexts.append(&mut contexts);
+        if let Some(error) = error {
+            discovery.errors.push(format!("{}: {error}", path.display()));
         }
     }
-    all
+    discovery
 }
 
 #[cfg(test)]
@@ -541,6 +709,120 @@ users:
             contexts[0].exec.as_ref().unwrap().interactive_mode,
             "IfAvailable"
         );
+    }
+
+    /// `kubelogin` and `aws eks update-kubeconfig` between them emit `env: null`
+    /// and `args: null`. `#[serde(default)]` covers a missing key, not an
+    /// explicit null, so a strict reading of this block fails the whole file —
+    /// and a file that fails to parse is reported to the operator as "0
+    /// kubeconfig contexts detected", which is indistinguishable from having no
+    /// kubeconfig at all.
+    #[test]
+    fn null_credential_fields_do_not_hide_the_context() {
+        let text = r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: aks
+  cluster:
+    server: https://aks.example.com:443
+contexts:
+- name: aks
+  context:
+    cluster: aks
+    user: clusterUser_aks
+users:
+- name: clusterUser_aks
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      args: null
+      command: kubelogin
+      env: null
+      installHint: Install kubelogin
+      interactiveMode: IfAvailable
+      provideClusterInfo: false
+"#;
+        let contexts = parse(text).expect("the file must still parse");
+        assert_eq!(contexts.len(), 1);
+        let exec = contexts[0].exec.as_ref().expect("exec block");
+        assert_eq!(exec.command, "kubelogin");
+        assert!(exec.args.is_empty());
+        assert!(exec.env.is_empty());
+    }
+
+    #[test]
+    fn a_quoted_boolean_is_read_rather_than_rejected() {
+        let text = r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: https://127.0.0.1:6443
+    insecure-skip-tls-verify: "true"
+contexts:
+- name: c
+  context: {cluster: c, user: u}
+users:
+- name: u
+  user: {token: t}
+"#;
+        let contexts = parse(text).expect("the file must still parse");
+        assert!(contexts[0].insecure);
+    }
+
+    #[test]
+    fn a_numeric_token_is_read_as_text() {
+        let text = r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: "https://127.0.0.1:6443"}
+contexts:
+- name: c
+  context: {cluster: c, user: u}
+users:
+- name: u
+  user: {token: 12345}
+"#;
+        let contexts = parse(text).expect("the file must still parse");
+        assert_eq!(contexts[0].token.as_deref(), Some("12345"));
+    }
+
+    /// When a credential block is shaped in a way this build cannot read, the
+    /// contexts still have to be visible, and the reason has to be something the
+    /// operator can read. A YAML syntax error is beyond saving; a type this
+    /// struct does not expect is not, and that is the realistic failure — the
+    /// file was written by a tool that emits a field differently.
+    #[test]
+    fn an_unreadable_credential_block_still_lists_its_contexts() {
+        let text = r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: prod
+  cluster:
+    server: https://prod.example.com:6443
+contexts:
+- name: prod
+  context: {cluster: prod, user: admin}
+users:
+- name: admin
+  user:
+    exec:
+      command: aws
+      args: 5
+"#;
+        let (contexts, error) = parse_report(text, Path::new("."));
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].server, "https://prod.example.com:6443");
+        // No credentials were understood, and the message says so rather than
+        // pretending the file was fine.
+        assert_eq!(contexts[0].credential_kind(), CredentialKind::None);
+        let error = error.expect("an error");
+        assert!(error.contains("partial read"), "{error}");
     }
 
     #[test]

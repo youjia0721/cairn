@@ -15,6 +15,10 @@ pub struct SettingsView {
     #[allow(dead_code)]
     core: CoreContext,
     contexts: Vec<cairn_kube::kubeconfig::KubeContext>,
+    /// Kubeconfig files that could not be read completely. Without these the
+    /// page says "0 contexts detected" and looks like the machine has no
+    /// kubeconfig at all.
+    errors: Vec<String>,
 }
 
 impl SettingsView {
@@ -23,10 +27,12 @@ impl SettingsView {
         core: CoreContext,
         _cx: &mut gpui_kit::Context<Self>,
     ) -> SettingsView {
+        let discovery = cairn_kube::kubeconfig::discover_report();
         SettingsView {
             workbench,
             core,
-            contexts: cairn_kube::kubeconfig::discover(),
+            contexts: discovery.contexts,
+            errors: discovery.errors,
         }
     }
 }
@@ -233,6 +239,15 @@ impl Render for SettingsView {
                                 self.contexts.len()
                             )),
                     )
+                    // A file that failed to read is the difference between "this
+                    // machine has no kubeconfig" and "this machine has one Cairn
+                    // could not use", and those need different next steps.
+                    .children(self.errors.iter().map(|error| {
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.danger)
+                            .child(error.clone())
+                    }))
                     .children(self.contexts.iter().take(6).map(|context| {
                         let weak = weak_cluster.clone();
                         let name = context.name.clone();

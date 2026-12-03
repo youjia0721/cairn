@@ -211,6 +211,9 @@ whose fiber count is live — you can watch every panel be a fiber.
   snapshot run on a worker, and the pane says *connecting* until data arrives. A refused
   request names the credential that was sent — `credentials: bearer token · the kubeconfig
   token may have expired` — instead of a bare `401`.
+- a kubeconfig it cannot read completely still lists its contexts: the parts that parse are
+  kept, and Settings shows the file and the exact field that failed, because "0 contexts
+  detected" is indistinguishable from having no kubeconfig at all.
 
 Click the **cluster chip** in the top bar and pick a context, or use Settings → Cluster →
 **Connect**. At startup Cairn uses the kubeconfig's `current-context`, like `kubectl`.
