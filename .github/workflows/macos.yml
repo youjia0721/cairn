@@ -14,7 +14,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    # macos-15 is the arm64 image on GitHub-hosted runners; the macos-14 label
+    # resolves to an arm64 configuration this account cannot use.
+    runs-on: macos-15
     timeout-minutes: 60
     # rust-toolchain.toml pins the Windows host; here the runner's own stable is
     # what should be used.
