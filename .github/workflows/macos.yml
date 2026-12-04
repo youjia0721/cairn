@@ -110,7 +110,9 @@ jobs:
           test -f "$APP/Contents/Resources/Cairn.icns"
           codesign -dv "$APP" 2>&1 | head -6
           du -sh "$APP"
-          shasum -a 256 dist/macos/*.zip | tee dist/macos/SHA256SUMS-macos.txt
+          # Written from inside the output directory so the checksum names the
+          # file the user downloaded, not the build path.
+          (cd dist/macos && shasum -a 256 Cairn-*-macos-arm64.zip | tee SHA256SUMS-macos.txt)
 
       - uses: actions/upload-artifact@v4
         with:
