@@ -99,6 +99,53 @@ impl BridgeEvent {
     }
 }
 
+/// YAML accepts JSON string literals, which is the simplest way to quote a URL
+/// or model id that may contain `:` or `#`.
+fn yaml_quote(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// The overlay that defines `cairn-gateway` for the selected protocol.
+///
+/// `deepseek-official` is built in and reads `DEEPSEEK_BASE_URL`; the other
+/// protocols need a provider entry from `@deepseek-ai/dsh-llm-pi-ai`. The file
+/// is rewritten on every start so a reconfigure cannot leave a stale endpoint.
+fn provider_patch_text(config: &AiConfig) -> String {
+    let model = yaml_quote(&config.model);
+    format!(
+        "- id: llm-pi-ai\n\
+         \x20 config:\n\
+         \x20   providers:\n\
+         \x20     cairn-gateway:\n\
+         \x20       displayName: \"Cairn gateway\"\n\
+         \x20       api: {}\n\
+         \x20       baseURL: {}\n\
+         \x20       apiKeyEnv: DEEPSEEK_API_KEY\n\
+         \x20       models:\n\
+         \x20         - id: {}\n\
+         \x20           name: {}\n\
+         \x20           contextWindow: {}\n\
+         \x20           maxTokens: {}\n",
+        config.protocol.api(),
+        yaml_quote(&config.base_url),
+        model,
+        model,
+        config.context_window,
+        config.max_output_tokens,
+    )
+}
+
+fn provider_patch(config: &AiConfig) -> Option<std::path::PathBuf> {
+    if !config.needs_provider_patch() {
+        return None;
+    }
+    let dir = runtime::ai_root();
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("provider.yaml");
+    std::fs::write(&path, provider_patch_text(config)).ok()?;
+    Some(path)
+}
+
 pub(crate) struct Bridge {
     child: Child,
     stdin: ChildStdin,
@@ -129,6 +176,7 @@ impl Bridge {
             std::fs::create_dir_all(path)
                 .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
         }
+        let patch = provider_patch(config);
 
         let mut command = Command::new(program);
         command
@@ -222,9 +270,13 @@ impl Bridge {
             .send(&json!({
                 "op": "configure",
                 "api_key": api_key,
+                "protocol": config.protocol.id(),
                 "base_url": config.base_url,
                 "model": config.model,
                 "provider": config.provider,
+                "context_window": config.context_window,
+                "max_output_tokens": config.max_output_tokens,
+                "patch": patch.as_ref().map(|path| path.display().to_string()),
                 "session_id": config.session_id,
             }))
             .map_err(|error| {
@@ -322,6 +374,26 @@ mod tests {
     }
 
     #[test]
+    fn a_non_anthropic_protocol_gets_a_provider_overlay() {
+        let config = AiConfig {
+            protocol: crate::Protocol::OpenAiResponses,
+            base_url: "https://gateway.example/v1".into(),
+            model: "gpt-x".into(),
+            provider: "cairn-gateway".into(),
+            context_window: 128_000,
+            max_output_tokens: 4_096,
+            echo: false,
+            session_id: "test".into(),
+        };
+        assert!(config.needs_provider_patch());
+        let patch = provider_patch_text(&config);
+        assert!(patch.contains("api: openai-responses"));
+        assert!(patch.contains("baseURL: \"https://gateway.example/v1\""));
+        assert!(patch.contains("contextWindow: 128000"));
+        assert!(patch.contains("maxTokens: 4096"));
+    }
+
+    #[test]
     fn echo_sidecar_round_trips_a_prompt() {
         let Some(runtime) = runtime::find_ready() else {
             // The sidecar is optional for the rest of the test suite; this test
@@ -330,9 +402,12 @@ mod tests {
         };
         let python = runtime.python.clone();
         let config = AiConfig {
+            protocol: crate::Protocol::AnthropicMessages,
             base_url: crate::DEFAULT_BASE_URL.into(),
             model: "echo".into(),
             provider: crate::DEFAULT_PROVIDER.into(),
+            context_window: 200_000,
+            max_output_tokens: 8_192,
             echo: true,
             session_id: "test-session".into(),
         };

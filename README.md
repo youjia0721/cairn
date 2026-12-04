@@ -483,14 +483,19 @@ irreversible model requests; the code is an ordinary component, so disabling it 
 - **BYOK**: the key goes into Windows Credential Manager (DPAPI), never into project
   files or logs; it is read once when the managed DSH subprocess starts. `DEEPSEEK_API_KEY`
   is also honoured.
-- **DSH SDK**: the official SDK runs in the managed Python subprocess;
-  `DEEPSEEK_BASE_URL` points it at any OpenAI-compatible endpoint.
+- **Four API protocols**: choose Anthropic Messages, OpenAI Chat Completions, OpenAI
+  Responses or Gemini API. The protocol selects the request suffix and auth header
+  (`x-api-key` at `/v1/messages`, `Authorization: Bearer` at `/v1/responses`, …), so a
+  gateway is configured by selection rather than by guessing which client it wants.
+  Context window and maximum output tokens are configurable per model. The non-secret
+  configuration persists under `%LOCALAPPDATA%\Cairn\ai\config.json`; the key does not.
 - **`@` references**: typing `@` opens a cluster resource picker filtered by
   name/namespace/kind (`@ledger`, `@payments/ledger`); attached resources become chips and
   their YAML (Secrets redacted) travels with the question. With nothing attached, Cairn
   sends a cluster summary, unhealthy pods and Warning events instead.
-- **Token-by-token streaming**: subscribes to `assistant/chunk` `text-delta` events, so the
-  reply appears as it is generated.
+- **Token-by-token streaming**: consumes the runtime's `assistant/attempt` text chunks (and
+  the older `assistant/chunk` shape), so the reply appears as it is generated. A failed turn
+  is reported with its HTTP status and message instead of an empty bubble.
 - **Fenced actions**: the model may only propose `delete` / `restart` / `scale`, rendered
   as action cards. The first click arms, the second executes. Live clusters issue real API
   writes; the simulator only changes memory and says so. The §6.1 boundary is stated as it

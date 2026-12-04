@@ -28,6 +28,7 @@ mod credentials;
 mod runtime;
 mod script;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -54,6 +55,137 @@ pub const MANIFEST_JSON: &str =
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 pub const DEFAULT_MODEL: &str = "deepseek-v4-flash";
 pub const DEFAULT_PROVIDER: &str = "deepseek-official";
+
+/// The wire protocol a gateway speaks.
+///
+/// DSH itself can talk all four through its `llm-pi-ai` provider registry. The
+/// protocol is not cosmetic: it selects the URL suffix and the auth header, so
+/// pointing an Anthropic client at an OpenAI endpoint is exactly the 401 this
+/// menu exists to prevent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Protocol {
+    #[default]
+    AnthropicMessages,
+    OpenAiChat,
+    OpenAiResponses,
+    Gemini,
+}
+
+impl Protocol {
+    pub const ALL: [Protocol; 4] = [
+        Protocol::AnthropicMessages,
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        Protocol::Gemini,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Protocol::AnthropicMessages => "anthropic-messages",
+            Protocol::OpenAiChat => "openai-chat",
+            Protocol::OpenAiResponses => "openai-responses",
+            Protocol::Gemini => "gemini",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Protocol> {
+        Protocol::ALL
+            .into_iter()
+            .find(|protocol| protocol.id() == id.trim().to_ascii_lowercase())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::AnthropicMessages => "Anthropic Messages",
+            Protocol::OpenAiChat => "OpenAI Chat Completions",
+            Protocol::OpenAiResponses => "OpenAI Responses",
+            Protocol::Gemini => "Gemini API",
+        }
+    }
+
+    /// The adapter id DSH registers in `llm-pi-ai`.
+    pub fn api(self) -> &'static str {
+        match self {
+            Protocol::AnthropicMessages => "anthropic-messages",
+            Protocol::OpenAiChat => "openai-completions",
+            Protocol::OpenAiResponses => "openai-responses",
+            Protocol::Gemini => "google-generative-ai",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Protocol::AnthropicMessages => DEFAULT_BASE_URL,
+            Protocol::OpenAiChat | Protocol::OpenAiResponses => "https://api.openai.com/v1",
+            Protocol::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Protocol::AnthropicMessages => DEFAULT_MODEL,
+            Protocol::OpenAiChat | Protocol::OpenAiResponses => "gpt-4.1-mini",
+            Protocol::Gemini => "gemini-2.5-flash",
+        }
+    }
+
+    pub fn default_context_window(self) -> u32 {
+        match self {
+            Protocol::AnthropicMessages => 200_000,
+            Protocol::OpenAiChat | Protocol::OpenAiResponses => 128_000,
+            Protocol::Gemini => 1_000_000,
+        }
+    }
+
+    pub fn default_max_output_tokens(self) -> u32 {
+        8_192
+    }
+
+    /// What the adapter appends to the base URL, shown under the field.
+    pub fn endpoint_hint(self) -> &'static str {
+        match self {
+            Protocol::AnthropicMessages => "<base URL>/v1/messages",
+            Protocol::OpenAiChat => "<base URL>/chat/completions",
+            Protocol::OpenAiResponses => "<base URL>/responses",
+            Protocol::Gemini => "<base URL>/models/<model>:streamGenerateContent",
+        }
+    }
+
+    /// Put the base URL in the shape this adapter expects.
+    ///
+    /// The adapters append different suffixes, so a URL copied from one
+    /// protocol's docs is wrong for another: Anthropic adds `/v1/messages`,
+    /// OpenAI adds only `/responses` or `/chat/completions`, and Gemini adds
+    /// `/models/...` without a version. Normalizing here keeps the stored value
+    /// equal to what is actually requested.
+    pub fn normalize_base(self, raw: &str) -> String {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return self.default_base_url().to_string();
+        }
+        match self {
+            Protocol::AnthropicMessages => trimmed
+                .strip_suffix("/v1")
+                .unwrap_or(trimmed)
+                .trim_end_matches('/')
+                .to_string(),
+            Protocol::OpenAiChat | Protocol::OpenAiResponses => {
+                if trimmed.ends_with("/v1") || trimmed.contains("/v1/") {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}/v1")
+                }
+            }
+            Protocol::Gemini => {
+                if trimmed.ends_with("/v1beta") {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}/v1beta")
+                }
+            }
+        }
+    }
+}
 
 pub fn handle_key() -> Key {
     cairn_ext::intern_key(HANDLE_KEY)
@@ -181,18 +313,25 @@ impl Default for AiState {
 
 #[derive(Clone, Debug)]
 pub struct ConfigView {
+    pub protocol: Protocol,
     pub base_url: String,
     pub model: String,
     pub provider: String,
+    pub context_window: u32,
+    pub max_output_tokens: u32,
     pub key_present: bool,
     pub runtime_ready: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct AiConfig {
+    pub protocol: Protocol,
     pub base_url: String,
     pub model: String,
+    /// The DSH provider id that matches [`AiConfig::protocol`].
     pub provider: String,
+    pub context_window: u32,
+    pub max_output_tokens: u32,
     /// Test/demo only: the sidecar answers without importing the SDK or calling
     /// a model. The UI labels it `echo (offline)`; it is never silently used
     /// when a key is present.
@@ -200,6 +339,60 @@ pub struct AiConfig {
     /// DSH session identity. Kept across sidecar restarts so a cancel does not
     /// silently start a new conversation.
     pub session_id: String,
+}
+
+/// The non-secret half of the AI configuration. The API key never enters this
+/// file; it stays in the Windows Credential Manager.
+#[derive(Default, Serialize, Deserialize)]
+struct SavedConfig {
+    protocol: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    context_window: Option<u32>,
+    max_output_tokens: Option<u32>,
+}
+
+fn config_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CAIRN_CONFIG_DIR") {
+        let dir = PathBuf::from(dir);
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        return Some(dir.join("ai.json"));
+    }
+    Some(runtime::ai_root().join("config.json"))
+}
+
+fn load_saved_config() -> Option<SavedConfig> {
+    let path = config_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_saved_config(config: &AiConfig) {
+    let Some(path) = config_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let saved = SavedConfig {
+        protocol: Some(config.protocol.id().to_string()),
+        base_url: Some(config.base_url.clone()),
+        model: Some(config.model.clone()),
+        context_window: Some(config.context_window),
+        max_output_tokens: Some(config.max_output_tokens),
+    };
+    if let Ok(text) = serde_json::to_string_pretty(&saved) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn env_u32(name: &str) -> Option<u32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| *value > 0)
 }
 
 fn new_session_id() -> String {
@@ -212,18 +405,53 @@ fn new_session_id() -> String {
 
 impl AiConfig {
     fn from_env() -> AiConfig {
+        let saved = load_saved_config();
+        let protocol = std::env::var("CAIRN_AI_PROTOCOL")
+            .ok()
+            .and_then(|value| Protocol::from_id(&value))
+            .or_else(|| {
+                saved
+                    .as_ref()
+                    .and_then(|saved| saved.protocol.as_deref())
+                    .and_then(Protocol::from_id)
+            })
+            .unwrap_or_default();
         let echo = std::env::var("CAIRN_AI_ECHO").as_deref() == Ok("1");
         let base_url = std::env::var("CAIRN_AI_BASE_URL")
-            .or_else(|_| std::env::var("DEEPSEEK_BASE_URL"))
-            .unwrap_or_else(|_| DEFAULT_BASE_URL.into());
+            .ok()
+            .or_else(|| {
+                // The legacy variable only ever meant the Anthropic-compatible
+                // DeepSeek endpoint; it must not leak into another protocol.
+                if protocol == Protocol::AnthropicMessages {
+                    std::env::var("DEEPSEEK_BASE_URL").ok()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| saved.as_ref().and_then(|saved| saved.base_url.clone()))
+            .unwrap_or_else(|| protocol.default_base_url().to_string());
         let model = std::env::var("CAIRN_AI_MODEL")
-            .unwrap_or_else(|_| DEFAULT_MODEL.into());
-        let provider = std::env::var("CAIRN_AI_PROVIDER")
-            .unwrap_or_else(|_| DEFAULT_PROVIDER.into());
+            .ok()
+            .or_else(|| saved.as_ref().and_then(|saved| saved.model.clone()))
+            .unwrap_or_else(|| protocol.default_model().to_string());
+        let context_window = env_u32("CAIRN_AI_CONTEXT_WINDOW")
+            .or_else(|| saved.as_ref().and_then(|saved| saved.context_window))
+            .unwrap_or_else(|| protocol.default_context_window());
+        let max_output_tokens = env_u32("CAIRN_AI_MAX_TOKENS")
+            .or_else(|| saved.as_ref().and_then(|saved| saved.max_output_tokens))
+            .unwrap_or_else(|| protocol.default_max_output_tokens());
+        let base_url = protocol.normalize_base(&base_url);
         AiConfig {
+            provider: if protocol == Protocol::AnthropicMessages && base_url == DEFAULT_BASE_URL {
+                DEFAULT_PROVIDER.to_string()
+            } else {
+                "cairn-gateway".to_string()
+            },
+            protocol,
             base_url,
             model,
-            provider,
+            context_window,
+            max_output_tokens,
             echo,
             session_id: new_session_id(),
         }
@@ -231,6 +459,18 @@ impl AiConfig {
 
     fn key_present(&self) -> bool {
         self.echo || credentials::has_key()
+    }
+
+    /// `deepseek-official` is the one provider DSH ships with a credential and
+    /// endpoint path for. Everything else, including an Anthropic-compatible
+    /// gateway, is defined by the patch overlay so its URL and model limits are
+    /// ours to set.
+    fn uses_builtin_provider(&self) -> bool {
+        self.protocol == Protocol::AnthropicMessages && self.base_url == DEFAULT_BASE_URL
+    }
+
+    pub fn needs_provider_patch(&self) -> bool {
+        !self.uses_builtin_provider()
     }
 }
 
@@ -494,9 +734,12 @@ impl AiHandle {
     pub fn config(&self) -> ConfigView {
         let config = self.0.config.lock();
         ConfigView {
+            protocol: config.protocol,
             base_url: config.base_url.clone(),
             model: config.model.clone(),
             provider: config.provider.clone(),
+            context_window: config.context_window,
+            max_output_tokens: config.max_output_tokens,
             key_present: self.0.state.lock().key_present,
             runtime_ready: self.0.runtime.lock().is_some(),
         }
@@ -508,9 +751,11 @@ impl AiHandle {
     pub fn configure(
         &self,
         api_key: Option<String>,
+        protocol: Protocol,
         base_url: String,
         model: String,
-        provider: String,
+        context_window: u32,
+        max_output_tokens: u32,
     ) -> Result<(), String> {
         if self.0.stopped.load(Ordering::SeqCst) != 0 {
             return Err("the AI component is unloaded".into());
@@ -518,24 +763,47 @@ impl AiHandle {
         if let Some(key) = api_key {
             credentials::save(&key)?;
         }
+        let base_url = protocol.normalize_base(&base_url);
+        let model = if model.trim().is_empty() {
+            protocol.default_model().to_string()
+        } else {
+            model.trim().to_string()
+        };
+        let context_window = if context_window == 0 {
+            protocol.default_context_window()
+        } else {
+            context_window
+        };
+        let max_output_tokens = if max_output_tokens == 0 {
+            protocol.default_max_output_tokens()
+        } else {
+            max_output_tokens
+        };
         {
             let mut config = self.0.config.lock();
-            config.base_url = if base_url.trim().is_empty() {
-                DEFAULT_BASE_URL.into()
+            // A different endpoint or protocol cannot continue the old DSH
+            // session: its replay state is provider-specific. Start a new one;
+            // the transcript in this panel is not discarded.
+            if config.protocol != protocol
+                || config.base_url != base_url
+                || config.model != model
+            {
+                config.session_id = new_session_id();
+            }
+            config.protocol = protocol;
+            config.provider = if protocol == Protocol::AnthropicMessages
+                && base_url == DEFAULT_BASE_URL
+            {
+                DEFAULT_PROVIDER.to_string()
             } else {
-                base_url.trim().to_string()
+                "cairn-gateway".to_string()
             };
-            config.model = if model.trim().is_empty() {
-                DEFAULT_MODEL.into()
-            } else {
-                model.trim().to_string()
-            };
-            config.provider = if provider.trim().is_empty() {
-                DEFAULT_PROVIDER.into()
-            } else {
-                provider.trim().to_string()
-            };
+            config.base_url = base_url;
+            config.model = model;
+            config.context_window = context_window;
+            config.max_output_tokens = max_output_tokens;
         }
+        save_saved_config(&self.0.config.lock().clone());
         self.stop_bridge();
         let runtime = self.0.runtime.lock().clone();
         {
@@ -951,6 +1219,64 @@ mod tests {
     const ACTION: &str = "Analysis complete.\n```cairn-action\n\
 {\"action\":\"delete\",\"resource\":\"Pod\",\"namespace\":\"payments\",\"name\":\"api-7f9c\",\"reason\":\"CrashLoopBackOff\"}\n\
 ```";
+
+    #[test]
+    fn protocols_select_the_adapter_and_auth_path() {
+        assert_eq!(Protocol::OpenAiChat.api(), "openai-completions");
+        assert_eq!(Protocol::OpenAiResponses.api(), "openai-responses");
+        assert_eq!(Protocol::AnthropicMessages.api(), "anthropic-messages");
+        assert_eq!(Protocol::Gemini.api(), "google-generative-ai");
+        assert_eq!(Protocol::from_id("openai-responses"), Some(Protocol::OpenAiResponses));
+        assert_eq!(Protocol::from_id("nope"), None);
+    }
+
+    #[test]
+    fn base_urls_are_normalized_for_each_adapter() {
+        assert_eq!(
+            Protocol::AnthropicMessages.normalize_base("https://api.deepseek.com/v1/"),
+            "https://api.deepseek.com"
+        );
+        assert_eq!(
+            Protocol::OpenAiResponses.normalize_base("https://gateway.example"),
+            "https://gateway.example/v1"
+        );
+        assert_eq!(
+            Protocol::OpenAiResponses.normalize_base("https://gateway.example/v1"),
+            "https://gateway.example/v1"
+        );
+        assert_eq!(
+            Protocol::OpenAiChat.normalize_base("https://gateway.example/openai/"),
+            "https://gateway.example/openai/v1"
+        );
+        assert_eq!(
+            Protocol::Gemini.normalize_base("https://generativelanguage.googleapis.com"),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            Protocol::Gemini.normalize_base("https://generativelanguage.googleapis.com/v1beta"),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+    }
+
+    #[test]
+    fn the_builtin_provider_is_only_the_default_deepseek_endpoint() {
+        let mut config = AiConfig {
+            protocol: Protocol::AnthropicMessages,
+            base_url: DEFAULT_BASE_URL.into(),
+            model: DEFAULT_MODEL.into(),
+            provider: DEFAULT_PROVIDER.into(),
+            context_window: 200_000,
+            max_output_tokens: 8_192,
+            echo: false,
+            session_id: "test".into(),
+        };
+        assert!(!config.needs_provider_patch());
+        config.base_url = "https://anthropic-gateway.example".into();
+        assert!(config.needs_provider_patch());
+        config.protocol = Protocol::OpenAiResponses;
+        config.base_url = DEFAULT_BASE_URL.into();
+        assert!(config.needs_provider_patch());
+    }
 
     #[test]
     fn parses_and_strips_a_fenced_action() {

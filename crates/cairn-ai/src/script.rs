@@ -62,6 +62,16 @@ def ensure_harness():
         kwargs["base_url"] = cfg["base_url"]
     if cfg.get("api_key"):
         kwargs["api_key"] = cfg["api_key"]
+    if cfg.get("patch"):
+        # A provider overlay written by the host: protocol, endpoint and model
+        # limits for anything that is not the built-in DeepSeek provider.
+        kwargs["patches"] = (cfg["patch"],)
+    try:
+        max_output = int(cfg.get("max_output_tokens") or 0)
+    except (TypeError, ValueError):
+        max_output = 0
+    if max_output > 0:
+        kwargs["max_tokens"] = max_output
     try:
         harness = DeepSeekHarness(**kwargs)
     except TypeError:

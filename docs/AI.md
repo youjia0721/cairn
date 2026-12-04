@@ -70,17 +70,47 @@ extensions/
 - paste it into **Set key** at the top right of the panel, or
 - set the `DEEPSEEK_API_KEY` environment variable before starting.
 
-When using an OpenAI-compatible proxy, also set `DEEPSEEK_BASE_URL`, or change **Base URL** in
-the panel.
+**API protocol**. DSH speaks four wire protocols, and the protocol decides both the URL suffix
+and the auth header. Select it under **API protocol** in the panel:
 
-Optional environment variables:
+| protocol | request | auth |
+|---|---|---|
+| Anthropic Messages | `<base URL>/v1/messages` | `x-api-key` |
+| OpenAI Chat Completions | `<base URL>/chat/completions` | `Authorization: Bearer` |
+| OpenAI Responses | `<base URL>/responses` | `Authorization: Bearer` |
+| Gemini API | `<base URL>/models/<model>:streamGenerateContent` | `x-goog-api-key` |
+
+The base URL shape therefore differs per protocol; Cairn normalizes it on save:
+
+- **Anthropic**: the origin, e.g. `https://api.deepseek.com` (a trailing `/v1` is removed).
+- **OpenAI Chat / Responses**: include the API root, e.g. `https://gateway.example/v1`
+  (a missing `/v1` is appended).
+- **Gemini**: include the version, e.g. `https://generativelanguage.googleapis.com/v1beta`.
+
+The default protocol is Anthropic Messages against the DeepSeek endpoint. Pointing an Anthropic
+client at an OpenAI gateway is exactly the `HTTP 401` this selector exists to prevent: the
+gateway expects `Authorization: Bearer` at `/v1/responses`, not `x-api-key` at `/v1/messages`.
+
+**Context window** and **max output tokens** are sent with the provider configuration (the
+former caps context management, the latter becomes `max_tokens` / `max_completion_tokens` /
+`max_output_tokens` for the selected protocol). Empty fields fall back to the protocol default.
+The built-in `deepseek-official` route keeps DSH's own model catalog for the context window;
+every custom endpoint uses the value from the panel.
+
+The non-secret half of the configuration (protocol, base URL, model, limits) is persisted to
+`%LOCALAPPDATA%\Cairn\ai\config.json` — or `<CAIRN_CONFIG_DIR>/ai.json` — so it survives a
+restart. The API key is **not** in that file; it stays in the Windows Credential Manager.
+
+Optional environment variables (they override the saved configuration):
 
 | variable | effect |
 |---|---|
 | `DEEPSEEK_API_KEY` / `CAIRN_AI_API_KEY` | the BYOK key; a value entered in the panel takes precedence |
-| `DEEPSEEK_BASE_URL` / `CAIRN_AI_BASE_URL` | compatible endpoint, default `https://api.deepseek.com` |
-| `CAIRN_AI_MODEL` | model id, default `deepseek-v4-flash` |
-| `CAIRN_AI_PROVIDER` | DSH provider route, default `deepseek-official` |
+| `CAIRN_AI_PROTOCOL` | `anthropic-messages`, `openai-chat`, `openai-responses` or `gemini` |
+| `CAIRN_AI_BASE_URL` (or `DEEPSEEK_BASE_URL` for Anthropic) | compatible endpoint |
+| `CAIRN_AI_MODEL` | model id |
+| `CAIRN_AI_CONTEXT_WINDOW` | context window in tokens |
+| `CAIRN_AI_MAX_TOKENS` | maximum output tokens |
 | `CAIRN_PYTHON` | development only: overrides the bundled runtime |
 | `CAIRN_AI_ECHO=1` | **for interface verification only**: calls no model, returns a marked offline echo |
 

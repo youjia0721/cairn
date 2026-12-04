@@ -403,12 +403,16 @@ manifest 指向 `.wasm` 时走 **WASM 加载器**，那个是。链接器只提�
   缩窄而不是被覆盖。关闭按钮收回，会话保留。
 - **BYOK**：key 存入 Windows Credential Manager（DPAPI），不写项目文件、不进日志；
   启动受管 DSH 子进程时才读取一次交给 SDK。也支持 `DEEPSEEK_API_KEY`。
-- **DSH SDK**：通过受管的 Python 子进程调用官方 SDK；支持 `DEEPSEEK_BASE_URL`
-  指向 OpenAI 兼容端点。
+- **四种 API 协议**：可选 Anthropic Messages、OpenAI Chat Completions、OpenAI
+  Responses、Gemini API。协议决定请求后缀与鉴权头（`x-api-key` + `/v1/messages`、
+  `Authorization: Bearer` + `/v1/responses` 等），网关按选择配置而不是猜客户端要哪种；
+  context window 与最大输出 tokens 可按模型配置。非密钥配置持久化到
+  `%LOCALAPPDATA%\Cairn\ai\config.json`，key 不在其中。
 - **`@` 引用**：输入 `@` 弹出集群资源选择器，可按名称/命名空间/类型过滤
   （`@ledger`、`@payments/ledger`）；附加的资源显示为 chip，YAML（Secret 已脱敏）
   随问题发送。未附加/未选中对象时附集群摘要、异常 Pod 和 Warning 事件。
-- **逐 token 流式**：订阅 DSH `assistant/chunk` 的 `text-delta`，回复边生成边显示。
+- **逐 token 流式**：消费运行时的 `assistant/attempt` 文本块（兼容旧的
+  `assistant/chunk`），回复边生成边显示；失败回合显示 HTTP 状态与消息，不再渲染空气泡。
 - **受控操作**：模型只能提议 `delete` / `restart` / `scale`，渲染成动作卡片；第一次点击
   进入待确认，第二次才执行。live 集群走真实 API 写，simulator 只改内存并明确提示。
   §6.1 的边界照实说：写出去就不可撤回，没有回滚按钮。

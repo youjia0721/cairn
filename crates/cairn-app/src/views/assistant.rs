@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use cairn_ai::{ActionProposal, AiHandle, Message, Phase, Role, redact_secret};
+use cairn_ai::{ActionProposal, AiHandle, Message, Phase, Protocol, Role, redact_secret};
 use cairn_core::Context as CoreContext;
 use cairn_kube::object::jstr;
 use cairn_ui::theme::{FONT_MONO, palette};
@@ -32,6 +32,10 @@ pub struct AssistantView {
     key_input: Entity<TextBox>,
     base_input: Entity<TextBox>,
     model_input: Entity<TextBox>,
+    context_input: Entity<TextBox>,
+    max_output_input: Entity<TextBox>,
+    protocol: Protocol,
+    protocol_menu_open: bool,
     settings_open: bool,
     armed: Option<u64>,
     scroll: ScrollHandle,
@@ -84,6 +88,8 @@ impl AssistantView {
         });
         let base_input = cx.new(|cx| TextBox::new(cairn_ai::DEFAULT_BASE_URL, cx));
         let model_input = cx.new(|cx| TextBox::new(cairn_ai::DEFAULT_MODEL, cx));
+        let context_input = cx.new(|cx| TextBox::new("200000", cx));
+        let max_output_input = cx.new(|cx| TextBox::new("8192", cx));
 
         let weak = cx.entity().downgrade();
         input.update(cx, |text_box, _| {
@@ -107,7 +113,13 @@ impl AssistantView {
                 });
             }));
         });
-        for field in [&key_input, &base_input, &model_input] {
+        for field in [
+            &key_input,
+            &base_input,
+            &model_input,
+            &context_input,
+            &max_output_input,
+        ] {
             let weak = cx.entity().downgrade();
             field.update(cx, |text_box, _| {
                 text_box.set_on_change(Box::new(move |_, _, cx| {
@@ -128,6 +140,23 @@ impl AssistantView {
                 )
             })
             .unwrap_or(false);
+        let protocol = handle
+            .as_ref()
+            .map(|handle| handle.config().protocol)
+            .unwrap_or_default();
+        if settings_open {
+            if let Some(handle) = handle.as_ref() {
+                let config = handle.config();
+                base_input.update(cx, |input, cx| input.set_text(config.base_url, cx));
+                model_input.update(cx, |input, cx| input.set_text(config.model, cx));
+                context_input.update(cx, |input, cx| {
+                    input.set_text(config.context_window.to_string(), cx)
+                });
+                max_output_input.update(cx, |input, cx| {
+                    input.set_text(config.max_output_tokens.to_string(), cx)
+                });
+            }
+        }
 
         AssistantView {
             workbench,
@@ -136,6 +165,10 @@ impl AssistantView {
             key_input,
             base_input,
             model_input,
+            context_input,
+            max_output_input,
+            protocol,
+            protocol_menu_open: false,
             settings_open,
             armed: None,
             scroll: ScrollHandle::new(),
@@ -165,13 +198,65 @@ impl AssistantView {
         if !self.settings_open {
             if let Some(handle) = self.handle() {
                 let config = handle.config();
+                self.protocol = config.protocol;
                 self.base_input
                     .update(cx, |input, cx| input.set_text(config.base_url, cx));
                 self.model_input
                     .update(cx, |input, cx| input.set_text(config.model, cx));
+                self.context_input.update(cx, |input, cx| {
+                    input.set_text(config.context_window.to_string(), cx)
+                });
+                self.max_output_input.update(cx, |input, cx| {
+                    input.set_text(config.max_output_tokens.to_string(), cx)
+                });
             }
         }
         self.settings_open = true;
+        self.protocol_menu_open = false;
+        cx.notify();
+    }
+
+    /// Switch protocol and carry over the defaults that still belong to the old
+    /// one. A URL or model the operator typed deliberately is left alone.
+    fn select_protocol(&mut self, protocol: Protocol, cx: &mut gpui_kit::Context<Self>) {
+        let previous = self.protocol;
+        self.protocol_menu_open = false;
+        if previous == protocol {
+            cx.notify();
+            return;
+        }
+        self.protocol = protocol;
+        let base = self.base_input.read(cx).text().trim().to_string();
+        if base.is_empty()
+            || base == previous.default_base_url()
+            || base == previous.normalize_base(previous.default_base_url())
+        {
+            let next = protocol.default_base_url().to_string();
+            self.base_input
+                .update(cx, |input, cx| input.set_text(next, cx));
+        }
+        let model = self.model_input.read(cx).text().trim().to_string();
+        if model.is_empty() || model == previous.default_model() {
+            let next = protocol.default_model().to_string();
+            self.model_input
+                .update(cx, |input, cx| input.set_text(next, cx));
+        }
+        let context = self.context_input.read(cx).text().trim().to_string();
+        if context.is_empty()
+            || context.parse::<u32>().ok() == Some(previous.default_context_window())
+        {
+            let next = protocol.default_context_window().to_string();
+            self.context_input
+                .update(cx, |input, cx| input.set_text(next, cx));
+        }
+        let max_output = self.max_output_input.read(cx).text().trim().to_string();
+        if max_output.is_empty()
+            || max_output.parse::<u32>().ok() == Some(previous.default_max_output_tokens())
+        {
+            let next = protocol.default_max_output_tokens().to_string();
+            self.max_output_input
+                .update(cx, |input, cx| input.set_text(next, cx));
+        }
         cx.notify();
     }
 
@@ -647,11 +732,35 @@ impl AssistantView {
         };
         let typed = self.key_input.read(cx).text().trim().to_string();
         let api_key = if typed.is_empty() { None } else { Some(typed) };
+        let context_window = match parse_limit(
+            &self.context_input.read(cx).text(),
+            "Context window",
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.local_notice = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let max_output_tokens = match parse_limit(
+            &self.max_output_input.read(cx).text(),
+            "Max output tokens",
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.local_notice = Some(error);
+                cx.notify();
+                return;
+            }
+        };
         let result = handle.configure(
             api_key,
+            self.protocol,
             self.base_input.read(cx).text().to_string(),
             self.model_input.read(cx).text().to_string(),
-            handle.config().provider,
+            context_window,
+            max_output_tokens,
         );
         match result {
             Ok(()) => {
@@ -986,16 +1095,105 @@ impl Render for AssistantView {
                             )
                         })
                 })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .w_full()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(p.text_faint)
+                                .child("API protocol"),
+                        )
+                        .child(
+                            div()
+                                .id("ai-protocol")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.panel)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .on_mouse_down(
+                                    gpui_kit::MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.protocol_menu_open = !this.protocol_menu_open;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .child(self.protocol.label()),
+                                )
+                                .child(icon(IconName::ChevronDown, 11.0, p.text_faint)),
+                        )
+                        .when(self.protocol_menu_open, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .mt(px(2.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .bg(p.panel)
+                                    .children(Protocol::ALL.into_iter().map(|protocol| {
+                                        let selected = protocol == self.protocol;
+                                        div()
+                                            .id(gpui_kit::SharedString::from(format!(
+                                                "ai-protocol-{}",
+                                                protocol.id()
+                                            )))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .cursor_pointer()
+                                            .when(selected, |el| el.bg(p.accent_soft))
+                                            .when(!selected, |el| el.hover(|s| s.bg(p.hover)))
+                                            .on_mouse_down(
+                                                gpui_kit::MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.select_protocol(protocol, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .child(protocol.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(8.5))
+                                                    .font_family(FONT_MONO)
+                                                    .text_color(p.text_faint)
+                                                    .child(protocol.endpoint_hint()),
+                                            )
+                                    })),
+                            )
+                        }),
+                )
                 .child(field_row("Base URL", self.base_input.clone(), p))
                 .child(field_row("Model", self.model_input.clone(), p))
+                .child(field_row("Context window (tokens)", self.context_input.clone(), p))
+                .child(field_row("Max output tokens", self.max_output_input.clone(), p))
                 .child(
                     div()
                         .text_size(px(9.0))
                         .text_color(p.text_faint)
-                        .child(
-                            "Blank fields fall back to the defaults. Requests go to \
-                             <base URL>/v1/messages (Anthropic Messages API).",
-                        ),
+                        .child(format!(
+                            "Blank limits use the protocol defaults. Requests go to {}.",
+                            self.protocol.endpoint_hint()
+                        )),
                 )
                 .child(
                     div()
@@ -1274,6 +1472,19 @@ impl Render for AssistantView {
             .child(composer)
             .into_any_element()
     }
+}
+
+/// Empty means "use the protocol default"; anything else must be a positive
+/// whole number of tokens.
+fn parse_limit(text: &str, label: &str) -> Result<u32, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    text.parse::<u32>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| format!("{label} must be a positive whole number of tokens"))
 }
 
 fn field_row(label: &'static str, input: Entity<TextBox>, p: cairn_ui::theme::Palette) -> AnyElement {
