@@ -156,6 +156,25 @@ impl AssistantView {
             .map(|handle| (*handle).clone())
     }
 
+    /// Show the settings once, seeding the fields from the active config.
+    ///
+    /// The seed must happen here and not in `render`: refilling an empty field
+    /// on every frame makes it impossible to clear one, because the next
+    /// keystroke lands in a value the previous frame just restored.
+    fn open_settings(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if !self.settings_open {
+            if let Some(handle) = self.handle() {
+                let config = handle.config();
+                self.base_input
+                    .update(cx, |input, cx| input.set_text(config.base_url, cx));
+                self.model_input
+                    .update(cx, |input, cx| input.set_text(config.model, cx));
+            }
+        }
+        self.settings_open = true;
+        cx.notify();
+    }
+
     fn send(&mut self, cx: &mut gpui_kit::Context<Self>) {
         let prompt = self.input.read(cx).text().trim().to_string();
         if self.mention_open {
@@ -178,14 +197,14 @@ impl AssistantView {
         };
         let phase = handle.state().phase;
         if phase == Phase::NeedsRuntime {
-            self.settings_open = true;
+            self.open_settings(cx);
             self.local_notice =
                 Some("This build is missing runtime/python. Reinstall Cairn; the AI component never downloads dependencies at runtime.".into());
             cx.notify();
             return;
         }
         if phase == Phase::NeedsKey {
-            self.settings_open = true;
+            self.open_settings(cx);
             self.local_notice =
                 Some("Add a DeepSeek (or OpenAI-compatible) API key to start DSH.".into());
             cx.notify();
@@ -772,24 +791,18 @@ impl Render for AssistantView {
             self.ensure_poll(cx);
         }
         let config = handle.config();
-        if self.settings_open {
-            if self.base_input.read(cx).text().is_empty() {
-                self.base_input.update(cx, |input, cx| {
-                    input.set_text(config.base_url.clone(), cx)
-                });
+        // A ready session can still be sitting on a failed turn. The badge must
+        // agree with the banner, or "ready" reads as "the assistant ignored me".
+        let status_color = if state.error.is_some() {
+            p.danger
+        } else {
+            match state.phase {
+                Phase::Ready => p.success,
+                Phase::Busy | Phase::Starting => p.warning,
+                Phase::NeedsKey => p.info,
+                Phase::NeedsRuntime | Phase::Error => p.danger,
+                Phase::Stopped => p.text_faint,
             }
-            if self.model_input.read(cx).text().is_empty() {
-                self.model_input.update(cx, |input, cx| {
-                    input.set_text(config.model.clone(), cx)
-                });
-            }
-        }
-        let status_color = match state.phase {
-            Phase::Ready => p.success,
-            Phase::Busy | Phase::Starting => p.warning,
-            Phase::NeedsKey => p.info,
-            Phase::NeedsRuntime | Phase::Error => p.danger,
-            Phase::Stopped => p.text_faint,
         };
 
         let header = div()
@@ -808,7 +821,15 @@ impl Render for AssistantView {
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child("AI Assistant"),
             )
-            .child(badge(state.phase.label(), status_color, None))
+            .child(badge(
+                if state.error.is_some() {
+                    "error"
+                } else {
+                    state.phase.label()
+                },
+                status_color,
+                None,
+            ))
             .child(div().flex_1())
             .child(
                 div()
@@ -824,8 +845,12 @@ impl Render for AssistantView {
                     .on_mouse_down(
                         gpui_kit::MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.settings_open = !this.settings_open;
-                            cx.notify();
+                            if this.settings_open {
+                                this.settings_open = false;
+                                cx.notify();
+                            } else {
+                                this.open_settings(cx);
+                            }
                         }),
                     )
                     .child(icon(IconName::KeyRound, 11.0, p.text_muted))
@@ -961,12 +986,16 @@ impl Render for AssistantView {
                             )
                         })
                 })
+                .child(field_row("Base URL", self.base_input.clone(), p))
+                .child(field_row("Model", self.model_input.clone(), p))
                 .child(
                     div()
-                        .flex()
-                        .gap(px(6.0))
-                        .child(field_row("Base URL", self.base_input.clone(), p))
-                        .child(field_row("Model", self.model_input.clone(), p)),
+                        .text_size(px(9.0))
+                        .text_color(p.text_faint)
+                        .child(
+                            "Blank fields fall back to the defaults. Requests go to \
+                             <base URL>/v1/messages (Anthropic Messages API).",
+                        ),
                 )
                 .child(
                     div()
@@ -1033,6 +1062,32 @@ impl Render for AssistantView {
                     .child(self.context_label.clone()),
             )
             .child(div().flex_1());
+
+        // A turn that fails before producing text used to leave the header
+        // saying "ready" and an empty assistant bubble in the transcript. Show
+        // the reason the sidecar reported instead of hiding it in `AiState`.
+        let error_bar = state.error.as_ref().map(|error| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6.0))
+                .px(px(12.0))
+                .py(px(6.0))
+                .flex_shrink_0()
+                .bg(p.danger.opacity(0.12))
+                .border_b_1()
+                .border_color(p.danger.opacity(0.3))
+                .child(div().pt(px(1.0)).child(icon(IconName::TriangleAlert, 11.0, p.danger)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(10.0))
+                        .text_color(p.danger)
+                        .child(error.clone()),
+                )
+                .into_any_element()
+        });
 
         let mut rows: Vec<AnyElement> = Vec::new();
         if state.messages.is_empty() {
@@ -1208,6 +1263,7 @@ impl Render for AssistantView {
             .child(header)
             .children(settings)
             .child(context_bar)
+            .children(error_bar)
             .child(transcript)
             .when(!self.mentions.is_empty(), |el| {
                 el.child(self.mention_chips(cx))
@@ -1221,11 +1277,13 @@ impl Render for AssistantView {
 }
 
 fn field_row(label: &'static str, input: Entity<TextBox>, p: cairn_ui::theme::Palette) -> AnyElement {
+    // Full width, one field per row: these values are long URLs and model ids,
+    // and side-by-side boxes truncate them exactly where they differ.
     div()
         .flex()
         .flex_col()
         .gap(px(3.0))
-        .flex_1()
+        .w_full()
         .min_w_0()
         .child(div().text_size(px(9.5)).text_color(p.text_faint).child(label))
         .child(input)

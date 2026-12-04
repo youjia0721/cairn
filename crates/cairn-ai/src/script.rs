@@ -82,8 +82,13 @@ def handle_configure(message):
     close_harness()
     cfg = dict(message)
     key = (cfg.get("api_key") or "").strip()
-    if cfg.get("base_url"):
-        os.environ["DEEPSEEK_BASE_URL"] = cfg["base_url"]
+    # Clearing the field must actually return to the default. Leaving the old
+    # value in the environment would silently keep the previous endpoint.
+    base = (cfg.get("base_url") or "").strip()
+    if base:
+        os.environ["DEEPSEEK_BASE_URL"] = base
+    else:
+        os.environ.pop("DEEPSEEK_BASE_URL", None)
     session_id = cfg.get("session_id") or ("cairn-" + uuid.uuid4().hex[:12])
 
     if echo:
@@ -123,6 +128,26 @@ def handle_configure(message):
     )
 
 
+def failure_detail(events):
+    """The reason a turn ended without text, as DSH reported it."""
+    for event in reversed(events):
+        if event.get("type") != "turn/end":
+            continue
+        reason = (event.get("data") or {}).get("reason") or {}
+        if reason.get("kind") != "error":
+            return None
+        error = reason.get("error") or {}
+        detail = error.get("message") or "unknown model error"
+        status = error.get("status")
+        code = error.get("code")
+        if status:
+            detail += " (HTTP %s)" % status
+        elif code:
+            detail += " (%s)" % code
+        return detail
+    return None
+
+
 def handle_prompt(message):
     pid = message.get("id")
     text = message.get("text") or ""
@@ -149,33 +174,57 @@ def handle_prompt(message):
         emit(event="final", id=pid, text=body, finish_reason="completed")
         return
 
-    def on_stream(notification):
-        payload = getattr(notification, "payload", None) or {}
-        if payload.get("sessionId") != session_id:
-            return
-        event = payload.get("event") or {}
-        if not isinstance(event, dict) or event.get("type") != "assistant/chunk":
-            return
-        data = event.get("data") or {}
-        chunk = data.get("chunk") if isinstance(data, dict) else None
+    def emit_chunk(chunk):
         if not isinstance(chunk, dict):
-            chunk = data if isinstance(data, dict) else {}
+            return
         if chunk.get("type") != "text-delta":
             return
         piece = chunk.get("text") or ""
         if piece:
             emit(event="delta", id=pid, text=piece)
 
+    def on_stream(notification):
+        payload = getattr(notification, "payload", None) or {}
+        if payload.get("sessionId") != session_id:
+            return
+        event = payload.get("event") or {}
+        if not isinstance(event, dict):
+            return
+        etype = event.get("type")
+        data = event.get("data") or {}
+        # The runtime wraps a step's stream under `assistant/attempt`; each
+        # entry is either a chunk envelope or the chunk itself. Older builds
+        # publish a single `assistant/chunk`. Accept both: a streaming panel
+        # that silently drops every event is indistinguishable from a hang.
+        if etype == "assistant/attempt":
+            for entry in data.get("stream") or []:
+                if isinstance(entry, dict) and entry.get("type") == "chunk":
+                    emit_chunk(entry.get("chunk"))
+                else:
+                    emit_chunk(entry)
+        elif etype == "assistant/chunk":
+            emit_chunk(data.get("chunk") if isinstance(data, dict) else None)
+
     try:
         result = ensure_harness().run(
             text, session_id=session_id, on_notification=on_stream
         )
-        emit(
-            event="final",
-            id=pid,
-            text=getattr(result, "final_response", "") or "",
-            finish_reason=str(getattr(result, "finish_reason", None) or "completed"),
-        )
+        answer = getattr(result, "final_response", "") or ""
+        finish = str(getattr(result, "finish_reason", None) or "completed")
+        if not answer.strip():
+            # A failed turn returns normally with empty text. Emitting `final`
+            # here is what produced a blank assistant bubble in the panel.
+            detail = failure_detail(getattr(result, "events", None) or [])
+            if not detail:
+                detail = "the model returned no text (finish: %s)" % finish
+            emit(
+                event="error",
+                id=pid,
+                message="DSH request failed: %s" % detail,
+                fatal=False,
+            )
+            return
+        emit(event="final", id=pid, text=answer, finish_reason=finish)
     except Exception as exc:
         traceback.print_exc()
         emit(

@@ -776,6 +776,65 @@ fn start_bridge_inner(inner: &Arc<Inner>) {
     }
 }
 
+/// Fold one completed turn into the transcript.
+///
+/// A failed turn reports no text. Pushing it anyway produced an empty assistant
+/// bubble while the header still said "ready", which reads as "the assistant
+/// ignored me". Say what happened and leave no blank message behind.
+fn apply_final(
+    state: &mut AiState,
+    streaming: &mut Option<u64>,
+    text: String,
+    finish: &str,
+    next_message: &AtomicU64,
+) {
+    let action = ActionProposal::parse(&text);
+    let text = strip_action_block(&text);
+    let empty = text.trim().is_empty();
+    if empty {
+        if let Some(id) = streaming.take() {
+            state
+                .messages
+                .retain(|message| !(message.id == id && message.text.trim().is_empty()));
+        }
+    } else if let Some(id) = streaming.take() {
+        if let Some(message) = state.messages.iter_mut().find(|m| m.id == id) {
+            message.text = text;
+            message.action = action;
+            message.applied = false;
+            message.failure = None;
+        }
+    } else {
+        state.messages.push(Message {
+            id: next_message.fetch_add(1, Ordering::SeqCst),
+            role: Role::Assistant,
+            text,
+            action,
+            applied: false,
+            failure: None,
+        });
+    }
+    state.phase = Phase::Ready;
+    if empty {
+        let reason = if finish.eq_ignore_ascii_case("error") {
+            "the model request failed".to_string()
+        } else {
+            format!("the model returned no text (finish: {finish})")
+        };
+        state.error = Some(reason.clone());
+        state.messages.push(Message {
+            id: next_message.fetch_add(1, Ordering::SeqCst),
+            role: Role::Notice,
+            text: format!("{reason}. The sidecar reported no further detail."),
+            action: None,
+            applied: false,
+            failure: None,
+        });
+    } else if finish.eq_ignore_ascii_case("error") {
+        state.error = Some("the model ended the turn with an error".into());
+    }
+}
+
 impl Inner {
     fn on_event(&self, event: BridgeEvent) {
         if self.stopped.load(Ordering::SeqCst) != 0 {
@@ -826,37 +885,19 @@ impl Inner {
                 state.phase = Phase::Busy;
             }
             BridgeEvent::Final { text, finish } => {
-                let action = ActionProposal::parse(&text);
-                let text = strip_action_block(&text);
+                let mut streaming = self.streaming.lock();
+                let mut state = self.state.lock();
+                apply_final(&mut state, &mut streaming, text, &finish, &self.next_message);
+            }
+            BridgeEvent::Error { message, fatal } => {
                 let mut streaming = self.streaming.lock();
                 let mut state = self.state.lock();
                 if let Some(id) = streaming.take() {
-                    if let Some(message) = state.messages.iter_mut().find(|m| m.id == id) {
-                        if !text.is_empty() {
-                            message.text = text;
-                        }
-                        message.action = action;
-                        message.applied = false;
-                        message.failure = None;
-                    }
-                } else {
-                    state.messages.push(Message {
-                        id: self.next_message.fetch_add(1, Ordering::SeqCst),
-                        role: Role::Assistant,
-                        text,
-                        action,
-                        applied: false,
-                        failure: None,
-                    });
+                    // A failed turn must not leave the placeholder it started.
+                    state
+                        .messages
+                        .retain(|m| !(m.id == id && m.text.trim().is_empty()));
                 }
-                state.phase = Phase::Ready;
-                if finish.eq_ignore_ascii_case("error") {
-                    state.error = Some("the model ended the turn with an error".into());
-                }
-            }
-            BridgeEvent::Error { message, fatal } => {
-                *self.streaming.lock() = None;
-                let mut state = self.state.lock();
                 state.error = Some(message.clone());
                 state.phase = if fatal { Phase::Error } else { Phase::Ready };
                 state.messages.push(Message {
@@ -952,6 +993,63 @@ mod tests {
         assert!(prompt.contains("ACTION PROTOCOL"));
         assert!(prompt.contains("context truncated"));
         assert!(prompt.chars().count() < 21_000);
+    }
+
+    #[test]
+    fn an_empty_final_is_a_notice_not_a_blank_assistant_bubble() {
+        let mut state = AiState::default();
+        state.phase = Phase::Busy;
+        state.messages.push(Message {
+            id: 1,
+            role: Role::Assistant,
+            text: String::new(),
+            action: None,
+            applied: false,
+            failure: None,
+        });
+        let mut streaming = Some(1);
+        let next = AtomicU64::new(2);
+        apply_final(
+            &mut state,
+            &mut streaming,
+            String::new(),
+            "error",
+            &next,
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .all(|message| !(message.role == Role::Assistant && message.text.trim().is_empty())),
+            "an empty assistant message is indistinguishable from a hang"
+        );
+        assert!(state
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Notice && message.text.contains("no further detail")));
+        assert_eq!(state.phase, Phase::Ready);
+        assert!(state.error.is_some());
+    }
+
+    #[test]
+    fn a_final_with_text_replaces_the_streaming_bubble() {
+        let mut state = AiState::default();
+        state.phase = Phase::Busy;
+        state.messages.push(Message {
+            id: 1,
+            role: Role::Assistant,
+            text: "partial".into(),
+            action: None,
+            applied: false,
+            failure: None,
+        });
+        let mut streaming = Some(1);
+        let next = AtomicU64::new(2);
+        apply_final(&mut state, &mut streaming, ACTION.into(), "completed", &next);
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].text, "Analysis complete.");
+        assert!(state.messages[0].action.is_some());
+        assert!(state.error.is_none());
     }
 
     #[test]
