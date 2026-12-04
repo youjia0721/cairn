@@ -1,0 +1,20 @@
+name: probe
+on:
+  push:
+    branches: [macos-probe]
+  workflow_dispatch:
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, macos-14, macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Facts
+        run: |
+          uname -m
+          sw_vers
+          echo "${{ matrix.os }}"
