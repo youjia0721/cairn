@@ -79,7 +79,7 @@ jobs:
           build/runtime/python/bin/python -m pip install --no-cache-dir \
             --disable-pip-version-check deepseek-harness-sdk==0.2.2rc2
           build/runtime/python/bin/python -c \
-            "import sys, deepseek_harness; print(sys.version.split()[0], deepseek_harness.__version__)"
+            "import sys, importlib.metadata as m, deepseek_harness; print(sys.version.split()[0], m.version('deepseek-harness-sdk'))"
 
       - name: Trim the runtime
         run: |
