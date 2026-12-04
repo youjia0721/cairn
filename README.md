@@ -551,6 +551,10 @@ Not implemented, stated honestly:
 All of these sit inside the component boundary: adding them does not require changing
 `cairn-core`. That is the point of the layering.
 
+A feature-by-feature comparison with Freelens 2.1 — which of its designs are worth
+borrowing, which would conflict with the component model, and a suggested order — is in
+[docs/FREELENS.md](docs/FREELENS.md).
+
 ---
 
 ## License
