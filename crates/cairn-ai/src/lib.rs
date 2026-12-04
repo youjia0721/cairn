@@ -431,6 +431,11 @@ struct Inner {
     revision: AtomicU64,
     next_message: AtomicU64,
     stopped: AtomicU64,
+    /// Incremented whenever the bridge is replaced. Events from a retired
+    /// bridge (its reader thread still draining after `kill`) must not be
+    /// mistaken for events of the new one — otherwise a reconfigure appends
+    /// "DSH bridge closed" to a session that is already starting again.
+    bridge_generation: AtomicU64,
 }
 
 /// The handle stored in `Context`. Clones share one DSH subprocess, exactly as
@@ -470,6 +475,7 @@ impl AiHandle {
             revision: AtomicU64::new(0),
             next_message: AtomicU64::new(1),
             stopped: AtomicU64::new(0),
+            bridge_generation: AtomicU64::new(0),
         }));
         if handle.0.runtime.lock().is_some() && key_present {
             handle.start_bridge();
@@ -708,6 +714,9 @@ impl AiHandle {
     }
 
     fn stop_bridge(&self) {
+        // Retire the current generation first: the reader thread may deliver
+        // one last event while `shutdown` joins it.
+        self.0.bridge_generation.fetch_add(1, Ordering::SeqCst);
         if let Some(mut bridge) = self.0.bridge.lock().take() {
             bridge.shutdown();
         }
@@ -754,13 +763,16 @@ fn start_bridge_inner(inner: &Arc<Inner>) {
         state.error = None;
     }
     inner.revision.fetch_add(1, Ordering::SeqCst);
+    let generation = inner.bridge_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let weak = Arc::downgrade(inner);
     // Read the credential only for the child start; it is handed to the SDK
     // over stdin and never kept in `AiConfig` or `AiState`.
     let api_key = credentials::load();
     match bridge::Bridge::start(&config, &runtime.python, api_key, move |event| {
         if let Some(inner) = weak.upgrade() {
-            inner.on_event(event);
+            if inner.bridge_generation.load(Ordering::SeqCst) == generation {
+                inner.on_event(event);
+            }
         }
     }) {
         Ok(bridge) => {

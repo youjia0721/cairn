@@ -16,6 +16,7 @@ import uuid
 
 harness = None
 session_id = None
+session = None
 cfg = {}
 echo = os.environ.get("CAIRN_AI_ECHO") == "1"
 
@@ -78,8 +79,11 @@ def ensure_harness():
 
 
 def handle_configure(message):
-    global session_id, cfg
+    global session_id, session, cfg
     close_harness()
+    # The next prompt must attach to the persisted session, not reuse a Session
+    # object owned by the harness that was just closed.
+    session = None
     cfg = dict(message)
     key = (cfg.get("api_key") or "").strip()
     # Clearing the field must actually return to the default. Leaving the old
@@ -148,6 +152,37 @@ def failure_detail(events):
     return None
 
 
+def run_turn(harness, text, on_stream):
+    """Run one turn, attaching to the persisted session when it already exists.
+
+    `harness.run(session_id=...)` creates a session. DSH persists sessions under
+    the harness home, so after a sidecar restart (configure, cancel, or a crash)
+    the same id is already there and the call fails with "already exists". The
+    SDK exposes `resume_session` for exactly that case; using `run` again was
+    what produced `DSH request failed: session … already exists` on the first
+    prompt after every reconfigure.
+    """
+    global session, session_id
+    if session is not None:
+        return session.run(text, on_notification=on_stream)
+    session = harness.start_session(session_id)
+    try:
+        return session.run(text, on_notification=on_stream)
+    except Exception as exc:
+        if "already exists" not in str(exc):
+            raise
+        session = None
+        try:
+            session = harness.resume_session(session_id)
+            return session.run(text, on_notification=on_stream)
+        except Exception:
+            # The persisted session is unusable (or still open); a new id is
+            # better than failing every prompt until the app restarts.
+            session_id = "cairn-" + uuid.uuid4().hex[:12]
+            session = harness.start_session(session_id)
+            return session.run(text, on_notification=on_stream)
+
+
 def handle_prompt(message):
     pid = message.get("id")
     text = message.get("text") or ""
@@ -206,9 +241,7 @@ def handle_prompt(message):
             emit_chunk(data.get("chunk") if isinstance(data, dict) else None)
 
     try:
-        result = ensure_harness().run(
-            text, session_id=session_id, on_notification=on_stream
-        )
+        result = run_turn(ensure_harness(), text, on_stream)
         answer = getattr(result, "final_response", "") or ""
         finish = str(getattr(result, "finish_reason", None) or "completed")
         if not answer.strip():
