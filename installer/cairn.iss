@@ -6,7 +6,7 @@
 ; extensions/ relative to its own directory, so those names are not cosmetic.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.4-beta.7"
+  #define AppVersion "0.1.4-beta.8"
 #endif
 
 ; Windows version resources are four numbers; a pre-release suffix is not one.
@@ -76,4 +76,8 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,Cairn}"; WorkingDir
 ; runtime/ is entirely ours, but Python writes __pycache__ into it at run time;
 ; removing the tree is how the uninstall actually returns to the prior state.
 ; extensions/ is deliberately not removed: a user may have added manifests.
+;
+; %LOCALAPPDATA%\Cairn\ai lives outside {app} on purpose. It holds the AI
+; configuration (protocol, endpoint, model, limits), the DSH home and session
+; logs. An upgrade must keep them, so nothing here may touch that directory.
 Type: filesandordirs; Name: "{app}\runtime"

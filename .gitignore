@@ -30,3 +30,8 @@ desktop.ini
 
 # Real-click smoke-test screenshots and logs; not source.
 /.screens/probe/
+
+# Scratch user profile used by the installer/upgrade checks (LOCALAPPDATA/APPDATA
+# are redirected here so a test cannot touch the real AI configuration).
+/.screens/profile/
+/.screens/LocalLow/

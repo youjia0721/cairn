@@ -99,7 +99,11 @@ every custom endpoint uses the value from the panel.
 
 The non-secret half of the configuration (protocol, base URL, model, limits) is persisted to
 `%LOCALAPPDATA%\Cairn\ai\config.json` — or `<CAIRN_CONFIG_DIR>/ai.json` — so it survives a
-restart. The API key is **not** in that file; it stays in the Windows Credential Manager.
+restart **and an upgrade**: that directory is outside the install directory (`{app}`), and
+neither the installer nor the uninstaller touches it. Saves are atomic and keep the previous
+file as `config.json.bak`, which is read back if the primary is truncated. The API key is
+**not** in either file; it stays in the Windows Credential Manager and is addressed by a fixed
+target, so a new version finds it too.
 
 Optional environment variables (they override the saved configuration):
 

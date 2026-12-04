@@ -1230,6 +1230,22 @@ impl Render for AssistantView {
                                 .child("Runtime ships with Cairn; no download"),
                         ),
                 )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(9.0))
+                        .text_color(p.text_faint)
+                        .child(match cairn_ai::config_file_path() {
+                            Some(path) => format!(
+                                "Stored in {} · survives upgrades · the API key stays in Windows Credential Manager.",
+                                path.display()
+                            ),
+                            None => {
+                                "The configuration file is disabled in this environment.".into()
+                            }
+                        }),
+                )
         });
 
         let context_bar = div()

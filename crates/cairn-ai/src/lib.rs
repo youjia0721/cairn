@@ -363,10 +363,25 @@ fn config_path() -> Option<PathBuf> {
     Some(runtime::ai_root().join("config.json"))
 }
 
+/// Where the non-secret AI configuration is stored. The panel shows this path
+/// so "did the upgrade keep it?" has a visible answer.
+pub fn config_file_path() -> Option<PathBuf> {
+    config_path()
+}
+
 fn load_saved_config() -> Option<SavedConfig> {
     let path = config_path()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    // The primary first, then the copy left by the previous successful save. A
+    // truncated write must not silently reset every endpoint and limit.
+    for candidate in [path.clone(), path.with_extension("json.bak")] {
+        let Ok(text) = std::fs::read_to_string(candidate) else {
+            continue;
+        };
+        if let Ok(saved) = serde_json::from_str::<SavedConfig>(&text) {
+            return Some(saved);
+        }
+    }
+    None
 }
 
 fn save_saved_config(config: &AiConfig) {
@@ -383,8 +398,21 @@ fn save_saved_config(config: &AiConfig) {
         context_window: Some(config.context_window),
         max_output_tokens: Some(config.max_output_tokens),
     };
-    if let Ok(text) = serde_json::to_string_pretty(&saved) {
-        let _ = std::fs::write(path, text);
+    let Ok(text) = serde_json::to_string_pretty(&saved) else {
+        return;
+    };
+    // Write a sibling, keep the last good file as `.bak`, then replace. An
+    // interrupted write or an AV scanner holding the old file cannot leave the
+    // configuration empty, which is what an upgrade must never do.
+    let temp = path.with_extension("json.tmp");
+    if std::fs::write(&temp, &text).is_err() {
+        return;
+    }
+    if path.exists() {
+        let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+    }
+    if std::fs::rename(&temp, &path).is_err() {
+        let _ = std::fs::write(&path, &text);
     }
 }
 
@@ -1256,6 +1284,23 @@ mod tests {
             Protocol::Gemini.normalize_base("https://generativelanguage.googleapis.com/v1beta"),
             "https://generativelanguage.googleapis.com/v1beta"
         );
+    }
+
+    #[test]
+    fn the_saved_config_round_trips_without_a_key() {
+        let saved = SavedConfig {
+            protocol: Some("openai-responses".into()),
+            base_url: Some("https://gateway.example/v1".into()),
+            model: Some("gpt-x".into()),
+            context_window: Some(128_000),
+            max_output_tokens: Some(8_192),
+        };
+        let text = serde_json::to_string(&saved).unwrap();
+        assert!(!text.contains("api_key"));
+        assert!(!text.contains("sk-"));
+        let again: SavedConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(again.protocol.as_deref(), Some("openai-responses"));
+        assert_eq!(again.context_window, Some(128_000));
     }
 
     #[test]
