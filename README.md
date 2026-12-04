@@ -2,11 +2,12 @@
 
 **A Kubernetes IDE built out of components — not screens.**
 
-Cairn is a native desktop application for Windows, written in Rust and drawn directly on the
-GPU with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), with interface
-components from [GPUI Kit](https://github.com/longbridge/gpui-kit). There is no Electron, no
-Chromium, no webview and no JavaScript runtime in the interface: the window is a single native
-process, and the UI is compiled rather than interpreted.
+Cairn is a native desktop application for Windows and Apple Silicon macOS, written in Rust and
+drawn directly on the GPU with
+[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), with interface components
+from [GPUI Kit](https://github.com/longbridge/gpui-kit). There is no Electron, no Chromium, no
+webview and no JavaScript runtime in the interface: the window is a single native process, and
+the UI is compiled rather than interpreted.
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -183,6 +184,23 @@ Download **`Cairn-0.1.4-windows-x64-setup.exe`** from
   Cairn ships its own Python and reaches for `kubectl` / `helm` only for exec, port-forward and
   Helm writes, saying so plainly when they are missing.
 
+### macOS (Apple Silicon)
+
+Download `Cairn-0.1.4-macos-arm64.zip`, unzip it, and move `Cairn.app` to `/Applications`.
+Requires **macOS 14 or newer** on Apple Silicon (the bundled DSH runtime declares
+`macosx_14_0_arm64`).
+
+This build is ad-hoc signed but **not notarised**, so Gatekeeper blocks a plain double-click on
+first launch. Either right-click the app and choose **Open**, or clear the attribute once:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Cairn.app
+```
+
+macOS bundles come from the `macOS` GitHub workflow, which compiles, packages and ad-hoc signs
+on an Apple runner. `kubectl` and `helm` are still needed for exec, port forwarding and Helm
+writes, exactly as on Windows.
+
 ### Portable
 
 Unzip `Cairn-0.1.4-windows-x64-portable.zip` anywhere and run `Cairn.exe`. Keep `runtime/` and
@@ -238,8 +256,10 @@ Cairn would rather say "not implemented" than fake a result:
 - **Delegated transports.** Port forwarding and Helm writes call the local `kubectl` / `helm`;
   Cairn implements neither SPDY multiplexing nor Helm's chart rendering. Both are disabled on
   DEMO rather than simulated.
-- **Native components are not sandboxed.** `.dll` components run with the host's trust — only a
-  process boundary would change that. A valid signature proves origin, not intent.
+- **Native components are not sandboxed, and are Windows-only.** `.dll` components run with
+  the host's trust — only a process boundary would change that — and the native loader does not
+  exist on macOS yet. `.wasm` components load on both platforms with the same SHA-256 pinning,
+  and nothing in the shipped bundle depends on a native module.
 - **`insecure-skip-tls-verify` is not supported.** Cairn fails with a message asking for a CA.
 
 All of these sit inside the component boundary: adding them does not require changing

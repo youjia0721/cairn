@@ -2,7 +2,7 @@
 
 **一个用“组件”而不是“页面”搭建起来的 Kubernetes IDE。**
 
-Cairn 是一个原生 Windows 桌面应用，用 Rust 编写，界面由
+Cairn 是一个原生桌面应用，支持 Windows 与 Apple Silicon macOS。用 Rust 编写，界面由
 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 直接画在 GPU 上，
 控件来自 [GPUI Kit](https://github.com/longbridge/gpui-kit)。
 界面里没有 Electron、没有 Chromium、没有 webview，也没有 JavaScript 运行时：
@@ -37,8 +37,9 @@ Kubernetes IDE 该做的事，Cairn 都做——浏览所有资源、看日志�
 - **第三方组件是一等公民。** 一个组件就是 manifest 加代码，key 形如
   `vendor.package/name@major`，跨边界只传 schema + JSON。它不是特权插件 API：
   运行时它就是普通 fiber，与内置集群组件地位相同。
-- **两种加载器，两级信任。** 原生 `.dll` 组件在进程内运行，必须带操作系统信任的
-  Authenticode 签名（或固定 SHA-256）。`.wasm` 组件有真正的执行边界：只有两个经过能力检查的
+- **两种加载器，两级信任。** Windows 上原生 `.dll` 组件在进程内运行，必须带操作系统信任的
+  Authenticode 签名（或固定 SHA-256）；macOS 目前只加载 `.wasm` 组件。
+  `.wasm` 组件有真正的执行边界：只有两个经过能力检查的
   导入、没有 WASI、64 MiB 内存与指令预算，`loop (br 0)` 会陷入而不是卡死窗口。
 - **组件可以只交付界面，不交付代码。** manifest 里的面板可以指向一棵声明式 JSON 视图树
   ——标题、键值、列表、徽标——由宿主用自己的主题渲染。第三方面板之所以和整个应用长得一样，
@@ -165,6 +166,22 @@ Key 不在这个文件里。
   Cairn 自带 Python，只在 exec、端口转发和 Helm 写操作时才调用 `kubectl` / `helm`，
   缺失时会明确说明。
 
+### macOS（Apple Silicon）
+
+下载 `Cairn-0.1.4-macos-arm64.zip`，解压后把 `Cairn.app` 放进 `/Applications`。
+要求 **macOS 14 或更新版本**、Apple Silicon（内置 DSH 运行时声明的平台是
+`macosx_14_0_arm64`）。
+
+这个包只做了 ad-hoc 签名、**没有公证**，所以首次双击会被 Gatekeeper 拦下。
+可以右键点击应用选择「打开」，或者执行一次：
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Cairn.app
+```
+
+macOS 包由 `macOS` 这条 GitHub workflow 在 Apple runner 上编译、打包并做 ad-hoc 签名。
+exec、端口转发与 Helm 写操作仍然需要本机的 `kubectl` / `helm`，与 Windows 相同。
+
 ### 便携版
 
 解压 `Cairn-0.1.4-windows-x64-portable.zip` 到任意目录，运行 `Cairn.exe`。
@@ -220,8 +237,9 @@ Cairn 宁愿说「未实现」，也不伪造结果：
 - **传输层是委托的。** 端口转发与 Helm 写操作调用本机 `kubectl` / `helm`；
   Cairn 自己既不实现 SPDY 多路复用，也不实现 Helm 的 chart 渲染。两者在 DEMO 上直接禁用，
   而不是模拟。
-- **原生组件没有沙箱。** `.dll` 组件以宿主信任运行——只有进程边界才能改变这一点。
-  签名证明来源，不证明意图。
+- **原生组件没有沙箱，且目前仅限 Windows。** `.dll` 组件以宿主信任运行——只有进程边界
+  才能改变这一点——而原生加载器在 macOS 上还没有实现。`.wasm` 组件在两个平台都能加载，
+  使用同一套 SHA-256 固定策略；随包发行的组件里没有任何一个依赖原生模块。
 - **不支持 `insecure-skip-tls-verify`。** Cairn 会失败，并提示提供 CA。
 
 这些都位于组件边界之内：补上它们不需要改动 `cairn-core`。

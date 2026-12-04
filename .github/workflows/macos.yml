@@ -6,7 +6,6 @@ name: macOS
 on:
   workflow_dispatch:
   push:
-    branches: [macos-port]
     tags: ["v*-macos*"]
 
 permissions:
