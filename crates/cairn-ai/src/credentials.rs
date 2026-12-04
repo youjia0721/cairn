@@ -198,15 +198,18 @@ mod mac {
             .map_err(|error| format!("cannot store the API key in the Keychain: {error}"))
     }
 
-    pub(super) fn load_key(target: &str) -> Option<String> {
-        generic_password(PasswordOptions::new_generic_password(target, ACCOUNT))
-            .ok()
-            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-            .filter(|key| !key.is_empty())
+    pub(super) fn load_key() -> Option<String> {
+        generic_password(PasswordOptions::new_generic_password(
+            CREDENTIAL_TARGET,
+            ACCOUNT,
+        ))
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        .filter(|key| !key.is_empty())
     }
 
-    pub(super) fn has_stored_key(target: &str) -> bool {
-        load_key(target).is_some()
+    pub(super) fn has_stored_key() -> bool {
+        load_key().is_some()
     }
 
     pub(super) fn delete_target(target: &str) -> Result<(), String> {

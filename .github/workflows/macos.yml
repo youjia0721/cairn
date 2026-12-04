@@ -32,6 +32,16 @@ jobs:
           rustc --version
           sw_vers
 
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-cargo-
+
       - name: Build the app
         run: cargo build --release -p cairn-app
 
