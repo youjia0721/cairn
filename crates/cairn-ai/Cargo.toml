@@ -11,3 +11,8 @@ cairn-ext = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 parking_lot = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Keychain access for the BYOK key. The Windows build talks to Credential
+# Manager through the Win32 API directly; macOS goes through this binding.
+security-framework = "3"

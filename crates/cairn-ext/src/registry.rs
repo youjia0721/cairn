@@ -215,6 +215,10 @@ impl ExtensionSet {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
                 dirs.push(parent.join("extensions"));
+                // macOS bundle: Contents/MacOS/Cairn → Contents/Resources.
+                if let Some(contents) = parent.parent() {
+                    dirs.push(contents.join("Resources").join("extensions"));
+                }
             }
         }
         if let Ok(cwd) = std::env::current_dir() {
