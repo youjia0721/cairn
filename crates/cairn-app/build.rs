@@ -72,10 +72,14 @@ fn main() {
         )
     };
     let icon_literal = icon.display().to_string().replace('\\', "\\\\");
+    // The resource *name* must be 1: that is the id Windows looks up for
+    // RT_VERSION (`VS_VERSION_INFO` is the id, not a name). Writing the literal
+    // token here makes windres store a string-named resource, which leaves the
+    // file's version properties empty even though the data block is valid.
     let rc = format!(
         r#"1 ICON "{icon_literal}"
 
-VS_VERSION_INFO VERSIONINFO
+1 VERSIONINFO
  FILEVERSION {major},{minor},{patch},0
  PRODUCTVERSION {major},{minor},{patch},0
  FILEFLAGSMASK 0x3fL
