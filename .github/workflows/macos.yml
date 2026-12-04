@@ -9,7 +9,7 @@ on:
     tags: ["v*-macos*"]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -96,9 +96,42 @@ jobs:
           echo "packaging $VERSION"
           CAIRN_VERSION="$VERSION" bash scripts/package-macos.sh
 
+      - name: Verify the bundle
+        run: |
+          APP=dist/macos/Cairn.app
+          file "$APP/Contents/MacOS/Cairn"
+          plutil -lint "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$APP/Contents/Info.plist"
+          test -x "$APP/Contents/Resources/runtime/python/bin/python"
+          "$APP/Contents/Resources/runtime/python/bin/python" -c \
+            "import deepseek_harness; print('sdk import ok')"
+          test -f "$APP/Contents/Resources/extensions/trust.json"
+          test -f "$APP/Contents/Resources/Cairn.icns"
+          codesign -dv "$APP" 2>&1 | head -6
+          du -sh "$APP"
+          shasum -a 256 dist/macos/*.zip | tee dist/macos/SHA256SUMS-macos.txt
+
       - uses: actions/upload-artifact@v4
         with:
           name: cairn-macos-arm64
-          path: dist/macos/Cairn-*-macos-arm64.zip
+          path: |
+            dist/macos/Cairn-*-macos-arm64.zip
+            dist/macos/SHA256SUMS-macos.txt
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish the prerelease
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/macos/Cairn-*-macos-arm64.zip dist/macos/SHA256SUMS-macos.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/macos/Cairn-*-macos-arm64.zip dist/macos/SHA256SUMS-macos.txt \
+              --title "Cairn ${GITHUB_REF_NAME#v} (macOS arm64, unsigned)" \
+              --prerelease --notes-file .github/macos-release-notes.md
+          fi
