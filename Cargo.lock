@@ -739,6 +739,7 @@ dependencies = [
  "cairn-core",
  "cairn-ext",
  "parking_lot",
+ "security-framework",
  "serde",
  "serde_json",
 ]

@@ -1,0 +1,137 @@
+name: macOS
+
+# Builds the arm64 .app on Apple's own runners, because a macOS bundle cannot be
+# produced or signed from Windows. The result is ad-hoc signed, not notarised:
+# see .github/macos-release-notes.md.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*-macos*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # macos-15 is the arm64 image on GitHub-hosted runners; the macos-14 label
+    # resolves to an arm64 configuration this account cannot use.
+    runs-on: macos-15
+    timeout-minutes: 60
+    # rust-toolchain.toml pins the Windows host; here the runner's own stable is
+    # what should be used.
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          sw_vers
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-cargo-
+
+      - name: Build the app
+        run: cargo build --release -p cairn-app
+
+      - name: Build the WASM example component
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --release --target wasm32-unknown-unknown \
+            --manifest-path examples/wasm-component/Cargo.toml \
+            --target-dir target/wasm-guest
+
+      - name: Stage the extensions directory
+        run: |
+          mkdir -p build/extensions/acme.wasm-hello
+          cp extensions/*.json build/extensions/
+          cp examples/wasm-component/manifest.json build/extensions/acme.wasm-hello/manifest.json
+          cp target/wasm-guest/wasm32-unknown-unknown/release/cairn_wasm_hello.wasm \
+             build/extensions/acme.wasm-hello/component.wasm
+          # The pin is computed from this build, exactly as the Windows packaging
+          # does it: a committed hash would reject a freshly compiled module.
+          PIN=$(shasum -a 256 build/extensions/acme.wasm-hello/component.wasm | cut -d' ' -f1)
+          printf '{"sha256":["%s"]}' "$PIN" > build/extensions/trust.json
+          cat build/extensions/trust.json
+
+      - name: Stage the AI runtime
+        run: |
+          curl -fsSL -o python.tar.gz \
+            "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-aarch64-apple-darwin-install_only.tar.gz"
+          mkdir -p build/runtime
+          tar -xzf python.tar.gz -C build/runtime
+          rm python.tar.gz
+          # The tarball ships bin/python3; Cairn looks for bin/python.
+          if [ ! -x build/runtime/python/bin/python ]; then
+            ln -s python3 build/runtime/python/bin/python
+          fi
+          build/runtime/python/bin/python -m pip install --no-cache-dir \
+            --disable-pip-version-check deepseek-harness-sdk==0.2.2rc2
+          build/runtime/python/bin/python -c \
+            "import sys, importlib.metadata as m, deepseek_harness; print(sys.version.split()[0], m.version('deepseek-harness-sdk'))"
+
+      - name: Trim the runtime
+        run: |
+          find build/runtime -name __pycache__ -type d -prune -exec rm -rf {} +
+          rm -rf build/runtime/python/lib/python3.12/test \
+                 build/runtime/python/lib/python3.12/idlelib \
+                 build/runtime/python/lib/python3.12/turtledemo
+          rm -rf build/runtime/python/lib/python3.12/site-packages/pip \
+                 build/runtime/python/lib/python3.12/site-packages/pip-*.dist-info
+          du -sh build/runtime
+
+      - name: Package Cairn.app
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "packaging $VERSION"
+          CAIRN_VERSION="$VERSION" bash scripts/package-macos.sh
+
+      - name: Verify the bundle
+        run: |
+          APP=dist/macos/Cairn.app
+          file "$APP/Contents/MacOS/Cairn"
+          plutil -lint "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$APP/Contents/Info.plist"
+          test -x "$APP/Contents/Resources/runtime/python/bin/python"
+          "$APP/Contents/Resources/runtime/python/bin/python" -c \
+            "import deepseek_harness; print('sdk import ok')"
+          test -f "$APP/Contents/Resources/extensions/trust.json"
+          test -f "$APP/Contents/Resources/Cairn.icns"
+          codesign -dv "$APP" 2>&1 | head -6
+          du -sh "$APP"
+          shasum -a 256 dist/macos/*.zip | tee dist/macos/SHA256SUMS-macos.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cairn-macos-arm64
+          path: |
+            dist/macos/Cairn-*-macos-arm64.zip
+            dist/macos/SHA256SUMS-macos.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish the prerelease
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/macos/Cairn-*-macos-arm64.zip dist/macos/SHA256SUMS-macos.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/macos/Cairn-*-macos-arm64.zip dist/macos/SHA256SUMS-macos.txt \
+              --title "Cairn ${GITHUB_REF_NAME#v} (macOS arm64, unsigned)" \
+              --prerelease --notes-file .github/macos-release-notes.md
+          fi

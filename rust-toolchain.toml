@@ -1,5 +1,8 @@
 # Cairn builds with the GNU toolchain on Windows: this machine has no MSVC
 # linker, and the GNU target needs nothing beyond a C compiler, which Zig or
 # MSYS2 MinGW-w64 already provide.
+#
+# The file pins the Windows toolchain, so the macOS workflow overrides it with
+# `RUSTUP_TOOLCHAIN=stable` rather than trying to express both hosts here.
 [toolchain]
 channel = "stable-x86_64-pc-windows-gnu"

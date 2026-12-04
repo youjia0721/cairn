@@ -1,10 +1,11 @@
 //! API-key storage.
 //!
-//! The key lives in the Windows Credential Manager, protected by DPAPI for the
-//! signed-in user. Cairn itself does not keep a key in `AiConfig`, on disk, or in
-//! logs. It is read only when the supervised DSH child is (re)started and handed
-//! to that process over its stdin; the child necessarily holds it while the
-//! model client is alive, but it is never written by Cairn.
+//! The key lives in the operating system's own vault: Windows Credential
+//! Manager, protected by DPAPI for the signed-in user, or the macOS Keychain.
+//! Cairn itself does not keep a key in `AiConfig`, on disk, or in logs. It is
+//! read only when the supervised DSH child is (re)started and handed to that
+//! process over its stdin; the child necessarily holds it while the model
+//! client is alive, but it is never written by Cairn.
 
 pub const CREDENTIAL_TARGET: &str = "Cairn/AI/deepseek-api-key";
 
@@ -177,22 +178,70 @@ mod win {
 #[cfg(windows)]
 use win::{delete_target, has_stored_key, load_key, save_to};
 
-#[cfg(not(windows))]
-fn save_to(_target: &str, _key: &str) -> Result<(), String> {
-    Err("secure key storage is currently implemented for Windows only".into())
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::CREDENTIAL_TARGET;
+    use security_framework::passwords::{
+        PasswordOptions, delete_generic_password, generic_password, set_generic_password,
+    };
+
+    /// The account name inside the generic-password item. The service is the
+    /// credential target, so `security find-generic-password -s Cairn/AI/...`
+    /// shows exactly one entry, as the Credential Manager target does.
+    const ACCOUNT: &str = "api-key";
+
+    /// `errSecItemNotFound`: deleting a key that is not there is a success.
+    const ITEM_NOT_FOUND: i32 = -25300;
+
+    pub(super) fn save_to(target: &str, key: &str) -> Result<(), String> {
+        set_generic_password(target, ACCOUNT, key.as_bytes())
+            .map_err(|error| format!("cannot store the API key in the Keychain: {error}"))
+    }
+
+    pub(super) fn load_key() -> Option<String> {
+        generic_password(PasswordOptions::new_generic_password(
+            CREDENTIAL_TARGET,
+            ACCOUNT,
+        ))
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        .filter(|key| !key.is_empty())
+    }
+
+    pub(super) fn has_stored_key() -> bool {
+        load_key().is_some()
+    }
+
+    pub(super) fn delete_target(target: &str) -> Result<(), String> {
+        match delete_generic_password(target, ACCOUNT) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
+            Err(error) => Err(format!(
+                "cannot delete the API key from the Keychain: {error}"
+            )),
+        }
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+use mac::{delete_target, has_stored_key, load_key, save_to};
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn save_to(_target: &str, _key: &str) -> Result<(), String> {
+    Err("secure key storage is currently implemented for Windows and macOS".into())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn load_key() -> Option<String> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn has_stored_key() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn delete_target(_target: &str) -> Result<(), String> {
     Ok(())
 }

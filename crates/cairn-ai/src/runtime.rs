@@ -12,10 +12,18 @@ use std::path::{Path, PathBuf};
 pub const SDK_VERSION: &str = "0.2.2rc2";
 
 pub fn ai_root() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
+    // Per-user application data, never the install directory: the AI session
+    // state and the provider overlay must survive an upgrade.
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library").join("Application Support"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("Cairn").join("ai")
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    base.unwrap_or_else(std::env::temp_dir).join("Cairn").join("ai")
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +44,11 @@ pub fn bundled_python() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             roots.push(parent.to_path_buf());
+            // A macOS bundle keeps the payload in Contents/Resources, next to
+            // (not inside) Contents/MacOS where the executable lives.
+            if let Some(contents) = parent.parent() {
+                roots.push(contents.join("Resources"));
+            }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
