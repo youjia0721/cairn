@@ -902,7 +902,7 @@ impl DetailView {
                 el.child(action_button(
                     "open-exec",
                     IconName::SquareTerminal,
-                    "Exec",
+                    "Terminal",
                     p.success,
                     move |_, window, cx| {
                         let namespace = namespace.clone();

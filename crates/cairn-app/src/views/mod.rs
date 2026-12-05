@@ -5,7 +5,6 @@ pub mod composition;
 pub mod create;
 pub mod declarative;
 pub mod detail;
-pub mod exec;
 pub mod extensions;
 pub mod helm;
 pub mod logs;
@@ -14,6 +13,7 @@ pub mod portforward;
 pub mod resources;
 pub mod settings;
 pub mod assistant;
+pub mod terminal;
 
 use cairn_core::Context as CoreContext;
 use cairn_kube::ClusterHandle;
@@ -170,11 +170,12 @@ pub fn create(
             .into(),
         TabKind::Terminal { namespace, pod } => cx
             .new(|cx| {
-                exec::ExecView::new(
+                terminal::TerminalView::new(
                     workbench,
                     core,
                     namespace.clone(),
                     pod.clone(),
+                    seed,
                     cx,
                 )
             })

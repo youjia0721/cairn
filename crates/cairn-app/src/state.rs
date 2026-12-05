@@ -132,6 +132,13 @@ impl TabKind {
                 container: None,
             });
         }
+        if let Some(rest) = spec.strip_prefix("term:") {
+            let (namespace, pod) = rest.split_once('/')?;
+            return Some(TabKind::Terminal {
+                namespace: namespace.to_string(),
+                pod: pod.to_string(),
+            });
+        }
         let (kind, namespace) = match spec.split_once(':') {
             Some((k, ns)) => (k, Some(ns.to_string())),
             None => (spec, None),
@@ -149,7 +156,7 @@ impl TabKind {
             TabKind::Catalog => "Catalog".into(),
             TabKind::Resources { kind, .. } => plural(kind),
             TabKind::Logs { pod, .. } => format!("Logs · {pod}"),
-            TabKind::Terminal { pod, .. } => format!("Exec · {}", short_pod(pod)),
+            TabKind::Terminal { pod, .. } => format!("Terminal · {}", short_pod(pod)),
             TabKind::Create => "Create resource".into(),
             TabKind::PortForwards => "Port forwards".into(),
             TabKind::Events => "Events".into(),

@@ -169,6 +169,24 @@ pub struct KubeClient {
     base: String,
     auth: Arc<Auth>,
     agent: ureq::Agent,
+    /// The same TLS configuration the agent uses, kept for transports that
+    /// cannot go through `ureq` — the WebSocket exec channel needs a raw stream
+    /// with the client certificate and the cluster CA already applied.
+    tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl Clone for KubeClient {
+    /// Cheap: the agent, the credential state and the TLS configuration are
+    /// already shared. The terminal pane keeps one for its connection attempt
+    /// after the cluster handle itself is no longer borrowed.
+    fn clone(&self) -> Self {
+        KubeClient {
+            base: self.base.clone(),
+            auth: self.auth.clone(),
+            agent: self.agent.clone(),
+            tls: self.tls.clone(),
+        }
+    }
 }
 
 impl KubeClient {
@@ -203,15 +221,35 @@ impl KubeClient {
             .timeout_write(Duration::from_secs(30))
             .user_agent("cairn/0.1 (+gpui)");
 
-        if context.server.starts_with("https://") {
-            builder = builder.tls_config(tls_config(context, identity)?);
-        }
+        let tls = if context.server.starts_with("https://") {
+            let tls = tls_config(context, identity)?;
+            builder = builder.tls_config(tls.clone());
+            Some(tls)
+        } else {
+            None
+        };
 
         Ok(KubeClient {
             base: context.server.trim_end_matches('/').to_string(),
             auth: Arc::new(Auth::new(context, &material)),
             agent: builder.build(),
+            tls,
         })
+    }
+
+    /// The credential as an HTTP header value, for the exec WebSocket.
+    pub(crate) fn authorization(&self) -> Option<String> {
+        self.auth.header()
+    }
+
+    /// The API server root, without a trailing slash.
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// The TLS configuration, if the server is HTTPS.
+    pub(crate) fn tls(&self) -> Option<Arc<rustls::ClientConfig>> {
+        self.tls.clone()
     }
 
     /// Which mechanism this connection authenticates with. Shown in the

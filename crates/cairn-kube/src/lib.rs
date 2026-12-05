@@ -14,6 +14,7 @@ pub mod mock;
 pub mod object;
 pub mod rollout;
 pub mod store;
+pub mod terminal;
 
 pub use client::{ClientError, KubeClient};
 pub use cluster::{ClusterHandle, ClusterInfo, ConnectionStatus};
