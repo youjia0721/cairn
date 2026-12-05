@@ -35,3 +35,6 @@ desktop.ini
 # are redirected here so a test cannot touch the real AI configuration).
 /.screens/profile/
 /.screens/LocalLow/
+
+# Compiled Python caches; `python -m py_compile` writes them next to scripts.
+__pycache__/

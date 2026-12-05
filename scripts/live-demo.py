@@ -22,9 +22,11 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import hashlib
 import json
 import math
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -473,12 +475,234 @@ def pod_logs(namespace, pod, container, previous, tail):
     return "\n".join(rows) + "\n"
 
 
+# --- exec WebSocket -------------------------------------------------------
+#
+# Cairn's terminal speaks the Kubernetes v4 channel protocol. A real cluster
+# answers it with a pty; this server cannot (there is no pty to allocate), so it
+# answers with a small simulated shell instead. The framing is the real one, so
+# the client path under test is the production path: a WebSocket upgrade, a
+# binary frame per input, channel bytes in front of every payload, and a status
+# object on channel 3 when the shell exits. The shell itself says it is
+# simulated, because presenting it as a pty would be a lie.
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class WebSocket:
+    """Just enough RFC 6455 for the exec channel: binary frames, ping, close."""
+
+    def __init__(self, rfile, wfile):
+        self.rfile = rfile
+        self.wfile = wfile
+
+    def _read_exact(self, count):
+        data = self.rfile.read(count)
+        if len(data) != count:
+            raise EOFError("socket closed")
+        return data
+
+    def read(self):
+        first = self._read_exact(2)
+        opcode = first[0] & 0x0F
+        masked = first[1] & 0x80
+        length = first[1] & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", self._read_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", self._read_exact(8))[0]
+        mask = self._read_exact(4) if masked else b""
+        payload = bytearray(self._read_exact(length))
+        if masked:
+            for index in range(length):
+                payload[index] ^= mask[index % 4]
+        return opcode, bytes(payload)
+
+    def send(self, opcode, payload=b""):
+        header = bytearray([0x80 | opcode])
+        length = len(payload)
+        if length < 126:
+            header.append(length)
+        elif length < 65536:
+            header.append(126)
+            header += struct.pack(">H", length)
+        else:
+            header.append(127)
+            header += struct.pack(">Q", length)
+        self.wfile.write(bytes(header) + payload)
+        self.wfile.flush()
+
+    def binary(self, channel, payload):
+        self.send(0x2, bytes([channel]) + payload)
+
+    def close(self, code=1000):
+        self.send(0x8, struct.pack(">H", code))
+
+
+class Shell:
+    """A line editor, not a pty: no cursor addressing, no full-screen apps."""
+
+    PROMPT = b"\x1b[32mcairn-sim\x1b[0m \x1b[90m(demo)\x1b[0m $ "
+
+    def __init__(self, socket):
+        self.socket = socket
+        self.line = bytearray()
+        self.cols, self.rows = 80, 24
+        self.escape = False
+
+    def write(self, text):
+        self.socket.binary(1, text.encode("utf-8") if isinstance(text, str) else text)
+
+    def run(self):
+        self.write(
+            "\x1b[1mcairn simulated shell\x1b[0m\r\n"
+            "\x1b[90mThis demo endpoint is not a pty: type help, echo, ls, colors, clear or exit.\x1b[0m\r\n"
+            "\x1b[90mA real cluster runs /bin/sh with a real terminal, so vim/top work there.\x1b[0m\r\n\r\n"
+        )
+        self.write(self.PROMPT)
+        while True:
+            try:
+                opcode, frame = self.socket.read()
+            except (EOFError, OSError):
+                return
+            if opcode == 0x8:
+                return
+            if opcode == 0x9:
+                self.socket.send(0xA, frame)
+                continue
+            if opcode != 0x2 or not frame:
+                continue
+            channel, payload = frame[0], frame[1:]
+            if channel == 4:
+                self.resize(payload)
+                continue
+            if channel != 0:
+                continue
+            if not self.feed(payload):
+                return
+
+    def resize(self, payload):
+        try:
+            size = json.loads(payload.decode("utf-8"))
+            self.cols = int(size.get("Width", self.cols))
+            self.rows = int(size.get("Height", self.rows))
+        except (ValueError, TypeError, UnicodeDecodeError):
+            return
+        # Redraw through the emulator so a resize is visible on screen.
+        self.write(
+            "\x1b[2J\x1b[H\x1b[36m[demo] pty size is now %dx%d\x1b[0m\r\n"
+            % (self.cols, self.rows)
+        )
+        self.write(self.PROMPT)
+
+    def feed(self, data):
+        for byte in data:
+            if self.escape:
+                # Swallow CSI/SS3 sequences: the demo shell has no cursor keys.
+                if 0x40 <= byte <= 0x7E and byte not in (0x5B, 0x4F):
+                    self.escape = False
+                continue
+            if byte == 0x1B:
+                self.escape = True
+            elif byte in (0x0D, 0x0A):
+                line = self.line.decode("utf-8", "replace").strip()
+                self.line.clear()
+                self.write("\r\n")
+                if not self.command(line):
+                    return False
+                self.write(self.PROMPT)
+            elif byte in (0x7F, 0x08):
+                if self.line:
+                    self.line.pop()
+                    self.write("\b \b")
+            elif byte == 0x03:
+                self.line.clear()
+                self.write("^C\r\n")
+                self.write(self.PROMPT)
+            elif byte == 0x04:
+                return self.exit("Success", 0)
+            elif byte >= 0x20:
+                self.line.append(byte)
+                self.write(bytes([byte]))
+        return True
+
+    def exit(self, verdict, code):
+        self.write("\r\n")
+        self.socket.binary(
+            3,
+            json.dumps({
+                "status": verdict,
+                "code": code,
+                "message": "simulated shell exited",
+            }).encode("utf-8"),
+        )
+        self.socket.close()
+        return False
+
+    def command(self, line):
+        if not line:
+            return True
+        name, _, rest = line.partition(" ")
+        if name in ("exit", "quit"):
+            return self.exit("Success", 0)
+        if name == "help":
+            self.write(
+                "commands: help, echo, ls, pwd, seq N, uname, colors, clear, exit\r\n"
+            )
+        elif name == "echo":
+            self.write(rest + "\r\n")
+        elif name == "pwd":
+            self.write("/demo/workspace\r\n")
+        elif name == "ls":
+            self.write(
+                "\x1b[34mapp\x1b[0m  \x1b[32mconfig\x1b[0m  \x1b[1mREADME.md\x1b[0m  "
+                "\x1b[33mdata.json\x1b[0m\r\n"
+            )
+        elif name == "seq":
+            try:
+                count = max(1, min(1000, int(rest.strip() or "10")))
+            except ValueError:
+                count = 10
+            for number in range(1, count + 1):
+                self.write("%d\r\n" % number)
+        elif name == "uname":
+            self.write("Linux cairn-demo 1.0.0 #demo (simulated shell, not a pty)\r\n")
+        elif name == "colors":
+            for index in range(16):
+                self.write("\x1b[48;5;%dm %2d \x1b[0m" % (index, index))
+            self.write("\r\n")
+        elif name == "clear":
+            self.write("\x1b[2J\x1b[H")
+        else:
+            self.write("sh: %s: command not found (simulated shell)\r\n" % name)
+        return True
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
         # Stem the default stderr noise; the app's own traffic log is below.
         pass
+
+    def websocket_exec(self, path):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if not key:
+            return self.send_text(400, "missing Sec-WebSocket-Key")
+        accept = base64.b64encode(
+            hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        # A client that offers a subprotocol refuses a server that ignores it.
+        offered = self.headers.get("Sec-WebSocket-Protocol") or "v4.channel.k8s.io"
+        self.send_header("Sec-WebSocket-Protocol", offered.split(",")[0].strip())
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+        Shell(WebSocket(self.rfile, self.wfile)).run()
+        print("[%s] exec     session closed" % datetime.now().strftime("%H:%M:%S"), flush=True)
 
     def send_json(self, status, payload):
         body = json.dumps(payload).encode("utf-8")
@@ -517,6 +741,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path.rstrip("/") or "/"
         self.traffic("GET", path)
+
+        if path.endswith("/exec") and self.headers.get("Upgrade"):
+            return self.websocket_exec(path)
 
         if path == "/version":
             return self.send_json(200, {"gitVersion": VERSION, "platform": "linux/amd64"})
