@@ -134,7 +134,11 @@ Key 不在这个文件里。
 **排障**
 
 - **日志**：走 `pods/log`，支持容器选择、Previous、级别着色、文本过滤、跟随/暂停、行数统计。
-- **Exec**：在 Pod 内执行命令；有集群时委托 `kubectl exec`，没有集群时是明确标注的模拟 shell。
+- **终端**：在 Pod 内运行真正的 pty，走 Kubernetes WebSocket 通道协议
+  （`v4.channel.k8s.io`），带 VT 模拟器、真彩色、滚动历史与实时窗口尺寸协商，
+  `vim`、`top`、`less` 都能正常使用；会话结束会说明原因。
+![终端：真正的 pty、ANSI 颜色与已协商的窗口尺寸](docs/screens/terminal.png)
+
 - **端口转发**：每条转发都是一个组件 fiber，卸载时结束自己的子进程——
   停止、关闭面板、停用集群都收敛到同一个 retire。
 - **指标**：来自 metrics-server，折回对象上，表格、节点条与总览读同一个来源。
@@ -229,9 +233,10 @@ Cairn.exe --diagnose
 
 Cairn 宁愿说「未实现」，也不伪造结果：
 
-- **暂时没有真正的 PTY 终端。** Exec 一次执行一条命令（`sh -c`）：没有光标寻址，
-  跑不了 `vim` / `top`，也没有窗口大小协商。真正的终端需要 SPDY/WebSocket 多路复用
-  加一个终端模拟器，那是一个独立子系统。
+- **终端要求 Kubernetes 1.30 或更新版本。** Exec 直接使用 WebSocket 通道协议，而不是调用
+  `kubectl`，这正是它能拿到真 pty 的原因；但 1.30 之前的 API server 只提供 SPDY。
+  Cairn 会如实报告这次拒绝，而不会悄悄退回逐条命令的模式。从 1.35 起，WebSocket 升级还需要
+  在 `pods/exec` 上具备 `create` 权限（除 `get` 之外）。
 - **轮询而不是 watch。** 每种资源每 3 秒一次 list，失败时退避。语义确定、不会静默失效，
   但在超大集群上不是延迟最低的方案。
 - **传输层是委托的。** 端口转发与 Helm 写操作调用本机 `kubectl` / `helm`；

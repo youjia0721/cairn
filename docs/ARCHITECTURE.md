@@ -208,11 +208,17 @@ work on the caller's thread — which is the UI thread when the chip is clicked 
 for as long as the API server took, and for the full read timeout of every request when it never
 answered at all.
 
-The Exec panel knows which backend it has: with a client it delegates to `kubectl exec`,
-without one it uses a simulated shell — because SPDY multiplexing should not pretend to have
-been implemented. Port forwarding and Helm writes are the same: they delegate to the local
-`kubectl` / `helm` respectively, and DEMO refuses outright rather than passing synthetic data
-off as success.
+The terminal does not delegate. `cairn-kube::terminal` upgrades `/pods/<pod>/exec` to a
+WebSocket and speaks the `v4.channel.k8s.io` framing itself — stdin on 0, stdout on 1, stderr
+on 2, a JSON status on 3, resize on 4 — over the same rustls configuration the HTTP client
+uses, so the client certificate and the cluster CA apply unchanged. The remote side is a pty,
+which is why full-screen programs work. The socket lives on its own thread behind two
+channels; `Drop` closes it and joins, so closing the pane is the inverse of opening it. This
+requires an API server that offers WebSocket exec (Kubernetes 1.30 and later); older clusters
+answer the upgrade with an error, and the pane reports it rather than pretending. Port
+forwarding and Helm writes still delegate to the local `kubectl` / `helm`, and DEMO refuses
+outright rather than passing synthetic data off as success — its terminal is an explicitly
+labelled simulated shell, since there is no pty to allocate.
 
 A port forward is not a bare process lying around: each one is loaded as the
 `cairn.net/port-forward@1` component through `use_component`, declares its dependency with

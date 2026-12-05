@@ -39,7 +39,7 @@ Legend: ✅ first-class · 🟡 partial / delegated · ❌ absent · — not app
 | Create from YAML | ✅ | ✅ form or YAML | Cairn is YAML-only by design. |
 | Delete / scale / restart / rollback | ✅ | ✅ | Cairn also has CronJob suspend and run-now. |
 | Logs | 🟡 single pod, follow/pause/previous/filter/container | ✅ + combined workload logs + default-container annotation | Freelens 2.1 opens one tab for all pods of a Deployment/StatefulSet/DaemonSet/Job/ReplicaSet, interleaved by time. |
-| Exec / terminal | 🟡 one command at a time through local `kubectl` | ✅ interactive PTY, shell/attach, node shell, ephemeral debug | The largest single gap. |
+| Exec / terminal | 🟡 real PTY over WebSocket (Kubernetes 1.30+); no SPDY fallback, no node shell or ephemeral debug | ✅ interactive PTY, shell/attach, node shell, ephemeral debug | Was the largest gap; the stream exists now, the variants do not. |
 | Port forwarding | 🟡 local `kubectl port-forward` child process | ✅ native proxy/UI | Cairn manages it as a fiber with a real inverse, which is the right lifecycle. |
 | Helm | 🟡 releases from Secrets; install/upgrade/rollback/uninstall via local `helm` | ✅ releases read from the API; bundled `helm` writes | Cairn fails honestly when `helm` is missing. |
 | Metrics | 🟡 `metrics.k8s.io` (metrics-server) only | ✅ Prometheus Operator, GKE Managed Prometheus, auto-detect | Freelens charts survive clusters without node-exporter. |
@@ -69,8 +69,11 @@ node shell through a privileged pod, and `Debug…` which adds an ephemeral cont
 opens a terminal on it. It also lets the shell be configured (PowerShell, WSL, `/bin/sh`)
 and keeps tabs alive while navigating.
 
-Cairn's Exec pane runs one command through `kubectl exec` and prints the result. That is
-useful for `ls`, but it cannot host `top`, `vim`, a debugger, or an interactive session.
+Cairn now has the byte stream: the terminal upgrades `/pods/<pod>/exec` to WebSocket
+(`v4.channel.k8s.io`) and runs a VT emulator with resize on channel 4, so `top`, `vim` and an
+interactive shell work on Kubernetes 1.30+. Still missing from the list below: a reader-side
+SPDY fallback for older API servers, a real xterm-class emulator with selection/copy, and the
+node-shell / `Debug…` variants that reuse this surface with another target.
 
 What to borrow:
 

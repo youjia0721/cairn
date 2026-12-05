@@ -150,8 +150,11 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 
 - **Logs** through `pods/log` with container selection, Previous, severity colouring, filtering,
   follow/pause and line counts.
-- **Exec** inside a pod; with a cluster it delegates to `kubectl exec`, without one it is an
-  explicitly simulated shell.
+- **Terminal** inside a pod: a real pty over the Kubernetes WebSocket channel protocol
+  (`v4.channel.k8s.io`), with a VT emulator, true-colour output, scrollback and live window-size
+  negotiation, so `vim`, `top` and `less` behave. A failed turn or a closed shell reports why.
+![Terminal: a real pty, ANSI colours and a resized grid](docs/screens/terminal.png)
+
 - **Port forwarding**, each forward mounted as a component fiber that kills its child process on
   teardown — stopping, closing the panel and disabling the cluster converge on the same retire.
 - **Metrics** from metrics-server, folded onto the objects so tables, node bars and the overview
@@ -248,9 +251,11 @@ same report and the full error chain go to `%APPDATA%\cairn\startup.log`.
 
 Cairn would rather say "not implemented" than fake a result:
 
-- **No PTY terminal yet.** Exec runs one command at a time (`sh -c`): no cursor addressing, no
-  `vim` or `top`, no window-size negotiation. A real terminal needs SPDY/WebSocket multiplexing
-  plus an emulator, and that is a subsystem of its own.
+- **The terminal needs Kubernetes 1.30 or newer.** Exec speaks the WebSocket channel protocol
+  directly instead of shelling out to `kubectl`, which is what makes a real pty possible — but
+  API servers before 1.30 expose exec only over SPDY. Cairn reports that refusal rather than
+  quietly falling back to a line-oriented command runner. Since 1.35 the upgrade also needs
+  `create` on `pods/exec`, in addition to `get`.
 - **Polling, not watch.** One list request per kind every 3 seconds, backing off on failure.
   Deterministic and never silently dead, but not the lowest-latency option at large scale.
 - **Delegated transports.** Port forwarding and Helm writes call the local `kubectl` / `helm`;
