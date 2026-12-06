@@ -66,6 +66,15 @@ impl Render for OverviewView {
         let store = cluster.store();
         let summary: Summary = store.summary();
         let history = cluster.metrics_history();
+        let provider = cluster.metrics_provider();
+        let metrics_note = if provider.available {
+            String::new()
+        } else {
+            match &provider.provider {
+                Some(info) => format!("{} · no data", info.name),
+                None => "no metrics provider".to_string(),
+            }
+        };
         let info = cluster.info().clone();
         let nodes = store.list("Node", None);
         let events = store.list("Event", None);
@@ -120,6 +129,7 @@ impl Render for OverviewView {
             p.accent,
             &history.points.iter().map(|point| point.cpu).collect::<Vec<_>>(),
             history.available,
+            &metrics_note,
         ));
         cards.push(usage_card(
             cx,
@@ -130,6 +140,7 @@ impl Render for OverviewView {
             p.purple,
             &history.points.iter().map(|point| point.mem).collect::<Vec<_>>(),
             history.available,
+            &metrics_note,
         ));
 
         let node_rows: Vec<AnyElement> = nodes
@@ -380,16 +391,27 @@ fn compact_mem(mib: i64) -> String {
     }
 }
 
-fn sparkline(cx: &App, series: &[f32], color: gpui_kit::Rgba, available: bool) -> AnyElement {
+fn sparkline(
+    cx: &App,
+    series: &[f32],
+    color: gpui_kit::Rgba,
+    available: bool,
+    unavailable: &str,
+) -> AnyElement {
     let p = palette(cx);
     if !available {
+        let note = if unavailable.is_empty() {
+            "no metrics"
+        } else {
+            unavailable
+        };
         return div()
             .flex()
             .items_center()
             .h(px(20.0))
             .text_size(px(9.5))
             .text_color(p.text_faint)
-            .child("no metrics-server")
+            .child(note.to_string())
             .into_any_element();
     }
     if series.len() < 2 {
@@ -478,6 +500,7 @@ fn usage_card(
     color: gpui_kit::Rgba,
     series: &[f32],
     available: bool,
+    unavailable: &str,
 ) -> AnyElement {
     let p = palette(cx);
     div()
@@ -520,7 +543,7 @@ fn usage_card(
                 .text_color(p.text_muted)
                 .child(detail),
         )
-        .child(sparkline(cx, series, color, available))
+        .child(sparkline(cx, series, color, available, unavailable))
         .into_any_element()
 }
 

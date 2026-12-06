@@ -68,23 +68,27 @@ fn sync_metrics(client: &KubeClient, store: &Store) -> Option<usize> {
     Some(store.apply_metrics(&samples))
 }
 
-/// Record a cluster-wide sample for the sparklines.
-fn record_sample(handle: &ClusterHandle, store: &Store, available: bool) {
-    let summary = store.summary();
-    let percent = |used: i64, capacity: i64| {
-        if capacity <= 0 {
-            0.0
-        } else {
-            (used as f32 / capacity as f32) * 100.0
-        }
-    };
-    handle.push_metric(
-        crate::cluster::MetricPoint {
-            cpu: percent(summary.cpu_used, summary.cpu_capacity),
-            mem: percent(summary.mem_used, summary.mem_capacity),
-        },
-        available,
-    );
+/// The built-in provider. It becomes one of two sources the UI can show; a
+/// Prometheus component replaces it by marking the handle external.
+fn metrics_server_info() -> crate::metrics::ProviderInfo {
+    crate::metrics::ProviderInfo {
+        name: "metrics-server".into(),
+        endpoint: None,
+        detail: "metrics.k8s.io · one-minute window · nodes and pods".into(),
+    }
+}
+
+/// One metrics round from the built-in provider, unless a component owns it.
+fn poll_builtin_metrics(handle: &ClusterHandle, client: &KubeClient, store: &Store) {
+    if handle.has_external_metrics() {
+        return;
+    }
+    let available = sync_metrics(client, store).is_some();
+    handle.set_metrics_provider(metrics_server_info());
+    handle.set_metrics_available(available);
+    if available {
+        handle.set_metrics_error(None);
+    }
 }
 
 /// Start a connection and return at once.
@@ -166,8 +170,8 @@ fn connect(handle: ClusterHandle, context: KubeContext, store: Arc<Store>, stop:
     if let Some(version) = probe {
         handle.set_version(version);
     }
-    let metrics = sync_metrics(&client, &store);
-    record_sample(&handle, &store, metrics.is_some());
+    poll_builtin_metrics(&handle, &client, &store);
+    handle.record_usage_sample();
     match &error {
         Some(error) if synced == 0 => {
             handle.mark_failed(format!("cannot reach {}: {error}", handle.info().server), 0);
@@ -182,8 +186,8 @@ fn connect(handle: ClusterHandle, context: KubeContext, store: Arc<Store>, stop:
             break;
         }
         let (synced, error) = sync_once(&client, &store);
-        let metrics = sync_metrics(&client, &store);
-        record_sample(&handle, &store, metrics.is_some());
+        poll_builtin_metrics(&handle, &client, &store);
+        handle.record_usage_sample();
         match error {
             None => handle.mark_connected(synced),
             Some(error) => {

@@ -21,3 +21,6 @@ flate2 = "1"
 # The exec channel protocol is a WebSocket; TLS is already handled by rustls
 # above, so no TLS feature is enabled here.
 tungstenite = "0.30"
+# Secret certificates are X.509: subject, issuer, SANs and the validity window
+# are what an operator checks before trusting a TLS secret.
+x509-parser = "0.17"

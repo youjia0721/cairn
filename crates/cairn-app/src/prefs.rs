@@ -17,6 +17,9 @@ use std::sync::{Mutex, OnceLock};
 struct Prefs {
     /// Hidden column titles, keyed by resource kind.
     hidden: BTreeMap<String, BTreeSet<String>>,
+    /// Prometheus endpoint for the metrics provider; empty means the built-in
+    /// metrics-server source stays in charge.
+    prometheus_url: Option<String>,
 }
 
 static PREFS: OnceLock<Mutex<Prefs>> = OnceLock::new();
@@ -53,6 +56,12 @@ fn decode(text: &str) -> Prefs {
         Err(_) => return Prefs::default(),
     };
     let mut prefs = Prefs::default();
+    prefs.prometheus_url = value
+        .get("prometheus_url")
+        .and_then(|url| url.as_str())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
     if let Some(columns) = value.get("columns").and_then(|c| c.as_object()) {
         for (kind, titles) in columns {
             let set: BTreeSet<String> = titles
@@ -88,7 +97,18 @@ fn encode(prefs: &Prefs) -> String {
             ),
         );
     }
-    serde_json::json!({ "columns": columns }).to_string()
+    let mut document = serde_json::Map::new();
+    document.insert(
+        "columns".into(),
+        serde_json::Value::Object(columns),
+    );
+    if let Some(url) = &prefs.prometheus_url {
+        document.insert(
+            "prometheus_url".into(),
+            serde_json::Value::String(url.clone()),
+        );
+    }
+    serde_json::Value::Object(document).to_string()
 }
 
 fn load() -> Prefs {
@@ -109,6 +129,24 @@ fn save(prefs: &Prefs) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(&path, encode(prefs));
+}
+
+/// The Prometheus endpoint the operator configured, if any.
+pub fn prometheus_url() -> Option<String> {
+    store()
+        .lock()
+        .ok()
+        .and_then(|prefs| prefs.prometheus_url.clone())
+}
+
+pub fn set_prometheus_url(url: Option<String>) {
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    prefs.prometheus_url = url
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty());
+    save(&prefs);
 }
 
 /// The columns the operator has hidden for this kind.
@@ -149,7 +187,13 @@ mod tests {
 
     #[test]
     fn preferences_round_trip() {
-        let prefs = decode(r#"{"columns":{"Deployment":["Labels","Images"]}}"#);
+        let prefs = decode(
+            r#"{"columns":{"Deployment":["Labels","Images"]},"prometheus_url":"http://localhost:9090"}"#,
+        );
+        assert_eq!(
+            prefs.prometheus_url.as_deref(),
+            Some("http://localhost:9090")
+        );
         assert_eq!(
             prefs.hidden.get("Deployment").map(|set| set.len()),
             Some(2)

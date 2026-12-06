@@ -2,6 +2,7 @@
 //! components that turn a connection into a coeffect.
 
 pub mod api;
+pub mod certificate;
 pub mod client;
 pub mod cluster;
 pub mod component;
@@ -24,3 +25,4 @@ pub use component::{
 };
 pub use object::{Category, Column, KINDS, Resource, Summary, columns_for, kind_info};
 pub use store::Store;
+pub mod prometheus;

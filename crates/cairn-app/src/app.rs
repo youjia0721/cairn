@@ -719,6 +719,18 @@ impl Cairn {
         cx.notify();
     }
 
+    /// Point the metrics provider at a Prometheus endpoint, or clear it to let
+    /// the built-in metrics-server source take over again. Only the prometheus
+    /// entry changes; the cluster, the panes and the extensions keep running.
+    pub fn set_prometheus_url(&mut self, url: Option<String>, cx: &mut Context<Self>) {
+        crate::startup::note(format!(
+            "metrics provider: {}",
+            url.as_deref().unwrap_or("metrics-server")
+        ));
+        self.workspace.set_prometheus_url(url);
+        cx.notify();
+    }
+
     /// Switch the cluster component's configuration. The loader rebuilds the
     /// fiber, every pane reacts, and nothing else in the process is disturbed.
     pub fn connect(&mut self, source: cairn_kube::ClusterSource, cx: &mut Context<Self>) {

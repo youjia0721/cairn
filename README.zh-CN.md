@@ -121,12 +121,17 @@ Key 不在这个文件里。
 **浏览与操作**
 
 - 资源表：列、排序、过滤、命名空间筛选，列偏好按类型记住并跨重启保留。
+  类型专属列包括 Pod 端口、Ingress Class 与 Node Kernel。
 - 详情抽屉：元数据、标签、容器、conditions、rollout、routing、事件与高亮 YAML。
-  **编辑后 Apply** 在 LIVE 上走真实 `PUT`。
+  **编辑后 Apply** 在 LIVE 上走真实 `PUT`。值可一键复制，`kubectl apply` 留下的
+  last-applied 配置会单独展示。
 - Pod 的每个容器一张卡片：状态、重启、镜像、端口、挂载、探针、requests/limits、
   实时 CPU/内存与 sparkline。
+- 用量数据默认来自 `metrics.k8s.io`，也可以在设置里填 Prometheus 端点；没有人应答时
+  卡片会如实说明，而不是画一条让人安心的空曲线。
 - 常用类型有专门视图：Job/CronJob、Service、Ingress、RBAC、ConfigMap、Secret（默认掩码，
-  可在本地解码）、PVC/PV、HPA、Node。
+  可在本地解码；TLS PEM 会解析出 subject、issuer、SAN、序列号与有效期，并标出过期证书）、
+  PVC/PV、HPA、Node。
 - 有意义的写操作：删除（二次确认）、经 `/scale` 子资源扩缩容、用 `restartedAt` 注解重启，
   以及从 ReplicaSet 历史回滚 Deployment——与 `kubectl rollout undo` 一样整份替换 template。
 - **Create**：从 YAML 模板创建任意对象（`Ctrl+K → New resource`）。
@@ -239,6 +244,9 @@ Cairn 宁愿说「未实现」，也不伪造结果：
   在 `pods/exec` 上具备 `create` 权限（除 `get` 之外）。
 - **轮询而不是 watch。** 每种资源每 3 秒一次 list，失败时退避。语义确定、不会静默失效，
   但在超大集群上不是延迟最低的方案。
+- **Prometheus 需要手动配置，不会自动发现。** Cairn 查询你填写的 Prometheus HTTP query API，
+  不会自动发现 Prometheus Operator 或 GKE Managed Prometheus，也不读取 recording rules。
+  未填端点时使用内置 metrics-server；两者都无应答时概览页会说明。
 - **传输层是委托的。** 端口转发与 Helm 写操作调用本机 `kubectl` / `helm`；
   Cairn 自己既不实现 SPDY 多路复用，也不实现 Helm 的 chart 渲染。两者在 DEMO 上直接禁用，
   而不是模拟。
@@ -256,7 +264,7 @@ Cairn 宁愿说「未实现」，也不伪造结果：
 cargo test --workspace
 ```
 
-工作区共 162 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
+工作区共 183 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
 reconciliation 不动点、hot swap 回滚）、Kubernetes 客户端对本地 HTTP 服务器的行为
 （list 解析、CRD discovery、指标折算、凭据与 401 路径）、组件边界（key 命名、schema 校验、
 能力拒绝、原生与 WASM 加载器、信任策略）、AI sidecar 协议，以及 UI 的纯函数。

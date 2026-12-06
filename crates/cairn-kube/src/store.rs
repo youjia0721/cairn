@@ -136,7 +136,23 @@ impl Store {
             let keep: std::collections::HashSet<String> =
                 items.iter().map(|r| r.uid.clone()).collect();
             map.retain(|uid, resource| resource.kind != kind || keep.contains(uid));
-            for resource in items {
+            for mut resource in items {
+                // Metrics are an overlay on the object, written by a provider
+                // between snapshots. A fresh list from the API carries no
+                // `metrics` field, so without this the next poll would erase a
+                // provider's numbers every three seconds.
+                if resource.raw.get("metrics").is_none() {
+                    if let Some(metrics) = map
+                        .get(&resource.uid)
+                        .and_then(|previous| previous.raw.get("metrics"))
+                        .cloned()
+                    {
+                        if let Some(object) = std::sync::Arc::make_mut(&mut resource.raw).as_object_mut()
+                        {
+                            object.insert("metrics".into(), metrics);
+                        }
+                    }
+                }
                 map.insert(resource.uid.clone(), resource);
             }
         }

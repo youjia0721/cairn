@@ -232,3 +232,36 @@ mod tests {
         assert_eq!(samples[0].containers[1].memory_mib, 64);
     }
 }
+
+/// The name a provider publishes itself under, so a component provides it and
+/// consumers can ask which source the numbers came from.
+pub const PROVIDER_KEY: &str = "cairn.metrics/provider@1";
+
+/// What one provider is, in the terms a person reading the UI needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderInfo {
+    /// `metrics-server`, `Prometheus`, or a third party.
+    pub name: String,
+    /// The endpoint it reads, when it has one.
+    pub endpoint: Option<String>,
+    /// One line of scope: what this provider covers and what it does not.
+    pub detail: String,
+}
+
+/// The value the provider component publishes as a coeffect. It describes
+/// *identity*, not freshness; freshness lives on the cluster handle so the UI
+/// can repaint without the component writing to the context every poll.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderBinding {
+    pub name: String,
+    pub endpoint: Option<String>,
+}
+
+/// The live state shared between a provider component and the views.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProviderState {
+    pub provider: Option<ProviderInfo>,
+    pub available: bool,
+    /// The last failure, kept so a provider that never answered can say why.
+    pub error: Option<String>,
+}

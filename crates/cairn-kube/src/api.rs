@@ -136,6 +136,9 @@ pub const SYNC_KINDS: &[&str] = &[
     "Service",
     "Event",
     "ConfigMap",
+    // Secrets are read so the detail drawer can show a masked view and
+    // certificate metadata; the AI context redacts their data on the way out.
+    "Secret",
     "Ingress",
     "PersistentVolumeClaim",
     "Job",

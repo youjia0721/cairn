@@ -48,10 +48,13 @@ def stamp(days: int = 0, hours: int = 0) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def meta(name, ns=None, days=1, labels=None):
+def meta(name, ns=None, days=1, labels=None, kind=None):
+    # Kubernetes UIDs are unique across all kinds. Including the kind keeps
+    # same-named objects (ledger Deployment / ServiceAccount / Service) from
+    # overwriting one another in the client's UID-keyed store.
     result = {
         "name": name,
-        "uid": "uid-" + (ns + "-" if ns else "") + name,
+        "uid": "uid-" + (kind.lower() + "-" if kind else "") + (ns + "-" if ns else "") + name,
         "creationTimestamp": stamp(days),
     }
     if ns:
@@ -67,6 +70,7 @@ def node(name, role, cpu_millis, memory_mib):
         "kind": "Node",
         "metadata": meta(
             name,
+            kind="Node",
             days=42,
             labels={
                 "node-role.kubernetes.io/" + role: "",
@@ -76,18 +80,39 @@ def node(name, role, cpu_millis, memory_mib):
         "status": {
             "conditions": [{"type": "Ready", "status": "True", "reason": "KubeletReady"}],
             "capacity": {"cpu_millis": cpu_millis, "memory_mib": memory_mib},
-            "nodeInfo": {"kubeletVersion": "v1.31.2", "osImage": "Debian 12"},
+            "nodeInfo": {
+                "kubeletVersion": "v1.31.2",
+                "kernelVersion": "6.8.0-45-generic",
+                "osImage": "Debian 12",
+            },
         },
     }
 
 
-def pod(name, ns, node_name, image, phase="Running", ready=True, restarts=0, waiting=None, days=2):
+def pod(name, ns, node_name, image, phase="Running", ready=True, restarts=0, waiting=None, days=2,
+        last_applied=False):
     state = {"waiting": {"reason": waiting}} if waiting else {"running": {"startedAt": stamp(0, 1)}}
+    metadata = meta(name, ns, days=days, labels={"app": name.rsplit("-", 2)[0]}, kind="Pod")
+    if last_applied:
+        metadata["annotations"] = {
+            "kubectl.kubernetes.io/last-applied-configuration": json.dumps({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": name, "namespace": ns,
+                             "labels": {"app": name.rsplit("-", 2)[0]}},
+                "spec": {"containers": [{"name": "app", "image": image}]},
+            }, indent=2)
+        }
     return {
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": meta(name, ns, days=days, labels={"app": name.rsplit("-", 2)[0]}),
-        "spec": {"nodeName": node_name, "containers": [{"name": "app", "image": image}]},
+        "metadata": metadata,
+        "spec": {
+            "nodeName": node_name,
+            "containers": [
+                {"name": "app", "image": image, "ports": [{"containerPort": 8080, "protocol": "TCP"}]}
+            ],
+        },
         "status": {
             "phase": phase,
             "containerStatuses": [
@@ -98,11 +123,24 @@ def pod(name, ns, node_name, image, phase="Running", ready=True, restarts=0, wai
     }
 
 
-def deployment(name, ns, replicas, ready, image):
+def deployment(name, ns, replicas, ready, image, last_applied=False):
+    metadata = meta(name, ns, days=6, labels={"app": name}, kind="Deployment")
+    if last_applied:
+        metadata["annotations"] = {
+            "kubectl.kubernetes.io/last-applied-configuration": json.dumps({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": name, "namespace": ns, "labels": {"app": name}},
+                "spec": {
+                    "replicas": replicas,
+                    "template": {"spec": {"containers": [{"name": "app", "image": image}]}},
+                },
+            }, indent=2)
+        }
     return {
         "apiVersion": "apps/v1",
         "kind": "Deployment",
-        "metadata": meta(name, ns, days=6, labels={"app": name}),
+        "metadata": metadata,
         "spec": {
             "replicas": replicas,
             "template": {"spec": {"containers": [{"name": "app", "image": image}]}},
@@ -120,7 +158,7 @@ def service(name, ns, port, kind="ClusterIP"):
     return {
         "apiVersion": "v1",
         "kind": "Service",
-        "metadata": meta(name, ns, days=6),
+        "metadata": meta(name, ns, days=6, kind="Service"),
         "spec": {
             "type": kind,
             "clusterIP": "10.96." + str(port // 100) + ".12",
@@ -133,7 +171,7 @@ def configmap(name, ns, keys):
     return {
         "apiVersion": "v1",
         "kind": "ConfigMap",
-        "metadata": meta(name, ns, days=8),
+        "metadata": meta(name, ns, days=8, kind="ConfigMap"),
         "data": {key: "value-" + key for key in keys},
     }
 
@@ -142,9 +180,29 @@ def secret(name, ns, kind="Opaque", keys=("password",)):
     return {
         "apiVersion": "v1",
         "kind": "Secret",
-        "metadata": meta(name, ns, days=8),
+        "metadata": meta(name, ns, days=8, kind="Secret"),
         "type": kind,
         "data": {key: base64.b64encode(b"placeholder").decode() for key in keys},
+    }
+
+
+def tls_secret(name, ns):
+    """A real PEM certificate, so the detail drawer's certificate view has
+    something to parse. The key is a placeholder: nothing here terminates TLS."""
+    fixture = Path(__file__).resolve().parent.parent / "crates/cairn-kube/tests/fixtures/leaf.pem"
+    try:
+        certificate = fixture.read_text(encoding="utf-8")
+    except OSError:
+        certificate = "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n"
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": meta(name, ns, days=3, kind="Secret"),
+        "type": "kubernetes.io/tls",
+        "data": {
+            "tls.crt": base64.b64encode(certificate.encode("utf-8")).decode(),
+            "tls.key": base64.b64encode(b"placeholder-key").decode(),
+        },
     }
 
 
@@ -171,6 +229,7 @@ def helm_secret(release, ns, revision, status, chart, chart_version, app_version
             "sh.helm.release.v1.%s.v%d" % (release, revision),
             ns,
             days=2,
+            kind="Secret",
             labels={"owner": "helm", "status": status},
         ),
         "type": "helm.sh/release.v1",
@@ -182,7 +241,7 @@ def event(name, ns, reason, message, kind="Pod", object_name="ledger", etype="No
     return {
         "apiVersion": "v1",
         "kind": "Event",
-        "metadata": meta(name, ns, days=0),
+        "metadata": meta(name, ns, days=0, kind="Event"),
         "involvedObject": {"kind": kind, "name": object_name, "namespace": ns},
         "reason": reason,
         "message": message,
@@ -196,7 +255,7 @@ def simple(kind, name, ns=None, phase="Active", api="v1", extra=None):
     obj = {
         "apiVersion": api,
         "kind": kind,
-        "metadata": meta(name, ns, days=7),
+        "metadata": meta(name, ns, days=7, kind=kind),
         "status": {"phase": phase},
     }
     if extra:
@@ -214,7 +273,7 @@ def build_state():
         ],
         "Namespace": [simple("Namespace", ns) for ns in namespaces],
         "Pod": [
-            pod("ledger-7c9f4b-abc12", "payments", "worker-1", "ghcr.io/example/ledger:3.1.7"),
+            pod("ledger-7c9f4b-abc12", "payments", "worker-1", "ghcr.io/example/ledger:3.1.7", last_applied=True),
             pod("ledger-7c9f4b-def34", "payments", "worker-2", "ghcr.io/example/ledger:3.1.7", restarts=2),
             pod("gateway-5d8b-x7k2p", "platform", "worker-1", "ghcr.io/example/gateway:2.4.0"),
             pod("redis-0", "platform", "worker-2", "redis:7.4"),
@@ -247,7 +306,10 @@ def build_state():
         ],
         "Ingress": [
             simple("Ingress", "gateway", "platform", api="networking.k8s.io/v1",
-                   extra={"spec": {"rules": [{"host": "api.example.internal"}]}}),
+                   extra={"spec": {
+                       "ingressClassName": "nginx",
+                       "rules": [{"host": "api.example.internal"}],
+                   }}),
         ],
         "EndpointSlice": [
             simple("EndpointSlice", "ledger-9xk2m", "payments", api="discovery.k8s.io/v1"),
@@ -259,6 +321,7 @@ def build_state():
         "Secret": [
             secret("db-credentials", "payments"),
             secret("registry-pull", "platform", "kubernetes.io/dockerconfigjson", [".dockerconfigjson"]),
+            tls_secret("ledger-tls", "payments"),
             helm_secret("ledger", "payments", 3, "deployed", "ledger", "1.4.2", "3.1.7"),
             helm_secret("prometheus", "monitoring", 1, "failed", "kube-prometheus-stack", "67.2.0", "v3.0"),
         ],
@@ -295,6 +358,18 @@ def build_state():
 
 
 STATE = build_state()
+
+# Kubernetes UIDs are unique across kinds, and the client's store is keyed by
+# UID. A duplicate here would silently replace one object with another during
+# sync; fail at startup instead of showing a misleading list.
+_seen_uids = {}
+for _kind, _items in STATE.items():
+    for _item in _items:
+        _uid = _item["metadata"]["uid"]
+        assert _uid not in _seen_uids, (
+            "duplicate demo uid %s in %s and %s" % (_uid, _seen_uids.get(_uid), _kind)
+        )
+        _seen_uids[_uid] = _kind
 
 PATHS = {
     "/api/v1/nodes": "Node",

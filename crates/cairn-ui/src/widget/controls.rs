@@ -1,6 +1,9 @@
 //! Small presentation pieces shared by every screen.
 
-use gpui_kit::{App, IntoElement, MouseDownEvent, MouseButton, Rgba, SharedString, Window, div, prelude::*, px, svg};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use gpui_kit::{App, ClipboardItem, IntoElement, MouseDownEvent, MouseButton, Rgba, SharedString, Window, div, prelude::*, px, svg};
 use gpui_kit::assets::{IconName, IconNamed};
 
 use crate::theme::{FONT_MONO, FONT_UI, RADIUS, palette};
@@ -99,8 +102,47 @@ pub fn button(
         .child(label.into())
 }
 
+/// An interaction id must be stable across frames: GPUI hit-tests against the
+/// id registered on the last paint, so a counter that changes every render
+/// makes the button visible but never clickable.
+fn stable_id(prefix: &str, key: &str, value: &str) -> SharedString {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    value.hash(&mut hasher);
+    SharedString::from(format!("{prefix}-{key}-{:016x}", hasher.finish()))
+}
+
+/// A value row can be copied without selecting text: an operator pastes an
+/// image digest or a UID into a terminal far more often than they read it.
+fn copy_affordance(id: SharedString, value: SharedString, color: Rgba) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .opacity(0.45)
+        .hover(|style| style.opacity(1.0))
+        .child(icon(IconName::Copy, 11.0, color))
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+        })
+}
+
+/// A standalone copy affordance, for values rendered outside a `kv` row.
+pub fn copy_button(
+    id: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    color: Rgba,
+) -> impl IntoElement {
+    copy_affordance(id.into(), value.into(), color)
+}
+
 /// A key/value pair rendered as a two-column row in detail panes.
 pub fn kv(key: impl Into<SharedString>, value: impl Into<SharedString>) -> impl IntoElement {
+    let key: SharedString = key.into();
+    let value: SharedString = value.into();
+    let id = stable_id("copy-kv", &key, &value);
     div()
         .flex()
         .items_start()
@@ -112,21 +154,33 @@ pub fn kv(key: impl Into<SharedString>, value: impl Into<SharedString>) -> impl 
                 .flex_shrink_0()
                 .text_size(px(11.5))
                 .text_color(gpui_kit::rgb(0x93a1b1))
-                .child(key.into()),
+                .child(key),
         )
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(px(12.0))
-                .text_color(gpui_kit::rgb(0xe6edf3))
-                .child(value.into()),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(gpui_kit::rgb(0xe6edf3))
+                        .child(value.clone()),
+                )
+                .child(copy_affordance(id, value, gpui_kit::rgb(0x5b6775))),
         )
 }
 
 /// A code-ish value in a key/value row.
 pub fn kv_mono(key: impl Into<SharedString>, value: impl Into<SharedString>) -> impl IntoElement {
+    let key: SharedString = key.into();
+    let value: SharedString = value.into();
+    let id = stable_id("copy-kvmono", &key, &value);
     div()
         .flex()
         .items_start()
@@ -138,17 +192,26 @@ pub fn kv_mono(key: impl Into<SharedString>, value: impl Into<SharedString>) -> 
                 .flex_shrink_0()
                 .text_size(px(11.5))
                 .text_color(gpui_kit::rgb(0x93a1b1))
-                .child(key.into()),
+                .child(key),
         )
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .font_family(FONT_MONO)
-                .text_size(px(11.5))
-                .text_color(gpui_kit::rgb(0xdbe4ee))
-                .child(value.into()),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.5))
+                        .text_color(gpui_kit::rgb(0xdbe4ee))
+                        .child(value.clone()),
+                )
+                .child(copy_affordance(id, value, gpui_kit::rgb(0x5b6775))),
         )
 }
 

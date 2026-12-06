@@ -9,11 +9,13 @@ use cairn_kube::object::{
     Resource, format_cpu, format_mem, jarr, jbool, jint, jstr, now_secs, parse_rfc3339,
 };
 use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
-use cairn_ui::widget::{badge, dot, empty, icon, icon_button, kv, kv_mono, section_title, segmented};
+use cairn_ui::widget::{
+    badge, copy_button, dot, empty, icon, icon_button, kv, kv_mono, section_title, segmented,
+};
 use cairn_ui::widget::code::yaml_view;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::{
-    AnyElement, App, Entity, MouseButton, Render, ScrollHandle, SharedString,
+    AnyElement, App, ClipboardItem, Entity, MouseButton, Render, ScrollHandle, SharedString,
     UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, relative,
 };
 use gpui_kit::assets::IconName;
@@ -978,6 +980,10 @@ impl DetailView {
                     .child(div().flex().flex_wrap().children(labels))
                     .into_any_element(),
             );
+        }
+
+        if let Some(section) = last_applied_section(raw, cx) {
+            sections.push(section);
         }
 
         match resource.kind {
@@ -2001,6 +2007,7 @@ impl DetailView {
             })
             .when(rows.is_empty(), |el| el.child(kv("Keys", "—")))
             .children(rows)
+            .children(certificate_cards(&data, cx))
             .into_any_element()
     }
 
@@ -2376,6 +2383,198 @@ impl DetailView {
             .children(rows)
             .into_any_element()
     }
+}
+
+/// `kubectl apply` records exactly what it sent in this annotation. Showing it
+/// is how an operator answers "what did I change?" without fetching the original
+/// manifest from Git.
+fn last_applied_section(raw: &serde_json::Value, cx: &App) -> Option<AnyElement> {
+    let text = raw
+        .get("metadata")?
+        .get("annotations")?
+        .get("kubectl.kubernetes.io/last-applied-configuration")?
+        .as_str()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let p = palette(cx);
+    let pretty = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| serde_json::to_string_pretty(&value).ok())
+        .unwrap_or_else(|| text.to_string());
+    let copy = pretty.clone();
+
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .mt(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(section_title("Last applied configuration"))
+                    .child(div().flex_1())
+                    .child(icon_button(
+                        "copy-last-applied",
+                        IconName::Copy,
+                        "Copy",
+                        p.text_muted,
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(p.text_faint)
+                    .child("metadata.annotations[kubectl.kubernetes.io/last-applied-configuration]"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_h(px(240.0))
+                    .overflow_hidden()
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(p.border_soft)
+                    .bg(p.panel)
+                    .p(px(8.0))
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(p.text_muted)
+                    .child(SharedString::from(pretty)),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Certificate metadata is public material; the Secret's values stay masked
+/// until the operator asks for them, but subject, SANs and validity do not
+/// need to be hidden behind a reveal toggle.
+fn certificate_cards(
+    data: &serde_json::Map<String, serde_json::Value>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let p = palette(cx);
+    let now = cairn_kube::object::now_secs();
+    let mut out: Vec<AnyElement> = Vec::new();
+    for (key, value) in data {
+        let encoded = value.as_str().unwrap_or("");
+        let Some(text) = cairn_kube::object::decode_secret(encoded) else {
+            continue;
+        };
+        let certificates = cairn_kube::certificate::parse_pem_certificates(&text);
+        if certificates.is_empty() {
+            continue;
+        }
+        let mut cards: Vec<AnyElement> = Vec::new();
+        for certificate in &certificates {
+            let validity = cairn_kube::certificate::validity_at(certificate, now);
+            let (label, color) = match validity {
+                cairn_kube::certificate::Validity::Valid => ("valid", p.success),
+                cairn_kube::certificate::Validity::Expired => ("expired", p.danger),
+                cairn_kube::certificate::Validity::NotYetValid => ("not yet valid", p.warning),
+            };
+            cards.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(8.0))
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(p.border_soft)
+                    .bg(p.panel)
+                    .child(cert_row("Subject", &certificate.subject))
+                    .child(cert_row("Issuer", &certificate.issuer))
+                    .when(!certificate.san.is_empty(), |el| {
+                        el.child(cert_row("SAN", &certificate.san.join(", ")))
+                    })
+                    .child(kv("Valid from", certificate.not_before_text.clone()))
+                    .child(kv("Valid until", certificate.not_after_text.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .py_1()
+                            .child(badge(label, color, None))
+                            .when(certificate.is_ca, |el| {
+                                el.child(badge("CA", p.warning, None))
+                            }),
+                    )
+                    .child(kv_mono("Serial", certificate.serial.clone()))
+                    .into_any_element(),
+            );
+        }
+        out.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .mt(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(section_title(format!(
+                            "Certificates · {key} · {}",
+                            certificates.len()
+                        )))
+                        .child(div().flex_1())
+                        .child(icon(IconName::ShieldCheck, 12.0, p.success)),
+                )
+                .children(cards)
+                .into_any_element(),
+        );
+    }
+    out
+}
+
+/// Certificate strings are long and must wrap: truncating a subject hides the
+/// one field a person is comparing.
+fn cert_row(key: &'static str, value: &str) -> AnyElement {
+    div()
+        .flex()
+        .items_start()
+        .gap_3()
+        .py_1()
+        .child(
+            div()
+                .w(px(148.0))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(gpui_kit::rgb(0x93a1b1))
+                .child(key),
+        )
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.5))
+                        .text_color(gpui_kit::rgb(0xdbe4ee))
+                        .child(SharedString::from(value.to_string())),
+                )
+                .child(copy_button(
+                    format!("copy-cert-{key}-{value}"),
+                    value.to_string(),
+                    gpui_kit::rgb(0x5b6775),
+                )),
+        )
+        .into_any_element()
 }
 
 fn node_cpu(raw: &serde_json::Value, section: &str) -> i64 {

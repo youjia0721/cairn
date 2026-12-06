@@ -1,7 +1,7 @@
 //! The cluster handle every view depends on.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -86,6 +86,16 @@ pub struct HandleInner {
     /// Present for live clusters: the actions that write need a real endpoint.
     client: Mutex<Option<Arc<crate::client::KubeClient>>>,
     history: Mutex<MetricsHistory>,
+    /// Which provider is answering, and whether it answered last round.
+    metrics: Mutex<crate::metrics::ProviderState>,
+    /// Set by an external provider component; the cluster's own metrics-server
+    /// poll stands down while it is set, so two sources never overwrite one
+    /// another.
+    external_metrics: AtomicBool,
+    /// Bumped on every claim, so a retiring provider only hands the source back
+    /// when it is still the current one (a reconfigured component replaces the
+    /// old fiber and the new one may apply before the old one disposes).
+    metrics_generation: AtomicU64,
     stop: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
 }
 
@@ -113,6 +123,9 @@ impl ClusterHandle {
             status_rev: AtomicU64::new(0),
             client: Mutex::new(None),
             history: Mutex::new(MetricsHistory::default()),
+            metrics: Mutex::new(crate::metrics::ProviderState::default()),
+            external_metrics: AtomicBool::new(false),
+            metrics_generation: AtomicU64::new(0),
             stop: Mutex::new(Some(Box::new(stop))),
         }))
     }
@@ -160,6 +173,85 @@ impl ClusterHandle {
     pub fn metrics_history(&self) -> MetricsHistory {
         self.0.history.lock().clone()
     }
+
+    /// Record a usage sample for the sparklines, labelled with whatever the
+    /// current provider reported last round.
+    pub fn record_usage_sample(&self) {
+        let summary = self.0.store.summary();
+        let percent = |used: i64, capacity: i64| {
+            if capacity <= 0 {
+                0.0
+            } else {
+                (used as f32 / capacity as f32) * 100.0
+            }
+        };
+        let available = self.metrics_provider().available;
+        self.push_metric(
+            MetricPoint {
+                cpu: percent(summary.cpu_used, summary.cpu_capacity),
+                mem: percent(summary.mem_used, summary.mem_capacity),
+            },
+            available,
+        );
+    }
+
+    pub fn metrics_provider(&self) -> crate::metrics::ProviderState {
+        self.0.metrics.lock().clone()
+    }
+
+    /// Name the provider. Called every round, so the endpoint and the line of
+    /// scope stay accurate even if the source was reconfigured in place.
+    pub fn set_metrics_provider(&self, provider: crate::metrics::ProviderInfo) {
+        let mut state = self.0.metrics.lock();
+        state.provider = Some(provider);
+        drop(state);
+        self.0.status_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_metrics_available(&self, available: bool) {
+        let mut state = self.0.metrics.lock();
+        if state.available != available {
+            state.available = available;
+            drop(state);
+            self.0.status_rev.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_metrics_error(&self, error: Option<String>) {
+        let mut state = self.0.metrics.lock();
+        if state.error != error {
+            state.error = error;
+            drop(state);
+            self.0.status_rev.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// An external provider component takes over; the cluster stops polling
+    /// metrics.k8s.io, because two writers would race on the same fields.
+    /// Returns the claim's generation, which the caller passes back on dispose.
+    pub fn claim_external_metrics(&self) -> u64 {
+        let generation = self.0.metrics_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.external_metrics.store(true, Ordering::SeqCst);
+        generation
+    }
+
+    /// Hand the source back, but only if this claim is still the current one.
+    pub fn release_external_metrics(&self, generation: u64) {
+        if self.0.metrics_generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        self.0.external_metrics.store(false, Ordering::SeqCst);
+        let mut state = self.0.metrics.lock();
+        state.provider = None;
+        state.available = false;
+        drop(state);
+        self.0.status_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn has_external_metrics(&self) -> bool {
+        self.0.external_metrics.load(Ordering::Relaxed)
+    }
+
 
     pub fn status(&self) -> ConnectionStatus {
         self.0.status.lock().clone()

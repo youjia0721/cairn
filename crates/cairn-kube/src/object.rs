@@ -287,6 +287,43 @@ fn pod_mem(v: &Value) -> i64 {
     jint(v, "metrics.memory_mib").unwrap_or(0)
 }
 
+/// Container ports, as `80/TCP,9090/TCP`. Port names are not shown: the number
+/// and protocol are what an operator reaches the pod on.
+fn pod_ports(v: &Value) -> String {
+    let mut ports: Vec<String> = Vec::new();
+    for container in jarr(v, "spec.containers") {
+        for port in jarr(container, "ports") {
+            let number = jint(port, "containerPort").unwrap_or(0);
+            if number == 0 {
+                continue;
+            }
+            let protocol = jstr(port, "protocol").unwrap_or("TCP");
+            let entry = format!("{number}/{protocol}");
+            if !ports.contains(&entry) {
+                ports.push(entry);
+            }
+        }
+    }
+    if ports.is_empty() {
+        "—".into()
+    } else {
+        ports.join(",")
+    }
+}
+
+/// The Ingress class: the field first, then the annotation that predates it.
+fn ingress_class(v: &Value) -> String {
+    if let Some(class) = jstr(v, "spec.ingressClassName") {
+        return class.to_string();
+    }
+    v.get("metadata")
+        .and_then(|meta| meta.get("annotations"))
+        .and_then(|annotations| annotations.get("kubernetes.io/ingress.class"))
+        .and_then(|class| class.as_str())
+        .unwrap_or("—")
+        .to_string()
+}
+
 fn pod_node(v: &Value) -> String {
     jstr(v, "spec.nodeName").unwrap_or("—").to_string()
 }
@@ -407,6 +444,7 @@ static POD_COLUMNS: &[Column] = &[
     Column::numeric("Restarts", 72.0, |v| pod_restarts(v).to_string(), pod_restarts),
     Column::numeric("CPU", 64.0, |v| format_cpu(pod_cpu(v)), pod_cpu),
     Column::numeric("Memory", 84.0, |v| format_mem(pod_mem(v)), pod_mem),
+    Column::text("Ports", 110.0, pod_ports),
     Column::text("Node", 128.0, pod_node),
     Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
@@ -429,6 +467,14 @@ static DEPLOYMENT_COLUMNS: &[Column] = &[
     Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
+static INGRESS_COLUMNS: &[Column] = &[
+    Column::text("Name", 260.0, name),
+    Column::text("Namespace", 120.0, namespace),
+    Column::text("Class", 140.0, ingress_class),
+    Column::text("Status", 160.0, simple_status),
+    Column::numeric("Age", 60.0, age, |v| -created_key(v)),
+];
+
 static SERVICE_COLUMNS: &[Column] = &[
     Column::text("Name", 220.0, name),
     Column::text("Namespace", 120.0, namespace),
@@ -446,6 +492,11 @@ static NODE_COLUMNS: &[Column] = &[
     Column::text("Roles", 120.0, node_roles),
     Column::text("Version", 120.0, |v| {
         jstr(v, "status.nodeInfo.kubeletVersion")
+            .unwrap_or("—")
+            .to_string()
+    }),
+    Column::text("Kernel", 130.0, |v| {
+        jstr(v, "status.nodeInfo.kernelVersion")
             .unwrap_or("—")
             .to_string()
     }),
@@ -627,7 +678,7 @@ pub static KINDS: &[KindInfo] = &[
         api: "networking.k8s.io/v1",
         namespaced: true,
         category: Category::Network,
-        columns: GENERIC_COLUMNS,
+        columns: INGRESS_COLUMNS,
         summary: "HTTP routing into the cluster",
     },
     KindInfo {

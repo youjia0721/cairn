@@ -186,7 +186,7 @@ This chain is the desktop-IDE equivalent of Koishi's "disable a plugin" in paper
 | sync | writes the store directly | a full snapshot per 3 s round (`replace_kind`), backing off 6 s on failure |
 | types | 22 built in | built-ins plus CRDs discovered from `/api` and `/apis` (`intern`ed into `&'static str`) |
 | writes | mutate the local snapshot (Apply/Create go through `store.upsert`) | DELETE / `/scale` merge-patch / `restartedAt` annotation / rollout undo PUT / `pods/log` GET / create POST / replace PUT |
-| metrics | `tick()` drifts every 1.2 s, writing `metrics.*` and `metrics.containers.<name>` | metrics-server, folded onto objects after each sync round (totals plus per container); absent → the chart says "no metrics-server" |
+| metrics | `tick()` drifts every 1.2 s, writing `metrics.*` and `metrics.containers.<name>` | metrics-server by default, or a provider component; folded onto objects after each sync round (totals plus per container); absent → the cards say why |
 | Helm | the 7 revisions seeded into the mock | real `helm.sh/release.v1` Secrets |
 
 Both paths are exposed through the same `ClusterHandle` (store + status + optional client), so
@@ -227,6 +227,24 @@ process and joins the reader thread. Stop, closing the panel and disabling the c
 component all converge on the same `fiber.retire()`: the runtime runs the inverses LIFO and the
 local effects return to zero. Bytes already proxied to the cluster are an emission (§6.1), the
 interface says "cannot be retracted", and it offers no fabricated rollback UI.
+
+Metrics are a provider, not a hard-coded source. `cairn.metrics/provider@1` is a coeffect
+published by an ordinary component; the built-in metrics-server poll writes it on every round,
+and `cairn.prometheus/metrics@1` takes over when an endpoint is configured. The external
+component injects `["cluster"]`, uses its own HTTP client with an optional bearer token, and
+registers its inverse through `ctx.effect`: the poll thread stops, joins, and releases its claim
+only if it is still the current one. That generation guard matters because reconciliation may
+apply a new fiber before the old one disposes. Metrics are an overlay on objects, so
+`replace_kind` carries the existing overlay into each fresh snapshot; otherwise a three-second
+sync would erase what the provider just wrote. With no provider answering, the overview shows a
+labelled empty state instead of a chart pretending to be data. The provider is configured, not
+discovered, and the demo endpoint offers no metrics at all.
+
+Secrets are in `SYNC_KINDS` so the detail drawer can show a masked view and parse TLS PEM into
+subject, issuer, SANs, serial and validity locally. Values stay masked until the operator asks
+to decode them, and the AI context redacts their data on the way out. Detail values carry
+copy buttons whose interaction ids are derived from the value, so they remain hit-testable
+across repaints; the last-applied annotation is rendered as a dedicated, read-only section.
 
 ## 4. Layering and replacement points
 

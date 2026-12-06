@@ -58,7 +58,7 @@ impl ResourceListView {
             }));
         });
         let columns = Arc::new(table_columns(kind, &hidden));
-        ResourceListView {
+        let view = ResourceListView {
             workbench,
             core,
             kind,
@@ -76,7 +76,31 @@ impl ResourceListView {
             // Debug hook: draw the column menu open, so screenshots and the
             // demo script can show it without synthesising a click.
             columns_open: std::env::var("CAIRN_COLUMNS").is_ok_and(|value| value == "1"),
-        }
+        };
+        // A table that only re-renders when its parent happens to repaint can
+        // show the snapshot it saw first for minutes. Polling the version is
+        // cheap and makes the three-second sync visible everywhere.
+        let ticker = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1000))
+                    .await;
+                let alive = ticker.update(cx, |this, cx| {
+                    if let Some(cluster) = this.cluster(cx) {
+                        if cluster.store().version() != this.cache_version {
+                            cx.notify();
+                        }
+                    }
+                    true
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        view
     }
 
     pub fn filter(&self) -> &Entity<TextBox> {

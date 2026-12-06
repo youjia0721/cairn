@@ -277,3 +277,39 @@ fn metrics_are_folded_onto_the_objects_they_belong_to() {
     );
     assert!(store.get_by("Pod", Some("payments"), "ghost").is_none());
 }
+
+#[test]
+fn a_provider_metric_survives_the_next_object_snapshot() {
+    let store = Store::new();
+    let with_metrics = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "ledger-0", "namespace": "payments", "uid": "uid-ledger-0"},
+        "spec": {},
+        "metrics": {"cpu_millis": 42, "memory_mib": 7}
+    });
+    let fresh = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "ledger-0", "namespace": "payments", "uid": "uid-ledger-0"},
+        "spec": {}
+    });
+    store.replace_kind(
+        "Pod",
+        vec![cairn_kube::object::Resource::parse("Pod", with_metrics).expect("pod")],
+    );
+    // The API never returns the overlay, so a snapshot must not erase it.
+    store.replace_kind(
+        "Pod",
+        vec![cairn_kube::object::Resource::parse("Pod", fresh).expect("pod")],
+    );
+    let resource = store.get_by("Pod", Some("payments"), "ledger-0").expect("pod");
+    assert_eq!(
+        cairn_kube::object::jint(&resource.raw, "metrics.cpu_millis"),
+        Some(42)
+    );
+    assert_eq!(
+        cairn_kube::object::jint(&resource.raw, "metrics.memory_mib"),
+        Some(7)
+    );
+}

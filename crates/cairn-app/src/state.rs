@@ -15,6 +15,9 @@
 use std::sync::{Arc, OnceLock};
 
 use cairn_core::loader::{Entry, Loader};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use cairn_core::{Component, ConfigValue, Context, Fiber, Runtime};
 use cairn_ext::ExtensionSet;
 use cairn_kube::cluster::ClusterHandle;
@@ -293,7 +296,7 @@ impl Workspace {
         // the host's component is the one that actually loads.
         let extensions =
             ExtensionSet::load_default_with(&factories, cairn_ai::builtin_specs());
-        let entries = configured_entries(&source, &extensions);
+        let entries = configured_entries(&source, &extensions, crate::prefs::prometheus_url());
         let mut loader = Loader::new(ctx.clone());
         loader.render(&entries);
 
@@ -474,7 +477,19 @@ impl Workspace {
     }
 }
 
-pub fn base_entries(source: &ClusterSource) -> Vec<Entry> {
+pub fn base_entries(source: &ClusterSource, prometheus_url: Option<String>) -> Vec<Entry> {
+    let url = prometheus_url.unwrap_or_default();
+    let mut prometheus = Entry::new(
+        "prometheus",
+        prometheus_component(),
+        ConfigValue::new(PrometheusConfig {
+            url: url.clone(),
+            token: std::env::var("CAIRN_PROMETHEUS_TOKEN").ok(),
+        }),
+    );
+    // An empty endpoint means "no external provider": the component exists in
+    // the configuration (so the inspector can show it) but is not loaded.
+    prometheus.disabled = url.trim().is_empty();
     vec![
         Entry::new(
             "cluster",
@@ -484,7 +499,153 @@ pub fn base_entries(source: &ClusterSource) -> Vec<Entry> {
             }),
         ),
         Entry::new("catalog", catalog_component(), ()),
+        prometheus,
     ]
+}
+
+#[derive(Clone, Debug)]
+pub struct PrometheusConfig {
+    pub url: String,
+    pub token: Option<String>,
+}
+
+static PROMETHEUS: OnceLock<Component> = OnceLock::new();
+
+/// The first external metrics provider: an ordinary component that injects the
+/// cluster and publishes the same numbers the built-in source does.
+fn prometheus_component() -> Component {
+    PROMETHEUS
+        .get_or_init(|| {
+            Component::builder("cairn.prometheus/metrics@1")
+                .inject(["cluster"])
+                .apply(|ctx, config| {
+                    let Some(cfg) = config.with::<PrometheusConfig, _>(Clone::clone) else {
+                        return Err("prometheus: invalid component configuration".into());
+                    };
+                    if cfg.url.trim().is_empty() {
+                        return Err("prometheus: no endpoint configured".into());
+                    }
+                    let client = cairn_kube::prometheus::PrometheusClient::new(
+                        &cfg.url,
+                        cfg.token.clone(),
+                    )?;
+                    let cluster = ctx
+                        .resolve::<cairn_kube::ClusterHandle>("cluster")
+                        .map_err(|error| error.to_string())?;
+                    let info = cairn_kube::metrics::ProviderInfo {
+                        name: "Prometheus".into(),
+                        endpoint: Some(client.endpoint().to_string()),
+                        detail: "pod usage · nodes summed from pods".into(),
+                    };
+                    // The component becomes the source: the cluster stops its own
+                    // metrics-server poll so the two cannot overwrite each other.
+                    let generation = cluster.claim_external_metrics();
+                    cluster.set_metrics_provider(info.clone());
+                    let _ = ctx.set(
+                        cairn_kube::metrics::PROVIDER_KEY,
+                        cairn_kube::metrics::ProviderBinding {
+                            name: info.name.clone(),
+                            endpoint: info.endpoint.clone(),
+                        },
+                    );
+
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let thread_stop = stop.clone();
+                    let handle = cluster.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("cairn-prometheus".into())
+                        .spawn(move || {
+                            let mut last_error: Option<String> = None;
+                            // The first round can land before the cluster's first
+                            // snapshot, when the store has no objects to match.
+                            // Retry quickly until at least one sample applies,
+                            // then settle into the normal interval.
+                            let mut interval = Duration::from_secs(2);
+                            loop {
+                                match client.pod_samples() {
+                                    Ok(pods) => {
+                                        let nodes = cairn_kube::prometheus::node_samples(
+                                            &handle.store(),
+                                            &pods,
+                                        );
+                                        let mut samples = pods;
+                                        samples.extend(nodes);
+                                        let applied = handle.store().apply_metrics(&samples);
+                                        handle.set_metrics_available(applied > 0);
+                                        handle.set_metrics_error(None);
+                                        if last_error.take().is_some() {
+                                            crate::startup::note(
+                                                "metrics provider: prometheus recovered",
+                                            );
+                                        }
+                                        interval = if applied > 0 {
+                                            Duration::from_secs(15)
+                                        } else {
+                                            Duration::from_secs(1)
+                                        };
+                                    }
+                                    Err(error) => {
+                                        handle.set_metrics_available(false);
+                                        handle.set_metrics_error(Some(error.clone()));
+                                        if last_error.as_deref() != Some(error.as_str()) {
+                                            crate::startup::note(format!(
+                                                "metrics provider: {error}"
+                                            ));
+                                            last_error = Some(error);
+                                        }
+                                        interval = Duration::from_secs(15);
+                                    }
+                                }
+                                handle.record_usage_sample();
+                                let steps =
+                                    (interval.as_millis() / 150).max(1) as u32;
+                                for _ in 0..steps {
+                                    if thread_stop.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(150));
+                                }
+                            }
+                        });
+                    let thread = match spawned {
+                        Ok(thread) => thread,
+                        Err(error) => {
+                            cluster.release_external_metrics(generation);
+                            return Err(format!("prometheus: cannot start the poll thread: {error}").into());
+                        }
+                    };
+
+                    let cleanup_cluster = cluster.clone();
+                    let _ = ctx.effect(move |scope| {
+                        scope.on_dispose(move || {
+                            stop.store(true, Ordering::Relaxed);
+                            let _ = thread.join();
+                            cleanup_cluster.release_external_metrics(generation);
+                        });
+                    });
+                    Ok(())
+                })
+                .build()
+        })
+        .clone()
+}
+
+impl Workspace {
+    /// Reconfigure the Prometheus provider in place. Only its entry changes, so
+    /// the cluster and every extension keep their identity.
+    pub fn set_prometheus_url(&mut self, url: Option<String>) {
+        crate::prefs::set_prometheus_url(url.clone());
+        let url = url.unwrap_or_default();
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == "prometheus") {
+            entry.config = ConfigValue::new(PrometheusConfig {
+                url: url.clone(),
+                token: std::env::var("CAIRN_PROMETHEUS_TOKEN").ok(),
+            });
+            entry.disabled = url.trim().is_empty();
+            self.loader.render(&self.entries);
+            self.runtime.refresh_all();
+        }
+    }
 }
 
 static HOST_SNAPSHOT: OnceLock<Component> = OnceLock::new();
@@ -525,8 +686,12 @@ fn host_snapshot_component() -> Component {
 
 /// The full declarative configuration: built-in components, the host's
 /// schema-ified snapshot, and every discovered extension.
-pub fn configured_entries(source: &ClusterSource, extensions: &ExtensionSet) -> Vec<Entry> {
-    let mut entries = base_entries(source);
+pub fn configured_entries(
+    source: &ClusterSource,
+    extensions: &ExtensionSet,
+    prometheus_url: Option<String>,
+) -> Vec<Entry> {
+    let mut entries = base_entries(source, prometheus_url);
     entries.push(Entry::new("host", host_snapshot_component(), ()));
     entries.extend(extensions.entries());
     entries

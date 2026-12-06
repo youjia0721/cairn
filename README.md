@@ -134,13 +134,18 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 **Browse and act**
 
 - Resource tables with columns, sorting, filtering, namespace scoping and per-kind column
-  preferences that survive restarts.
+  preferences that survive restarts. Kind-specific columns include Pod Ports, Ingress Class
+  and Node Kernel.
 - Detail drawer with metadata, labels, containers, conditions, rollout, routing, events and
-  highlighted YAML. **Edit then Apply** issues a real `PUT` on LIVE.
+  highlighted YAML. **Edit then Apply** issues a real `PUT` on LIVE. Values copy in one click,
+  and the last configuration sent by `kubectl apply` appears as a separate section when present.
 - Per-container cards for pods: state, restarts, image, ports, mounts, probes, requests/limits,
   live CPU and memory with a sparkline.
 - Dedicated views for the kinds people actually open: Job/CronJob, Service, Ingress, RBAC,
-  ConfigMap, Secret (masked, decoded locally on request), PVC/PV, HPA, Node.
+  ConfigMap, Secret (masked, decoded locally on request; TLS PEM is parsed into subject, issuer,
+  SANs, serial and validity, with expired certificates flagged), PVC/PV, HPA, Node.
+- Usage from `metrics.k8s.io` by default, or from a Prometheus endpoint set in Settings; when
+  nothing answers, the cards say so instead of drawing a reassuring empty chart.
 - Writes that mean something: delete (asks twice), scale via the `/scale` subresource, restart
   via a `restartedAt` annotation, and Deployment rollback from the ReplicaSet history — the same
   whole-template replacement as `kubectl rollout undo`.
@@ -262,6 +267,10 @@ Cairn would rather say "not implemented" than fake a result:
   `create` on `pods/exec`, in addition to `get`.
 - **Polling, not watch.** One list request per kind every 3 seconds, backing off on failure.
   Deterministic and never silently dead, but not the lowest-latency option at large scale.
+- **Prometheus is configured, not discovered.** Cairn queries the Prometheus HTTP query API at
+  an endpoint you set; it does not discover Prometheus Operator or GKE Managed Prometheus, and
+  it does not read recording rules. Without an endpoint the built-in metrics-server source is
+  used, and if neither answers the overview says so.
 - **Delegated transports.** Port forwarding and Helm writes call the local `kubectl` / `helm`;
   Cairn implements neither SPDY multiplexing nor Helm's chart rendering. Both are disabled on
   DEMO rather than simulated.
@@ -281,7 +290,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace
 ```
 
-162 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+183 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and

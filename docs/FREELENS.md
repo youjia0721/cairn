@@ -33,20 +33,20 @@ Legend: ✅ first-class · 🟡 partial / delegated · ❌ absent · — not app
 | Cluster identity (icon label/colour) | ❌ | ✅ | Freelens 2.1 lets a cluster carry a 4-character label and a colour. |
 | Namespace filtering | ✅ all / one | ✅ filter, multi-select | Cairn's filter is a single `Option<String>`. |
 | Resource browsing + CRDs | ✅ dynamic discovery | ✅ | Equivalent for the common path. |
-| Column model | ✅ hide columns, fit to width | ✅ resize/hide + more kind-specific columns | Freelens 2.1 adds Pod Ports, Ingress Class, Node Kernel Version. |
+| Column model | ✅ hide columns, fit to width + Pod Ports, Ingress Class, Node Kernel | ✅ resize/hide + more kind-specific columns | The three Freelens 2.1 columns are in; resizing is still absent. |
 | Search / command palette | ✅ palette searches objects across sessions | ✅ | Cairn's cross-session object search is a genuine advantage. |
-| YAML edit / Apply | ✅ real `PUT`, honest DEMO | ✅ | Cairn lacks a diff against live and "last applied". |
+| YAML edit / Apply | ✅ real `PUT`, honest DEMO, last-applied section | ✅ | A diff against the live object is still absent. |
 | Create from YAML | ✅ | ✅ form or YAML | Cairn is YAML-only by design. |
 | Delete / scale / restart / rollback | ✅ | ✅ | Cairn also has CronJob suspend and run-now. |
 | Logs | 🟡 single pod, follow/pause/previous/filter/container | ✅ + combined workload logs + default-container annotation | Freelens 2.1 opens one tab for all pods of a Deployment/StatefulSet/DaemonSet/Job/ReplicaSet, interleaved by time. |
 | Exec / terminal | 🟡 real PTY over WebSocket (Kubernetes 1.30+); no SPDY fallback, no node shell or ephemeral debug | ✅ interactive PTY, shell/attach, node shell, ephemeral debug | Was the largest gap; the stream exists now, the variants do not. |
 | Port forwarding | 🟡 local `kubectl port-forward` child process | ✅ native proxy/UI | Cairn manages it as a fiber with a real inverse, which is the right lifecycle. |
 | Helm | 🟡 releases from Secrets; install/upgrade/rollback/uninstall via local `helm` | ✅ releases read from the API; bundled `helm` writes | Cairn fails honestly when `helm` is missing. |
-| Metrics | 🟡 `metrics.k8s.io` (metrics-server) only | ✅ Prometheus Operator, GKE Managed Prometheus, auto-detect | Freelens charts survive clusters without node-exporter. |
+| Metrics | 🟡 metrics-server or a configured Prometheus endpoint | ✅ Prometheus Operator, GKE Managed Prometheus, auto-detect | The provider is a coeffect now; discovery and recording rules are still missing. |
 | Events | ✅ cluster and per object | ✅ | Equivalent. |
 | Pod debug / node shell | ❌ | ✅ | `kubectl debug` ephemeral containers, configurable default image. |
-| Secret certificate details | ❌ | ✅ 2.1 | Parses PEM: subject, issuer, SANs, serial, validity. |
-| Copy values / last applied / managed fields | ❌ | ✅ 2.1 | High-frequency ergonomics. |
+| Secret certificate details | ✅ PEM subject, issuer, SANs, serial, validity | ✅ 2.1 | Expired and not-yet-valid certificates are flagged. |
+| Copy values / last applied / managed fields | 🟡 copy + last applied | ✅ 2.1 | Managed fields are not shown; that needs a different annotation path. |
 | Object relationship map | ❌ | 🟡 extension | Cairn's Composition inspector shows runtime fibers, not Kubernetes ownership. |
 | RBAC access review | ❌ | ❌ | Neither has a full "can this subject do X" matrix; Lens puts it behind a paid plan. |
 | Themes / accent / zoom | 🟡 dark and light | ✅ 8 file-based themes, accent colour, 67–200% zoom | Low risk, visible polish. |
@@ -126,16 +126,18 @@ What to borrow, mapped to Cairn:
 ### 3.4 Metrics are a provider, not a hard-coded API
 
 Freelens supports several metric providers and auto-detects them: Prometheus Operator,
-GKE Managed Prometheus, and the older Lens Metrics stack. Cairn reads `metrics.k8s.io`
-and nothing else, so a cluster without metrics-server shows no history.
+GKE Managed Prometheus, and the older Lens Metrics stack. Cairn now has the provider seam:
+`cairn.metrics/provider@1` is a coeffect published by an ordinary component, with
+metrics-server as the built-in source and `cairn.prometheus/metrics@1` as the first external
+one. The Prometheus component reuses the kubeconfig's cluster handle, queries the HTTP API
+with an optional bearer token, and publishes pod samples plus node sums; a generation guard
+makes handover between providers safe, and the store keeps the metrics overlay across object
+snapshots. Configuring an endpoint in Settings retires the built-in poller in place, without
+rebuilding the cluster fiber.
 
-What to borrow:
-
-- A `MetricsProvider` coeffect: `query(range, selector) -> series`. Ship two components:
-  `metrics.metrics-server` (current) and `metrics.prometheus` (HTTP query API, service
-  discovery, optional auth).
-- Panes `inject` the provider, never a concrete backend. Missing provider = honest empty
-  charts with a reason, not a fake line.
+Still different: Cairn does not discover endpoints or read recording rules, and a provider
+that answers nothing produces a labelled empty card rather than a guessed chart. The remaining
+work is service discovery, not the abstraction.
 - The provider is a component: loading it installs the client; retiring it cancels
   in-flight queries. That is a clean demonstration of coeffect/provider identity.
 
@@ -215,9 +217,12 @@ fields, secret certificate parsing, Pod Ports/Ingress Class/Node Kernel Version 
 the default-container annotation, theme files with accent/zoom, and "close tabs to the
 left".
 
-Cairn should take the cheap subset: copy buttons, last-applied YAML, default container,
-ports/ingress class columns, and theme files/accent. Secret certificate parsing is a
-small Rust dependency and a large diagnostic win.
+Cairn has taken the cheap subset: copy buttons on every detail value, the last-applied
+YAML section, Pod Ports / Ingress Class / Node Kernel columns, and X.509 parsing for TLS
+Secrets (`x509-parser`, subject, issuer, SANs, serial and validity, flagged when expired or
+not yet valid). Still on this list: the default-container annotation, theme files/accent
+and managed fields. Copy ids are derived from the value so GPUI hit-testing stays stable
+across repaints.
 
 ### 3.10 Access review is an opening, not a gap to copy
 
@@ -259,9 +264,9 @@ No dates; this is an order of value per unit of risk.
    `kubectl` as fallback.
 2. Workload-level combined logs, default container, download/copy.
 3. Per-cluster settings: label/colour, default namespace, shell, node-shell image.
-4. Metrics provider abstraction + a Prometheus component.
-5. Copy buttons, last-applied YAML, secret certificate view, Pod Ports/Ingress Class
-   columns.
+4. ~~Metrics provider abstraction + a Prometheus component.~~ **Done**, minus discovery.
+5. ~~Copy buttons, last-applied YAML, secret certificate view, Pod Ports/Ingress Class
+   columns.~~ **Done**.
 
 **P1 — make it scale and extend**
 

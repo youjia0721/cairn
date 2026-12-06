@@ -2,9 +2,9 @@
 
 use cairn_core::Context as CoreContext;
 use cairn_ui::theme::{Mode, RADIUS, Theme, palette};
-use cairn_ui::widget::{badge, divider, icon, section_title};
+use cairn_ui::widget::{TextBox, badge, button, divider, icon, section_title};
 use gpui_kit::{
-    AnyElement, App, MouseButton, Render, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, Entity, MouseButton, Render, WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_kit::assets::IconName;
 
@@ -19,20 +19,31 @@ pub struct SettingsView {
     /// page says "0 contexts detected" and looks like the machine has no
     /// kubeconfig at all.
     errors: Vec<String>,
+    /// Prometheus endpoint for the metrics provider, or empty for the built-in
+    /// metrics-server source.
+    metrics_url: Entity<TextBox>,
 }
 
 impl SettingsView {
     pub fn new(
         workbench: WeakEntity<Cairn>,
         core: CoreContext,
-        _cx: &mut gpui_kit::Context<Self>,
+        cx: &mut gpui_kit::Context<Self>,
     ) -> SettingsView {
         let discovery = cairn_kube::kubeconfig::discover_report();
+        let metrics_url = cx.new(|cx| {
+            let mut input = TextBox::new("http://localhost:9090", cx).monospace(true);
+            if let Some(url) = crate::prefs::prometheus_url() {
+                input.set_text(url, cx);
+            }
+            input
+        });
         SettingsView {
             workbench,
             core,
             contexts: discovery.contexts,
             errors: discovery.errors,
+            metrics_url,
         }
     }
 }
@@ -406,6 +417,54 @@ impl Render for SettingsView {
                     .child("revertible effects · reactive coeffects · dynamic composition"),
             );
 
+        let weak_settings = cx.entity().downgrade();
+        let metrics = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_title("Metrics"))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(
+                        "Prometheus endpoint. Empty uses the built-in metrics-server source. \
+                         A reachable endpoint takes over the moment it is applied.",
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_1().child(self.metrics_url.clone()))
+                    .child(button(
+                        "metrics-apply",
+                        "Apply",
+                        false,
+                        move |_, _, cx| {
+                            let _ = weak_settings.update(cx, |this, cx| {
+                                let text = this.metrics_url.read(cx).text().trim().to_string();
+                                let url = if text.is_empty() { None } else { Some(text) };
+                                let weak = this.workbench.clone();
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.set_prometheus_url(url, cx);
+                                });
+                                cx.notify();
+                            });
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(p.text_faint)
+                    .child(
+                        "Bearer token, when the endpoint needs one: set CAIRN_PROMETHEUS_TOKEN \
+                         before launching Cairn.",
+                    ),
+            );
+
         div()
             .id("settings-scroll")
             .flex()
@@ -433,7 +492,22 @@ impl Render for SettingsView {
                             .child("Application preferences and connection sources."),
                     ),
             )
-            .child(div().w(px(620.0)).flex().flex_col().gap(px(16.0)).child(appearance).child(divider()).child(cluster_section).child(divider()).child(shortcuts).child(divider()).child(about))
+            .child(
+                div()
+                    .w(px(620.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(appearance)
+                    .child(divider())
+                    .child(cluster_section)
+                    .child(divider())
+                    .child(metrics)
+                    .child(divider())
+                    .child(shortcuts)
+                    .child(divider())
+                    .child(about),
+            )
             .into_any_element()
     }
 }
