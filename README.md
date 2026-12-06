@@ -221,6 +221,10 @@ time; `scripts/build-release.ps1` locates it and explains what to install if it 
 checkout targets `x86_64-pc-windows-gnu` (see `.cargo/config.toml`); with Visual Studio Build
 Tools, drop that target section and pin the toolchain back to `stable`.
 
+The release procedure — including why `target/` can grow to tens of gigabytes, when to run
+`cargo clean -p cairn-app`, and how published installers are pruned — is in
+[docs/RELEASING.md](docs/RELEASING.md).
+
 ### First run
 
 Cairn connects to the `current-context` in your kubeconfig at startup, like `kubectl`. With no

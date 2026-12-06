@@ -30,11 +30,21 @@
 param(
     [bool]$Lto = $false,
     [int]$Jobs = 4,
-    [switch]$NoDist
+    [switch]$NoDist,
+    # Remove release artifacts older than the newest two. Only use it once the
+    # versions being removed have been published: this machine then stops being
+    # their only copy.
+    [switch]$PruneOld
 )
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
+
+# A machine that only produces release builds has nothing to gain from
+# incremental state, and its debug cache can reach several gigabytes. Set it
+# before cargo runs; the release profile is not incremental by default, but
+# build scripts and the dev profile still would be.
+$env:CARGO_INCREMENTAL = '0'
 $root = (Get-Location).Path
 
 # Files left behind by the write-latency diagnostics (_probe*.txt, .build-app.log).
@@ -200,5 +210,9 @@ if (-not $NoDist) {
         if (-not (Test-Path $path)) {
             Write-Warning "dist\$required is missing - the shipped tree is incomplete"
         }
+    }
+
+    if ($PruneOld) {
+        & (Join-Path $PSScriptRoot 'prune-releases.ps1') -Keep 2
     }
 }
