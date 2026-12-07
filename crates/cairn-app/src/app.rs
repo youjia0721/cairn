@@ -95,6 +95,9 @@ pub struct Cairn {
     palette_input: Entity<TextBox>,
     palette_open: bool,
     palette_index: usize,
+    /// Search field shared by the cluster and namespace menus. It is cleared
+    /// and focused when a menu opens, so typing filters immediately.
+    menu_query: Entity<TextBox>,
     menu: Menu,
     detail: Option<Entity<views::detail::DetailView>>,
     /// Width of the drawer, remembered across runs. Dragging the left edge
@@ -279,6 +282,7 @@ impl Cairn {
         let session_title = source.label();
         let workspace = Workspace::new(source);
         let palette_input = cx.new(|cx| TextBox::new("Type a command, resource or object…", cx));
+        let menu_query = cx.new(|cx| TextBox::new("Search clusters or namespaces…", cx));
 
         cx.bind_keys(vec![
             KeyBinding::new("ctrl-k", TogglePalette, None),
@@ -339,6 +343,7 @@ impl Cairn {
             palette_input,
             palette_open: false,
             palette_index: 0,
+            menu_query,
             menu: Menu::None,
             detail: None,
             detail_width: crate::prefs::detail_width(),
@@ -1554,7 +1559,7 @@ impl Render for Cairn {
         let cluster = self.workspace.cluster();
         let info = cluster.as_ref().map(|c| c.info().clone());
         let status = self.workspace.connection_status().unwrap_or_default();
-        let ns = self.workspace.namespace.clone();
+        let ns_label = self.workspace.namespace_label();
         let ai_open = self.ai_open;
 
         // The window owns its size: `viewport_size()` is already in logical
@@ -1668,7 +1673,7 @@ impl Render for Cairn {
                             .top(px(0.0))
                             .left(px(0.0))
                             .right(px(0.0))
-                            .child(self.topbar(info.as_ref(), ns.as_deref(), status, cx)),
+                            .child(self.topbar(info.as_ref(), &ns_label, status, cx)),
                     )
                     .when(self.palette_open, |el| el.child(self.palette(window, cx))),
             )
@@ -1681,7 +1686,7 @@ impl Cairn {
     fn topbar(
         &self,
         info: Option<&cairn_kube::ClusterInfo>,
-        ns: Option<&str>,
+        namespace_label: &str,
         status: cairn_kube::ConnectionStatus,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1693,7 +1698,7 @@ impl Cairn {
         let connecting = info.is_some() && status.is_connecting();
         let name = info.map(|i| i.name.clone()).unwrap_or_else(|| "disconnected".into());
         let server = info.map(|i| i.server.clone()).unwrap_or_default();
-        let namespace = ns.unwrap_or("All namespaces").to_string();
+        let namespace = namespace_label.to_string();
 
         div()
             .flex()
@@ -1755,12 +1760,12 @@ impl Cairn {
                             .border_color(p.border)
                             .cursor_pointer()
                             .hover(|s| s.bg(p.hover))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.menu = if this.menu == Menu::Cluster { Menu::None } else { Menu::Cluster };
-                                if this.menu == Menu::Cluster {
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                let next = if this.menu == Menu::Cluster { Menu::None } else { Menu::Cluster };
+                                if next == Menu::Cluster {
                                     this.contexts = cairn_kube::kubeconfig::discover();
                                 }
-                                cx.notify();
+                                this.open_menu(next, window, cx);
                             }))
                             .child(dot(
                                 if connected {
@@ -1822,9 +1827,9 @@ impl Cairn {
                             .border_color(p.border)
                             .cursor_pointer()
                             .hover(|s| s.bg(p.hover))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.menu = if this.menu == Menu::Namespace { Menu::None } else { Menu::Namespace };
-                                cx.notify();
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                let next = if this.menu == Menu::Namespace { Menu::None } else { Menu::Namespace };
+                                this.open_menu(next, window, cx);
                             }))
                             .child(icon(IconName::Folder, 12.0, p.text_faint))
                             .child(div().text_size(px(11.5)).text_color(p.text_muted).child(namespace))
@@ -1889,24 +1894,50 @@ impl Cairn {
             ))
     }
 
+    /// Open a topbar menu with a clean search field focused. Switching menus
+    /// must not leave the previous query filtering the new one.
+    fn open_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = menu;
+        if menu != Menu::None {
+            self.menu_query.update(cx, |input, cx| input.set_text("", cx));
+            let focus = self.menu_query.read(cx).focus().clone();
+            focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {        let p = palette(cx);
         let current = self.workspace.cluster().map(|c| c.info().clone());
 
+        let query = self.menu_query.read(cx).text().trim().to_lowercase();
+        let matches = |label: &str, detail: Option<&str>| {
+            query.is_empty()
+                || label.to_lowercase().contains(&query)
+                || detail
+                    .map(|detail| detail.to_lowercase().contains(&query))
+                    .unwrap_or(false)
+        };
         // The cluster menu is a real switch, not a link to Settings: it lists
         // every context this machine has and connects to the one you pick.
-        let rows: Vec<MenuRow> = match self.menu {
+        let mut rows: Vec<MenuRow> = match self.menu {
             Menu::Cluster => {
-                let mut rows = vec![MenuRow {
-                    label: "cairn-demo".into(),
-                    detail: Some("simulated cluster · in memory".into()),
-                    active: current
-                        .as_ref()
-                        .map(|info| info.provider == "demo")
-                        .unwrap_or(false),
-                    icon: IconName::Play,
-                    action: MenuAction::Demo,
-                }];
+                let mut rows = Vec::new();
+                if matches("cairn-demo", Some("simulated cluster · in memory")) {
+                    rows.push(MenuRow {
+                        label: "cairn-demo".into(),
+                        detail: Some("simulated cluster · in memory".into()),
+                        active: current
+                            .as_ref()
+                            .map(|info| info.provider == "demo")
+                            .unwrap_or(false),
+                        icon: IconName::Play,
+                        action: MenuAction::Demo,
+                    });
+                }
                 for context in &self.contexts {
+                    if !matches(&context.name, Some(&context.server)) {
+                        continue;
+                    }
                     rows.push(MenuRow {
                         label: context.name.clone(),
                         detail: Some(context.server.clone()),
@@ -1918,26 +1949,23 @@ impl Cairn {
                         action: MenuAction::Context(context.name.clone()),
                     });
                 }
-                if self.contexts.is_empty() {
-                    rows.push(MenuRow {
-                        label: "No kubeconfig contexts found".into(),
-                        detail: Some("set KUBECONFIG or add ~/.kube/config".into()),
-                        active: false,
-                        icon: IconName::Server,
-                        action: MenuAction::None,
-                    });
-                }
                 rows
             }
             Menu::AddSession => {
-                let mut rows = vec![MenuRow {
-                    label: "cairn-demo".into(),
-                    detail: Some("simulated cluster · in memory".into()),
-                    active: false,
-                    icon: IconName::Play,
-                    action: MenuAction::NewSession("demo".into()),
-                }];
+                let mut rows = Vec::new();
+                if matches("cairn-demo", Some("simulated cluster · in memory")) {
+                    rows.push(MenuRow {
+                        label: "cairn-demo".into(),
+                        detail: Some("simulated cluster · in memory".into()),
+                        active: false,
+                        icon: IconName::Play,
+                        action: MenuAction::NewSession("demo".into()),
+                    });
+                }
                 for context in &self.contexts {
+                    if !matches(&context.name, Some(&context.server)) {
+                        continue;
+                    }
                     rows.push(MenuRow {
                         label: context.name.clone(),
                         detail: Some(context.server.clone()),
@@ -1946,31 +1974,28 @@ impl Cairn {
                         action: MenuAction::NewSession(context.name.clone()),
                     });
                 }
-                if self.contexts.is_empty() {
-                    rows.push(MenuRow {
-                        label: "No kubeconfig contexts found".into(),
-                        detail: Some("set KUBECONFIG or add ~/.kube/config".into()),
-                        active: false,
-                        icon: IconName::Server,
-                        action: MenuAction::None,
-                    });
-                }
                 rows
             }
-            Menu::Namespace => {                let mut rows = vec![MenuRow {
-                    label: "All namespaces".into(),
-                    detail: None,
-                    active: self.workspace.namespace.is_none(),
-                    icon: IconName::Folder,
-                    action: MenuAction::Namespace(None),
-                }];
+            Menu::Namespace => {
+                let mut rows = Vec::new();
+                if query.is_empty() {
+                    rows.push(MenuRow {
+                        label: "All namespaces".into(),
+                        detail: None,
+                        active: self.workspace.namespaces.is_empty(),
+                        icon: IconName::Folder,
+                        action: MenuAction::Namespace(None),
+                    });
+                }
                 if let Some(cluster) = self.workspace.cluster() {
                     for ns in cluster.store().namespaces() {
-                        let active = self.workspace.namespace.as_deref() == Some(ns.as_str());
+                        if !matches(&ns, None) {
+                            continue;
+                        }
                         rows.push(MenuRow {
                             label: ns.clone(),
                             detail: None,
-                            active,
+                            active: self.workspace.namespaces.contains(&ns),
                             icon: IconName::Folder,
                             action: MenuAction::Namespace(Some(ns)),
                         });
@@ -1980,6 +2005,25 @@ impl Cairn {
             }
             Menu::None => Vec::new(),
         };
+        if rows.is_empty() {
+            let label = if self.contexts.is_empty() && self.menu != Menu::Namespace {
+                "No kubeconfig contexts found".to_string()
+            } else {
+                "No matches".to_string()
+            };
+            let detail = if label.starts_with("No kubeconfig") {
+                Some("set KUBECONFIG or add a file in Settings".to_string())
+            } else {
+                None
+            };
+            rows.push(MenuRow {
+                label,
+                detail,
+                active: false,
+                icon: IconName::Search,
+                action: MenuAction::None,
+            });
+        }
         div()
             .id("menu-overlay")
             .absolute()
@@ -1998,85 +2042,117 @@ impl Cairn {
                 this.menu = Menu::None;
                 cx.notify();
             }))
-            .children(rows.into_iter().enumerate().map(|(index, row)| {
-                let MenuRow {
-                    label,
-                    detail,
-                    active,
-                    icon: row_icon,
-                    action,
-                } = row;
+            .child(
                 div()
-                    .id(SharedString::from(format!("mi-{index}")))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .h(px(30.0))
-                    .px(px(8.0))
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(p.accent_soft))
-                    .hover(|s| s.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                        this.menu = Menu::None;
-                        cx.notify();
-                        match action.clone() {
-                            MenuAction::None => {}
-                            // A filter change touches no fiber, so it can happen
-                            // in place.
-                            MenuAction::Namespace(namespace) => {
-                                this.workspace.namespace = namespace;
-                                cx.notify();
-                            }
-                            // Opening a session mounts a fresh context; it retires
-                            // nothing, so it can keep the window it was clicked in.
-                            MenuAction::NewSession(name) => {
-                                cx.on_next_frame(window, move |this, window, cx| {
-                                    this.open_session_by_name(name, window, cx);
-                                });
-                            }
-                            // Switching the cluster of a live workspace retires
-                            // fibres and drops their views, including this menu.
-                            // Release builds die on that when it happens inside
-                            // the click, so it runs after the frame.
-                            source @ (MenuAction::Demo | MenuAction::Context(_)) => {
-                                let weak = cx.entity().downgrade();
-                                cx.defer(move |cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        this.connect_from_menu(source, cx);
-                                    });
-                                });
-                            }
-                        }
-                    }))
-                    .child(
+                    .px(px(3.0))
+                    .pb(px(4.0))
+                    .child(self.menu_query.clone()),
+            )
+            .child(
+                div()
+                    .id("menu-list")
+                    .max_h(px(340.0))
+                    .overflow_y_scroll()
+                    .children(rows.into_iter().enumerate().map(|(index, row)| {
+                        let MenuRow {
+                            label,
+                            detail,
+                            active,
+                            icon: row_icon,
+                            action,
+                        } = row;
+                        let action_for_click = action.clone();
                         div()
+                            .id(SharedString::from(format!("mi-{index}")))
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap(px(8.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(icon(row_icon, 12.0, p.text_muted))
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .when(active, |el| el.bg(p.accent_soft))
+                            .hover(|s| s.bg(p.hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    // Multi-select is the point of this menu:
+                                    // a namespace row toggles and the menu stays
+                                    // open. Everything else is one-shot.
+                                    let keep_open =
+                                        matches!(&action_for_click, MenuAction::Namespace(_));
+                                    if !keep_open {
+                                        this.menu = Menu::None;
+                                    }
+                                    match action_for_click.clone() {
+                                        MenuAction::None => {}
+                                        MenuAction::Namespace(namespace) => {
+                                            let mut selected = this.workspace.namespaces.clone();
+                                            match namespace {
+                                                None => selected.clear(),
+                                                Some(ns) => {
+                                                    if !selected.remove(&ns) {
+                                                        selected.insert(ns);
+                                                    }
+                                                }
+                                            }
+                                            this.workspace.set_namespaces(selected);
+                                        }
+                                        MenuAction::NewSession(name) => {
+                                            cx.on_next_frame(window, move |this, window, cx| {
+                                                this.open_session_by_name(name, window, cx);
+                                            });
+                                        }
+                                        source @ (MenuAction::Demo
+                                        | MenuAction::Context(_)) => {
+                                            let weak = cx.entity().downgrade();
+                                            cx.defer(move |cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.connect_from_menu(source, cx);
+                                                });
+                                            });
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
                                     .min_w_0()
-                                    .truncate()
-                                    .child(label),
-                            ),
-                    )
-                    .when_some(detail, |el, detail| {
-                        el.child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(p.text_faint)
-                                .max_w(px(150.0))
-                                .truncate()
-                                .child(detail),
-                        )
-                    })
-            }))
+                                    .flex_1()
+                                    .child(icon(row_icon, 12.0, p.text_muted))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(label),
+                                    ),
+                            )
+                            .when_some(detail, |el, detail| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(p.text_faint)
+                                        .max_w(px(150.0))
+                                        .truncate()
+                                        .child(detail),
+                                )
+                            })
+                            .when(active, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.accent)
+                                        .child("\u{2713}"),
+                                )
+                            })
+                    })),
+            )
     }
 
     /// Apply the two menu actions that change which cluster is connected.
@@ -2496,16 +2572,16 @@ impl Cairn {
                     .rounded(px(4.0))
                     .cursor_pointer()
                     .hover(|style| style.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.menu = if this.menu == Menu::AddSession {
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        let next = if this.menu == Menu::AddSession {
                             Menu::None
                         } else {
                             Menu::AddSession
                         };
-                        if this.menu == Menu::AddSession {
+                        if next == Menu::AddSession {
                             this.contexts = cairn_kube::kubeconfig::discover();
                         }
-                        cx.notify();
+                        this.open_menu(next, window, cx);
                     }))
                     .child(icon(IconName::Plus, 12.0, p.text_faint)),
             )

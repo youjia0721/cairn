@@ -324,7 +324,9 @@ impl Render for TextBox {
                     cx.notify();
                 }),
             )
-            .when(self.text.is_empty(), |el| {
+            // The hint is for an empty field that is not being edited. Once
+            // the field has focus it is just text in the way of the caret.
+            .when(self.text.is_empty() && !focused, |el| {
                 el.child(
                     div()
                         .text_color(p.text_faint)

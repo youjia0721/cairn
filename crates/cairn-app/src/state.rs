@@ -18,6 +18,8 @@ use cairn_core::loader::{Entry, Loader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use std::collections::BTreeSet;
+
 use cairn_core::{Component, ConfigValue, Context, Fiber, Runtime};
 use cairn_ext::ExtensionSet;
 use cairn_kube::cluster::ClusterHandle;
@@ -269,7 +271,12 @@ pub struct Workspace {
     pub cluster_source: ClusterSource,
     /// Set when the user disables the cluster component from the inspector.
     pub cluster_disabled: bool,
+    /// The primary namespace for actions that need exactly one (Create, Helm,
+    /// the assistant). Kept in step with `namespaces`: the first selected name,
+    /// or `None` for all namespaces.
     pub namespace: Option<String>,
+    /// Namespace filter for resource tables. Empty means all namespaces.
+    pub namespaces: BTreeSet<String>,
     pub notifications: Vec<Notification>,
     /// Discovered third-party components and their enabled flags.
     pub extensions: ExtensionSet,
@@ -325,6 +332,7 @@ impl Workspace {
             cluster_source: source,
             cluster_disabled: false,
             namespace: None,
+            namespaces: BTreeSet::new(),
             notifications,
             extensions,
         }
@@ -381,6 +389,27 @@ impl Workspace {
     }
 
     /// What the connection is doing: connected, syncing, or broken.
+    /// Replace the namespace filter. Empty clears it (all namespaces). The
+    /// primary namespace follows the first selected name so single-namespace
+    /// actions still have a default.
+    pub fn set_namespaces(&mut self, namespaces: BTreeSet<String>) {
+        self.namespace = namespaces.iter().next().cloned();
+        self.namespaces = namespaces;
+    }
+
+    pub fn namespace_filter(&self) -> Vec<String> {
+        self.namespaces.iter().cloned().collect()
+    }
+
+    /// What the topbar says when several namespaces are selected.
+    pub fn namespace_label(&self) -> String {
+        match self.namespaces.len() {
+            0 => "All namespaces".into(),
+            1 => self.namespaces.iter().next().cloned().unwrap_or_default(),
+            count => format!("{count} namespaces"),
+        }
+    }
+
     pub fn connection_status(&self) -> Option<cairn_kube::ConnectionStatus> {
         self.cluster().map(|handle| handle.status())
     }

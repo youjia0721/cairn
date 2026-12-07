@@ -136,8 +136,9 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 **Browse and act**
 
 - Resource tables with columns, sorting, filtering, namespace scoping and per-kind column
-  preferences that survive restarts. Kind-specific columns include Pod Ports, Ingress Class
-  and Node Kernel.
+  preferences that survive restarts. The namespace filter is searchable and multi-select, and
+  both topbar menus scroll instead of clipping a long kubeconfig or namespace list.
+  Kind-specific columns include Pod Ports, Ingress Class and Node Kernel.
 - Detail drawer with metadata, labels, containers, conditions, rollout, routing, events and
   highlighted YAML. **Edit then Apply** issues a real `PUT` on LIVE. Values copy in one click,
   and the last configuration sent by `kubectl apply` appears as a separate section when present.

@@ -31,7 +31,7 @@ pub struct ResourceListView {
     sort: Option<(String, bool)>,
     scroll: UniformListScrollHandle,
     cache_version: u64,
-    cache_namespace: Option<String>,
+    cache_namespace: Vec<String>,
     cache_query: String,
     items: Arc<Vec<Resource>>,
     rows: Arc<Vec<Row>>,
@@ -67,7 +67,7 @@ impl ResourceListView {
             sort: None,
             scroll: UniformListScrollHandle::new(),
             cache_version: u64::MAX,
-            cache_namespace: None,
+            cache_namespace: Vec::new(),
             cache_query: String::new(),
             items: Arc::new(Vec::new()),
             rows: Arc::new(Vec::new()),
@@ -256,15 +256,28 @@ impl ResourceListView {
         self.workbench.upgrade().and_then(|wb| wb.read(cx).cluster())
     }
 
-    fn namespace(&self, cx: &App) -> Option<String> {
+    fn namespaces(&self, cx: &App) -> Vec<String> {
         self.workbench
             .upgrade()
-            .and_then(|wb| wb.read(cx).workspace.namespace.clone())
+            .map(|wb| wb.read(cx).workspace.namespace_filter())
+            .unwrap_or_default()
     }
 
-    fn rebuild(&mut self, store: &Store, namespace: Option<String>, query: String) {
+    fn rebuild(&mut self, store: &Store, namespaces: Vec<String>, query: String) {
         let version = store.version();
-        let mut items = store.list(self.kind, namespace.as_deref());
+        let selected: std::collections::BTreeSet<&str> =
+            namespaces.iter().map(String::as_str).collect();
+        let mut items = store.list(self.kind, None);
+        if !selected.is_empty() {
+            // Cluster-scoped objects have no namespace and stay visible: a
+            // namespace filter must not turn the Nodes table into an empty one.
+            items.retain(|item| {
+                item.namespace
+                    .as_deref()
+                    .map(|ns| selected.contains(ns))
+                    .unwrap_or(true)
+            });
+        }
         if !query.trim().is_empty() {
             let q = query.to_lowercase();
             items.retain(|item| {
@@ -326,7 +339,7 @@ impl ResourceListView {
         );
         self.items = Arc::new(items);
         self.cache_version = version;
-        self.cache_namespace = namespace;
+        self.cache_namespace = namespaces;
         self.cache_query = query;
     }
 }
@@ -397,7 +410,7 @@ impl Render for ResourceListView {
                 .into_any_element();
         }
         let store = cluster.store();
-        let namespace = self.namespace(cx);
+        let namespace = self.namespaces(cx);
         let query = self.filter.read(cx).text().to_string();
         if store.version() != self.cache_version
             || namespace != self.cache_namespace
@@ -490,7 +503,13 @@ impl Render for ResourceListView {
                             .child(plural(kind)),
                     )
                     .child(badge(count.to_string(), p.text_muted, Some(p.elevated)))
-                    .when_some(namespace.clone(), |el, ns| el.child(badge(ns, p.cyan, None)))
+                    .when(!namespace.is_empty(), |el| {
+                        let label = match namespace.len() {
+                            1 => namespace[0].clone(),
+                            count => format!("{count} namespaces"),
+                        };
+                        el.child(badge(label, p.cyan, None))
+                    })
                     .child(div().flex_1())
                     .child(div().w(px(250.0)).flex_shrink(0.0).child(self.filter.clone()))
                     .child(icon_button(
@@ -585,7 +604,11 @@ impl Render for ResourceListView {
                             .child(format!("{} hidden", self.hidden.len()))
                     })
                     .child("·")
-                    .child(namespace.unwrap_or_else(|| "all".into())),
+                    .child(match namespace.len() {
+                        0 => "all".to_string(),
+                        1 => namespace[0].clone(),
+                        count => format!("{count} namespaces"),
+                    }),
             )
             .when(self.columns_open, |el| el.child(self.columns_panel(cx)))
             .into_any_element()

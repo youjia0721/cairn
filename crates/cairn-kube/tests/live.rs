@@ -88,6 +88,24 @@ fn pod(name: &str, namespace: &str) -> String {
 }
 
 #[test]
+fn a_response_larger_than_ten_megabytes_is_read() {
+    // ureq's `into_string` stops at 10 MiB; a real cluster's Pod list can
+    // exceed that. The client must not turn a reachable cluster into a red
+    // "transport: response too big" status because of it.
+    let blob = "x".repeat(11 * 1024 * 1024);
+    let body = format!(
+        r#"{{"apiVersion":"v1","kind":"PodList","metadata":{{}},"items":[{{"metadata":{{"name":"large","namespace":"default","uid":"uid-large","labels":{{"blob":"{blob}"}}}}}}]}}"#
+    );
+    let mut routes = HashMap::new();
+    routes.insert("/api/v1/pods".to_string(), body);
+    let (server, join) = serve(routes, 1);
+    let client = KubeClient::from_context(&context_for(server)).expect("client");
+    let value = client.get("/api/v1/pods").expect("large body is parsed");
+    assert_eq!(value["items"][0]["metadata"]["name"], "large");
+    join.join().expect("server");
+}
+
+#[test]
 fn the_client_lists_a_collection() {
     let mut routes = HashMap::new();
     routes.insert(

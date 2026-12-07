@@ -302,6 +302,18 @@ impl ClusterHandle {
         self.0.status_rev.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Some kinds synced, one did not. The API is reachable and the workbench
+    /// has usable data; calling that disconnected painted the dot red while a
+    /// table full of objects sat behind it. Keep the reason for the status bar.
+    pub fn mark_partial(&self, error: impl Into<String>, synced: usize) {
+        *self.0.status.lock() = ConnectionStatus {
+            connected: true,
+            synced,
+            error: Some(error.into()),
+        };
+        self.0.status_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Mark the connection as broken, keeping the reason.
     pub fn mark_failed(&self, error: impl Into<String>, synced: usize) {
         *self.0.status.lock() = ConnectionStatus {

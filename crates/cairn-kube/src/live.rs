@@ -176,7 +176,7 @@ fn connect(handle: ClusterHandle, context: KubeContext, store: Arc<Store>, stop:
         Some(error) if synced == 0 => {
             handle.mark_failed(format!("cannot reach {}: {error}", handle.info().server), 0);
         }
-        Some(error) => handle.mark_failed(error.clone(), synced),
+        Some(error) => handle.mark_partial(error.clone(), synced),
         None => handle.mark_connected(synced),
     }
 
@@ -191,7 +191,11 @@ fn connect(handle: ClusterHandle, context: KubeContext, store: Arc<Store>, stop:
         match error {
             None => handle.mark_connected(synced),
             Some(error) => {
-                handle.mark_failed(error, synced);
+                if synced > 0 {
+                    handle.mark_partial(error, synced);
+                } else {
+                    handle.mark_failed(error, synced);
+                }
                 // Back off a little longer when the cluster is unhappy.
                 for _ in 0..(BACKOFF.as_secs() / INTERVAL.as_secs()) {
                     if stop.load(Ordering::Relaxed) {

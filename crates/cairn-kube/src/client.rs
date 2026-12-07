@@ -5,6 +5,7 @@
 //! JSON. Watches are deliberately not implemented: the sync loop below polls,
 //! which is honest about what it does and keeps the failure modes simple.
 
+use std::io::Read as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -16,6 +17,12 @@ use serde_json::Value;
 
 use crate::exec::{self, ExecCredential};
 use crate::kubeconfig::{CredentialKind, ExecSpec, KubeContext};
+
+/// Lists can legitimately exceed ureq's 10 MiB `into_string` cap: a large
+/// cluster's Pod collection is routinely tens of megabytes. Keeping a bound
+/// (rather than reading without one) means a broken endpoint cannot exhaust
+/// memory silently, and the error names the limit and the path.
+const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum ClientError {
@@ -300,9 +307,23 @@ impl KubeClient {
     }
 
     /// GET a document and parse it as JSON.
+    ///
+    /// `into_json` streams the body into serde instead of materialising a
+    /// String first, so neither ureq's 10 MiB text cap nor a second copy of the
+    /// body sits between the socket and the parser.
     pub fn get(&self, path: &str) -> Result<Value, ClientError> {
-        let body = self.get_text(path)?;
-        serde_json::from_str(&body).map_err(|e| ClientError::Api(format!("{path}: {e}")))
+        let url = self.url(path);
+        match self.call(|| {
+            self.authorize(self.agent.get(&url).set("Accept", "application/json"))
+                .call()
+        }) {
+            Ok(response) => serde_json::from_reader(response.into_reader())
+                .map_err(|e| ClientError::Transport(format!("{path}: {e}"))),
+            Err(ureq::Error::Status(code, response)) => {
+                Err(self.api_error(code, path, snippet(response)))
+            }
+            Err(error) => Err(ClientError::Transport(format!("{path}: {error}"))),
+        }
     }
 
     pub fn get_text(&self, path: &str) -> Result<String, ClientError> {
@@ -311,9 +332,22 @@ impl KubeClient {
             self.authorize(self.agent.get(&url).set("Accept", "application/json"))
                 .call()
         }) {
-            Ok(response) => response
-                .into_string()
-                .map_err(|e| ClientError::Transport(e.to_string())),
+            Ok(response) => {
+                let mut bytes = Vec::new();
+                response
+                    .into_reader()
+                    .take((MAX_TEXT_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| ClientError::Transport(format!("{path}: {e}")))?;
+                if bytes.len() > MAX_TEXT_BYTES {
+                    return Err(ClientError::Transport(format!(
+                        "{path}: response is larger than {} MiB; narrow the namespace or kind",
+                        MAX_TEXT_BYTES / (1024 * 1024)
+                    )));
+                }
+                String::from_utf8(bytes)
+                    .map_err(|e| ClientError::Transport(format!("{path}: {e}")))
+            }
             Err(ureq::Error::Status(code, response)) => {
                 Err(self.api_error(code, path, snippet(response)))
             }

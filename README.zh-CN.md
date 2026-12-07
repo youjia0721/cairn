@@ -122,6 +122,7 @@ Key 不在这个文件里。
 **浏览与操作**
 
 - 资源表：列、排序、过滤、命名空间筛选，列偏好按类型记住并跨重启保留。
+  命名空间筛选支持搜索与多选；顶栏的集群/命名空间菜单在列表很长时可滚动，不再截断。
   类型专属列包括 Pod 端口、Ingress Class 与 Node Kernel。
 - 详情抽屉：元数据、标签、容器、conditions、rollout、routing、事件与高亮 YAML。
   **编辑后 Apply** 在 LIVE 上走真实 `PUT`。值可一键复制，`kubectl apply` 留下的
