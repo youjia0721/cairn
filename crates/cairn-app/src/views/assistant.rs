@@ -569,6 +569,11 @@ impl AssistantView {
                     }
                     cx.notify();
                     if !busy {
+                        // The final turn can append an action card below the
+                        // last streamed line. Without this the card exists but
+                        // sits under the fold, which looks like no confirmation
+                        // control at all.
+                        this.last_scroll_to_bottom();
                         this.poll = None;
                     }
                 });
@@ -1344,7 +1349,9 @@ impl Render for AssistantView {
                         div()
                             .text_size(px(10.5))
                             .text_color(p.text_faint)
-                            .child("DSH is working. Kubernetes writes still require your confirmation."),
+                            .child(
+                                "DSH is working. A proposed write will appear above the composer for confirmation.",
+                            ),
                     )
                     .into_any_element(),
             );
@@ -1376,6 +1383,18 @@ impl Render for AssistantView {
         };
         let busy = state.phase.is_busy();
         let working = state.phase.is_working();
+        // Keep an unapplied proposal in view above the composer. The same card
+        // is in the transcript, but a long reply can leave it scrolled out;
+        // an irreversible write must not be hidden behind a scroll position.
+        let pending_action = state.messages.iter().rev().find_map(|message| {
+            if message.applied {
+                return None;
+            }
+            message
+                .action
+                .as_ref()
+                .map(|action| (message.id, action.clone(), message.failure.clone()))
+        });
         let composer = div()
             .flex()
             .flex_col()
@@ -1484,6 +1503,96 @@ impl Render for AssistantView {
             })
             .when(self.mention_open, |el| {
                 el.child(self.mention_picker(&mention_options, cx))
+            })
+            .when_some(pending_action, |el, (message_id, action, failure)| {
+                let armed = self.armed == Some(message_id);
+                let color = if failure.is_some() || armed {
+                    p.danger
+                } else {
+                    p.warning
+                };
+                let label = if armed { "Confirm write" } else { "Review & apply" };
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .flex_shrink_0()
+                        .bg(color.opacity(0.09))
+                        .border_t_1()
+                        .border_color(color.opacity(0.45))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon(IconName::TriangleAlert, 12.0, color))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(color)
+                                        .child(format!(
+                                            "Awaiting confirmation · {}",
+                                            action.summary()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(gpui_kit::SharedString::from(format!(
+                                            "ai-pending-action-{message_id}"
+                                        )))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .bg(color.opacity(0.18))
+                                        .on_mouse_down(
+                                            gpui_kit::MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.armed == Some(message_id) {
+                                                    if let Some(handle) = this.handle() {
+                                                        let _ =
+                                                            this.workbench.update(cx, |workbench, cx| {
+                                                                workbench.apply_ai_action_tracked(
+                                                                    action.clone(),
+                                                                    Some((handle, message_id)),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                    }
+                                                    this.armed = None;
+                                                } else {
+                                                    this.armed = Some(message_id);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(color)
+                                                .child(label),
+                                        ),
+                                ),
+                        )
+                        .when(armed, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(p.text_muted)
+                                    .child(
+                                        "Click again to execute. This write cannot be undone.",
+                                    ),
+                            )
+                        }),
+                )
             })
             .child(composer)
             .into_any_element()
