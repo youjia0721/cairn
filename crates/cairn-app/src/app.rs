@@ -97,6 +97,11 @@ pub struct Cairn {
     palette_index: usize,
     menu: Menu,
     detail: Option<Entity<views::detail::DetailView>>,
+    /// Width of the drawer, remembered across runs. Dragging the left edge
+    /// changes it; the content area takes the space back.
+    detail_width: f32,
+    /// Mouse-down origin and the width it started from, while a drag is active.
+    drawer_drag: Option<(f32, f32)>,
     ai_open: bool,
     ai_view: Option<Entity<views::assistant::AssistantView>>,
     toast: Option<(String, u8, Instant)>,
@@ -111,6 +116,34 @@ pub struct Cairn {
     sessions: Vec<SessionSlot>,
     active_session: usize,
     _ticker: gpui_kit::Task<()>,
+}
+
+/// The widest the drawer may get without squeezing the table away. The rail,
+/// the sidebar and the AI dock are all outside the content area, so they all
+/// come off the viewport first; 360 px is the minimum left for the table.
+fn drawer_max_width(viewport: f32, sidebar_open: bool, ai_open: bool) -> f32 {
+    let sidebar = if sidebar_open {
+        cairn_ui::theme::SIDEBAR_WIDTH
+    } else {
+        0.0
+    };
+    let ai = if ai_open {
+        if viewport < 1180.0 { 340.0 } else { 420.0 }
+    } else {
+        0.0
+    };
+    (viewport - cairn_ui::theme::RAIL_WIDTH - sidebar - ai - 360.0)
+        .clamp(crate::prefs::MIN_DETAIL_WIDTH, 900.0)
+}
+
+/// The drag machinery needs a view to render, but resizing has no ghost: the
+/// drawer itself follows the pointer. Zero-sized, so it paints nothing.
+struct DragGhost;
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
+        div().w(px(0.0)).h(px(0.0)).into_any_element()
+    }
 }
 
 /// One row of the cluster / namespace dropdown.
@@ -308,6 +341,8 @@ impl Cairn {
             palette_index: 0,
             menu: Menu::None,
             detail: None,
+            detail_width: crate::prefs::detail_width(),
+            drawer_drag: None,
             ai_open: false,
             ai_view: None,
             toast: None,
@@ -784,6 +819,93 @@ impl Cairn {
         self.workspace.runtime.refresh_all();
         self.last_version = 0;
         cx.notify();
+    }
+
+    /// The drawer and its resize handle. The handle is a sibling of the view,
+    /// not part of it: the drag mutates `Cairn`, and nesting it in the detail
+    /// view would make the two entities borrow each other during dispatch.
+    fn drawer(
+        &self,
+        detail: Entity<views::detail::DetailView>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let width = self.detail_width.min(drawer_max_width(
+            f32::from(window.viewport_size().width),
+            self.sidebar_open,
+            self.ai_open,
+        ));
+        let handle = div()
+            .id("drawer-resize")
+            .absolute()
+            .left(px(-4.0))
+            .top(px(0.0))
+            .w(px(12.0))
+            .h_full()
+            // Without a background the strip is not hit-testable, so the
+            // mouse-down fell through to the drawer text and started a text
+            // selection while the splitter moved.
+            .occlude()
+            .bg(p.panel)
+            .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(p.accent_soft))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    // Focus elsewhere so a text selection made by the same
+                    // press does not leave the OS selection popup over the
+                    // splitter while it is being dragged.
+                    window.focus(&this.focus, cx);
+                    this.drawer_drag =
+                        Some((f32::from(event.position.x), this.detail_width));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.drawer_drag.take().is_some() {
+                        crate::prefs::set_detail_width(this.detail_width);
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_drag(0.0f32, |_, _, _, cx| cx.new(|_| DragGhost))
+            .on_drag_move::<f32>(
+                cx.listener(|this, event: &gpui_kit::DragMoveEvent<f32>, window, cx| {
+                    let Some((origin, start)) = this.drawer_drag else {
+                        return;
+                    };
+                    // Dragging the left edge right makes the drawer narrower,
+                    // so the delta is inverted.
+                    let delta = origin - f32::from(event.event.position.x);
+                    let max = drawer_max_width(
+                        f32::from(window.viewport_size().width),
+                        this.sidebar_open,
+                        this.ai_open,
+                    );
+                    let next = (start + delta).clamp(crate::prefs::MIN_DETAIL_WIDTH, max);
+                    if (next - this.detail_width).abs() > 0.5 {
+                        this.detail_width = next;
+                        cx.notify();
+                    }
+                }),
+            );
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(width))
+            .flex_shrink_0()
+            .h_full()
+            .child(views::detail::panel(detail, cx))
+            // Last and absolute: the strip straddles the border, painting over
+            // the first pixels of the drawer but never taking layout space.
+            .child(handle)
+            .into_any_element()
     }
 
     /// The object currently open in the detail drawer, if any. The assistant
@@ -1529,7 +1651,7 @@ impl Render for Cairn {
                                     .min_h_0()
                                     .child(self.content(window, cx))
                                     .when_some(self.detail.clone(), |el, detail| {
-                                        el.child(views::detail::panel(detail, cx))
+                                        el.child(self.drawer(detail, window, cx))
                                     }),
                             ),
                     )

@@ -255,7 +255,9 @@ Secrets are in `SYNC_KINDS` so the detail drawer can show a masked view and pars
 subject, issuer, SANs, serial and validity locally. Values stay masked until the operator asks
 to decode them, and the AI context redacts their data on the way out. Detail values carry
 copy buttons whose interaction ids are derived from the value, so they remain hit-testable
-across repaints; the last-applied annotation is rendered as a dedicated, read-only section.
+across repaints; the last-applied annotation is rendered as a dedicated, read-only section. The
+drawer's width is a window preference too: dragging its left edge changes layout only, never the
+object, the store or any component binding, and the width is restored on the next run.
 
 ## 4. Layering and replacement points
 

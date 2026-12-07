@@ -125,7 +125,7 @@ Key 不在这个文件里。
   类型专属列包括 Pod 端口、Ingress Class 与 Node Kernel。
 - 详情抽屉：元数据、标签、容器、conditions、rollout、routing、事件与高亮 YAML。
   **编辑后 Apply** 在 LIVE 上走真实 `PUT`。值可一键复制，`kubectl apply` 留下的
-  last-applied 配置会单独展示。
+  last-applied 配置会单独展示。拖动左侧边缘可以改变宽度，宽度会跨重启保留。
 - Pod 的每个容器一张卡片：状态、重启、镜像、端口、挂载、探针、requests/limits、
   实时 CPU/内存与 sparkline。
 - 用量数据默认来自 `metrics.k8s.io`，也可以来自 Prometheus：设置里填端点，或自动发现

@@ -141,6 +141,7 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 - Detail drawer with metadata, labels, containers, conditions, rollout, routing, events and
   highlighted YAML. **Edit then Apply** issues a real `PUT` on LIVE. Values copy in one click,
   and the last configuration sent by `kubectl apply` appears as a separate section when present.
+  Drag its left edge to resize; the width is remembered across restarts.
 - Per-container cards for pods: state, restarts, image, ports, mounts, probes, requests/limits,
   live CPU and memory with a sparkline.
 - Dedicated views for the kinds people actually open: Job/CronJob, Service, Ingress, RBAC,
