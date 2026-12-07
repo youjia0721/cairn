@@ -168,7 +168,7 @@ Key 不在这个文件里。
 ### Windows 安装包（推荐）
 
 从 [Releases](https://github.com/youjia0721/cairn/releases/latest) 下载
-**`Cairn-0.1.4-windows-x64-setup.exe`** 并运行。
+**Windows x64 安装包** 并运行。
 
 - 按用户安装到 `%LOCALAPPDATA%\Programs\Cairn`：不需要管理员权限，不弹 UAC。
 - 创建开始菜单快捷方式（桌面快捷方式可选），在「应用和功能」里注册卸载程序。
@@ -195,7 +195,7 @@ exec、端口转发与 Helm 写操作仍然需要本机的 `kubectl` / `helm`，
 
 ### 便携版
 
-解压 `Cairn-0.1.4-windows-x64-portable.zip` 到任意目录，运行 `Cairn.exe`。
+解压 Windows x64 便携包到任意目录，运行 `Cairn.exe`。
 `runtime/` 与 `extensions/` 必须与它放在一起——它们相对可执行文件解析，而不是工作目录。
 
 ### 从源码

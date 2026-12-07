@@ -187,7 +187,7 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 
 ### Windows installer (recommended)
 
-Download **`Cairn-0.1.4-windows-x64-setup.exe`** from
+Download the **Windows x64 setup** asset from
 [Releases](https://github.com/youjia0721/cairn/releases/latest) and run it.
 
 - Installs per user into `%LOCALAPPDATA%\Programs\Cairn` — no administrator rights, no UAC.
@@ -216,7 +216,7 @@ writes, exactly as on Windows.
 
 ### Portable
 
-Unzip `Cairn-0.1.4-windows-x64-portable.zip` anywhere and run `Cairn.exe`. Keep `runtime/` and
+Unzip the Windows x64 portable zip asset anywhere and run `Cairn.exe`. Keep `runtime/` and
 `extensions/` beside it — they are resolved relative to the executable.
 
 ### From source

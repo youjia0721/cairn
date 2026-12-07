@@ -95,6 +95,10 @@ stable number.
 and no assets), and their installers were deleted on 2026-12-06. Do not
 distribute them; build a new version instead.
 
+`v0.1.4-beta.9` is **published** as a prerelease (2026-12-07): Windows x64 setup,
+portable zip and `SHA256SUMS.txt`. Its tag and the published assets are the
+copy that matters.
+
 ## Checklist
 
 - [ ] version bumped, tests pass
