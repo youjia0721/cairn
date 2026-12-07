@@ -71,12 +71,16 @@ After the versions to be removed are published:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\prune-releases.ps1 -WhatIf
-powershell -ExecutionPolicy Bypass -File scripts\prune-releases.ps1 -Keep 2
+powershell -ExecutionPolicy Bypass -File scripts\prune-releases.ps1
 ```
 
-It keeps the newest two versions by file time and deletes the rest. `-PruneOld`
-on `scripts/build-release.ps1` runs the same step after packaging. The checksum
-file is left alone; it describes the current build.
+**Local retention is exactly one release: the newest.** Any previous version,
+stable or beta, is deleted after the new one is published. The script groups
+both flat `Cairn-<version>-...` files and `v<version>/` directories, keeps the
+newest version by file time and removes the rest. `-PruneOld` on
+`scripts/build-release.ps1` runs the same step after packaging. A version
+directory carries its own `SHA256SUMS.txt`; the root checksum is rebuilt for
+any remaining flat files or removed with them.
 
 ## Beta policy
 
@@ -108,4 +112,4 @@ that matter.
 - [ ] smoke-tested the exact binary being shipped
 - [ ] assets attached to a GitHub release (or the build retired)
 - [ ] `SHA256SUMS` matches the uploaded files
-- [ ] `prune-releases.ps1 -WhatIf` reviewed, then pruned
+- [ ] `prune-releases.ps1 -WhatIf` reviewed, then pruned to the newest only

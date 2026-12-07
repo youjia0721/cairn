@@ -31,9 +31,9 @@ param(
     [bool]$Lto = $false,
     [int]$Jobs = 4,
     [switch]$NoDist,
-    # Remove release artifacts older than the newest two. Only use it once the
-    # versions being removed have been published: this machine then stops being
-    # their only copy.
+    # Remove every local artifact except the newest release. Only use it once
+    # the versions being removed have been published: this machine then stops
+    # being their only copy.
     [switch]$PruneOld
 )
 
@@ -213,6 +213,6 @@ if (-not $NoDist) {
     }
 
     if ($PruneOld) {
-        & (Join-Path $PSScriptRoot 'prune-releases.ps1') -Keep 2
+        & (Join-Path $PSScriptRoot 'prune-releases.ps1')
     }
 }
