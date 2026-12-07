@@ -8,8 +8,11 @@
 //! no credentials at all and the API server answers 401 — while `kubectl` and
 //! Lens, which do run the plugin, connect fine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use parking_lot::RwLock;
 
 use serde::Deserialize;
 
@@ -241,6 +244,10 @@ pub struct KubeContext {
     pub exec: Option<ExecSpec>,
     /// `auth-provider` name and the token it last stored, if any.
     pub auth_provider: Option<(String, Option<String>)>,
+    /// The kubeconfig file this context was read from, when it came from one.
+    /// `kubectl`-backed transports need `--kubeconfig` for a file that is not
+    /// in the default location, even though they also take `--context`.
+    pub file: Option<PathBuf>,
     /// Directory of the kubeconfig this context came from. Relative paths in a
     /// kubeconfig are relative to *that file*, not to the process working
     /// directory — a `client-certificate: client.crt` that kubectl resolves
@@ -300,9 +307,39 @@ impl KubeContext {
     }
 }
 
-/// The kubeconfig files this machine has, in precedence order.
+/// Files the operator added in Settings. They are process-level discovery
+/// configuration, not domain state: the cluster fiber does not depend on them,
+/// and a change only affects which contexts the next discovery sees.
+static EXTRA_FILES: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+
+fn extras() -> &'static RwLock<Vec<PathBuf>> {
+    EXTRA_FILES.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Replace the operator-specified files. Empty or blank entries are ignored;
+/// duplicates keep their first position.
+pub fn set_extra_files(files: Vec<PathBuf>) {
+    let mut unique: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for file in files {
+        if file.as_os_str().is_empty() {
+            continue;
+        }
+        if seen.insert(file.clone()) {
+            unique.push(file);
+        }
+    }
+    *extras().write() = unique;
+}
+
+pub fn extra_files() -> Vec<PathBuf> {
+    extras().read().clone()
+}
+
+/// The kubeconfig files this machine has, in precedence order: files the
+/// operator named, then `KUBECONFIG`, then the default location.
 pub fn candidates() -> Vec<PathBuf> {
-    let mut files = Vec::new();
+    let mut files = extra_files();
     if let Ok(env) = std::env::var("KUBECONFIG") {
         files.extend(config_paths(&env));
     }
@@ -327,7 +364,11 @@ fn config_paths(value: &str) -> Vec<PathBuf> {
 pub fn load(path: &std::path::Path) -> Result<Vec<KubeContext>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    parse_in(&text, dir)
+    let mut contexts = parse_in(&text, dir)?;
+    for context in &mut contexts {
+        context.file = Some(path.to_path_buf());
+    }
+    Ok(contexts)
 }
 
 /// Parse with paths resolved against the current directory. Kept for callers
@@ -461,6 +502,7 @@ fn flatten(
         key_path: user.and_then(|u| u.client_key.clone()).map(|p| resolve(base_dir, &p)),
         key_data: user.and_then(|u| u.client_key_data.clone()),
         insecure: cluster.map(|c| c.insecure_skip_tls_verify).unwrap_or(false),
+        file: None,
         base_dir: base_dir.to_path_buf(),
     }
 }
@@ -599,6 +641,9 @@ pub fn discover_report() -> Discovery {
         };
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         let (mut contexts, error) = parse_report(&text, dir);
+        for context in &mut contexts {
+            context.file = Some(path.clone());
+        }
         discovery.contexts.append(&mut contexts);
         if let Some(error) = error {
             discovery.errors.push(format!("{}: {error}", path.display()));
@@ -969,6 +1014,41 @@ users:
         let paths = config_paths("/home/me/.kube/config:/etc/kubernetes/admin.conf");
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[1], PathBuf::from("/etc/kubernetes/admin.conf"));
+    }
+
+    #[test]
+    fn operator_named_files_come_first_and_are_deduplicated() {
+        let first = PathBuf::from(r"C://kube//team.yaml");
+        let second = PathBuf::from(r"D://kube//prod.yaml");
+        set_extra_files(vec![first.clone(), first.clone(), second.clone()]);
+        let files = candidates();
+        assert_eq!(&files[0..2], &[first, second]);
+        set_extra_files(Vec::new());
+    }
+
+    #[test]
+    fn a_loaded_context_remembers_the_file_it_came_from() {
+        let path = std::env::temp_dir().join(format!("cairn-kubeconfig-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: "https://127.0.0.1:6443"}
+contexts:
+- name: c
+  context: {cluster: c, user: u}
+users:
+- name: u
+  user: {token: placeholder}
+"#,
+        )
+        .expect("write");
+        let contexts = load(&path).expect("load");
+        assert_eq!(contexts[0].file.as_deref(), Some(path.as_path()));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

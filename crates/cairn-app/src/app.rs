@@ -11,7 +11,7 @@ use gpui_kit::{
     AnyElement, AnyView, App, AppContext, Context, Entity, FocusHandle, IntoElement, KeyBinding,
     MouseButton, Render, SharedString, Window, actions, div, prelude::*, px,
 };
-use gpui_kit::assets::{IconName, IconNamed};
+use gpui_kit::assets::IconName;
 
 use cairn_kube::ClusterHandle;
 use cairn_ai::ActionProposal;
@@ -719,15 +719,29 @@ impl Cairn {
         cx.notify();
     }
 
-    /// Point the metrics provider at a Prometheus endpoint, or clear it to let
-    /// the built-in metrics-server source take over again. Only the prometheus
-    /// entry changes; the cluster, the panes and the extensions keep running.
-    pub fn set_prometheus_url(&mut self, url: Option<String>, cx: &mut Context<Self>) {
+    /// Point the metrics provider at a Prometheus endpoint, or let it discover
+    /// one. Only the prometheus entry changes; the cluster, the panes and the
+    /// extensions keep running.
+    pub fn set_prometheus_settings(
+        &mut self,
+        url: Option<String>,
+        auto: bool,
+        cx: &mut Context<Self>,
+    ) {
         crate::startup::note(format!(
-            "metrics provider: {}",
-            url.as_deref().unwrap_or("metrics-server")
+            "metrics provider: {} (auto discovery {})",
+            url.as_deref().unwrap_or("built-in"),
+            if auto { "on" } else { "off" }
         ));
-        self.workspace.set_prometheus_url(url);
+        self.workspace.set_prometheus_settings(url, auto);
+        cx.notify();
+    }
+
+    /// Pin or unpin an extension panel on the hotbar. UI preference only: the
+    /// extension keeps running, and the tab it would open is still available
+    /// under Extend.
+    pub fn set_panel_pinned(&mut self, key: &str, pinned: bool, cx: &mut Context<Self>) {
+        crate::prefs::set_panel_pinned(key, pinned);
         cx.notify();
     }
 
@@ -1311,7 +1325,7 @@ impl Cairn {
     }
 }
 
-fn panel_icon(name: &str) -> IconName {
+pub(crate) fn panel_icon(name: &str) -> IconName {
     match name {
         "bot" => IconName::Bot,
         "message" | "chat" => IconName::BotMessageSquare,
@@ -2242,6 +2256,98 @@ impl Cairn {
             })
             .collect();
 
+        // Extension panels the operator pinned. They are destinations, not
+        // sessions: clicking one opens its tab in the active session, and a
+        // pinned entry whose extension is disabled simply does not render.
+        let pinned_keys = crate::prefs::pinned_panels();
+        let panels = self.workspace.panels();
+        let pinned: Vec<AnyElement> = pinned_keys
+            .iter()
+            .filter_map(|key| {
+                let (extension, panel_id) = key.split_once('/')?;
+                let entry = panels
+                    .iter()
+                    .find(|p| {
+                        p.enabled && p.extension == extension && p.panel.id == panel_id
+                    })?;
+                let title = entry.panel.title.clone();
+                let icon_name = panel_icon(&entry.panel.icon);
+                let extension = entry.extension.clone();
+                let panel = entry.panel.id.clone();
+                let renderer = entry.panel.renderer_id().to_string();
+                let key = key.clone();
+                let weak_close = cx.entity().downgrade();
+                Some(
+                    // The chip is a container without a handler: the title
+                    // area opens and the × unpins. Nesting both handlers made
+                    // the parent capture the click first, so × opened the tab
+                    // instead of removing it.
+                    div()
+                        .id(SharedString::from(format!("pinned-{key}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("open-{key}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .on_mouse_down(MouseButton::Left, cx.listener({
+                                    let extension = extension.clone();
+                                    let panel = panel.clone();
+                                    let title = title.clone();
+                                    let renderer = renderer.clone();
+                                    move |this, _, window, cx| {
+                                        this.open(
+                                            TabKind::ExtensionPanel {
+                                                extension: extension.clone(),
+                                                panel: panel.clone(),
+                                                title: title.clone(),
+                                                renderer: renderer.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(icon(icon_name, 11.0, p.cyan))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_muted)
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("unpin-{key}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(13.0))
+                                .h(px(13.0))
+                                .rounded(px(3.0))
+                                .text_size(px(10.0))
+                                .text_color(p.text_faint)
+                                .hover(|style| style.bg(p.danger).text_color(p.text))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = weak_close.update(cx, |this, cx| {
+                                        this.set_panel_pinned(&key, false, cx);
+                                    });
+                                })
+                                .child("×"),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
         div()
             .flex()
             .items_center()
@@ -2252,6 +2358,10 @@ impl Cairn {
             .border_b_1()
             .border_color(p.border_soft)
             .children(chips)
+            .when(!pinned.is_empty(), |el| {
+                el.child(div().w(px(1.0)).h(px(14.0)).bg(p.border_soft).mx(px(3.0)))
+            })
+            .children(pinned)
             .child(div().flex_1())
             .child(
                 div()

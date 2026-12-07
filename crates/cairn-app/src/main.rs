@@ -18,6 +18,10 @@ fn main() {
     // Before anything else: a failure from here on has somewhere to go.
     startup::install_panic_hook();
     startup::init_logging();
+    // Discovery runs before the window exists, and every caller of it
+    // (settings, the session menu, the cluster component) must see the files
+    // the operator named in a previous run.
+    prefs::apply_kubeconfig_files();
 
     if let Some(argument) = std::env::args().nth(1) {
         match argument.as_str() {

@@ -123,11 +123,13 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 
 - Kubeconfig the way `kubectl` reads it: client certificates, bearer tokens, basic auth,
   `auth-provider`, and `exec` plugins (`aws eks get-token`, `gke-gcloud-auth-plugin`,
-  `kubelogin`, `oidc-login`), with tokens refreshed when they expire.
+  `kubelogin`, `oidc-login`), with tokens refreshed when they expire. Extra files can be
+  added in Settings, and they are read before `KUBECONFIG` and `~/.kube/config`.
 - API discovery, so CRDs appear in the Catalog next to built-in types and can be listed and
   synced.
 - Multi-cluster hotbar: each session is a root context with its own fibers, tabs, drawer and AI
-  conversation. Switching is one click and does not reconnect.
+  conversation. Switching is one click and does not reconnect. Extension panels can be pinned
+  to the same bar and opened from any section.
 - A one-step **DEMO / LIVE** switch. The chip always says which one you are looking at; Cairn
   never presents simulated data as real.
 
@@ -144,8 +146,10 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 - Dedicated views for the kinds people actually open: Job/CronJob, Service, Ingress, RBAC,
   ConfigMap, Secret (masked, decoded locally on request; TLS PEM is parsed into subject, issuer,
   SANs, serial and validity, with expired certificates flagged), PVC/PV, HPA, Node.
-- Usage from `metrics.k8s.io` by default, or from a Prometheus endpoint set in Settings; when
-  nothing answers, the cards say so instead of drawing a reassuring empty chart.
+- Usage from `metrics.k8s.io` by default, or from Prometheus: an endpoint set in Settings, or
+  automatic discovery of a `prometheus-k8s` / `prometheus-operated` / `prometheus-server`
+  service that Cairn forwards locally with `kubectl`. When nothing answers, the cards say so
+  instead of drawing a reassuring empty chart.
 - Writes that mean something: delete (asks twice), scale via the `/scale` subresource, restart
   via a `restartedAt` annotation, and Deployment rollback from the ReplicaSet history — the same
   whole-template replacement as `kubectl rollout undo`.
@@ -267,10 +271,12 @@ Cairn would rather say "not implemented" than fake a result:
   `create` on `pods/exec`, in addition to `get`.
 - **Polling, not watch.** One list request per kind every 3 seconds, backing off on failure.
   Deterministic and never silently dead, but not the lowest-latency option at large scale.
-- **Prometheus is configured, not discovered.** Cairn queries the Prometheus HTTP query API at
-  an endpoint you set; it does not discover Prometheus Operator or GKE Managed Prometheus, and
-  it does not read recording rules. Without an endpoint the built-in metrics-server source is
-  used, and if neither answers the overview says so.
+- **Prometheus discovery is service-based.** Cairn lists Services and recognises the naming and
+  label conventions the Operator and common charts use; it does not read `monitoring.coreos.com`
+  resources, discover GKE Managed Prometheus, or use recording rules. The discovered service is
+  reached through a `kubectl port-forward` child, so automatic mode needs `kubectl` on `PATH`
+  and `create` on `services/portforward`; without either, the failure is shown in Settings and
+  metrics-server stays in charge.
 - **Delegated transports.** Port forwarding and Helm writes call the local `kubectl` / `helm`;
   Cairn implements neither SPDY multiplexing nor Helm's chart rendering. Both are disabled on
   DEMO rather than simulated.
@@ -290,7 +296,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace
 ```
 
-183 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+188 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and

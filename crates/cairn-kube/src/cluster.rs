@@ -18,6 +18,10 @@ pub struct ClusterInfo {
     pub provider: String,
     pub user: String,
     pub namespace: String,
+    /// The kubeconfig this context came from, when it did. `kubectl`-backed
+    /// transports pass this as `--kubeconfig`; without it a context from a
+    /// file outside the default path is invisible to them.
+    pub kubeconfig: Option<String>,
 }
 
 impl ClusterInfo {
@@ -30,6 +34,7 @@ impl ClusterInfo {
             provider: "demo".into(),
             user: "demo".into(),
             namespace: "default".into(),
+            kubeconfig: None,
         }
     }
 }
@@ -88,6 +93,10 @@ pub struct HandleInner {
     history: Mutex<MetricsHistory>,
     /// Which provider is answering, and whether it answered last round.
     metrics: Mutex<crate::metrics::ProviderState>,
+    /// Why automatic discovery has not taken over, kept separately from the
+    /// provider error: metrics-server can be answering at the same time, and
+    /// its successful poll must not erase the discovery explanation.
+    metrics_discovery: Mutex<Option<String>>,
     /// Set by an external provider component; the cluster's own metrics-server
     /// poll stands down while it is set, so two sources never overwrite one
     /// another.
@@ -124,6 +133,7 @@ impl ClusterHandle {
             client: Mutex::new(None),
             history: Mutex::new(MetricsHistory::default()),
             metrics: Mutex::new(crate::metrics::ProviderState::default()),
+            metrics_discovery: Mutex::new(None),
             external_metrics: AtomicBool::new(false),
             metrics_generation: AtomicU64::new(0),
             stop: Mutex::new(Some(Box::new(stop))),
@@ -197,6 +207,20 @@ impl ClusterHandle {
 
     pub fn metrics_provider(&self) -> crate::metrics::ProviderState {
         self.0.metrics.lock().clone()
+    }
+
+    pub fn metrics_discovery_error(&self) -> Option<String> {
+        self.0.metrics_discovery.lock().clone()
+    }
+
+    pub fn set_metrics_discovery(&self, error: Option<String>) {
+        let mut state = self.0.metrics_discovery.lock();
+        if *state == error {
+            return;
+        }
+        *state = error;
+        drop(state);
+        self.0.status_rev.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Name the provider. Called every round, so the endpoint and the line of

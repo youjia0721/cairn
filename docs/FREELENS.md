@@ -28,7 +28,7 @@ Legend: ✅ first-class · 🟡 partial / delegated · ❌ absent · — not app
 
 | Area | Cairn | Freelens 2.1 | Note |
 |---|---|---|---|
-| kubeconfig discovery | ✅ `KUBECONFIG` + `~/.kube/config` | ✅ files, folders, watch | Cairn has no UI to add a file/folder; it does handle exec plugins, relative paths and partial parses well. |
+| kubeconfig discovery | ✅ `KUBECONFIG`, `~/.kube/config`, extra files named in Settings | ✅ files, folders, watch | No folder manager or change watcher yet. |
 | Multiple clusters | ✅ sessions + hotbar, independent tabs | ✅ clusters + hotbar | Both keep per-cluster UI state. |
 | Cluster identity (icon label/colour) | ❌ | ✅ | Freelens 2.1 lets a cluster carry a 4-character label and a colour. |
 | Namespace filtering | ✅ all / one | ✅ filter, multi-select | Cairn's filter is a single `Option<String>`. |
@@ -42,7 +42,7 @@ Legend: ✅ first-class · 🟡 partial / delegated · ❌ absent · — not app
 | Exec / terminal | 🟡 real PTY over WebSocket (Kubernetes 1.30+); no SPDY fallback, no node shell or ephemeral debug | ✅ interactive PTY, shell/attach, node shell, ephemeral debug | Was the largest gap; the stream exists now, the variants do not. |
 | Port forwarding | 🟡 local `kubectl port-forward` child process | ✅ native proxy/UI | Cairn manages it as a fiber with a real inverse, which is the right lifecycle. |
 | Helm | 🟡 releases from Secrets; install/upgrade/rollback/uninstall via local `helm` | ✅ releases read from the API; bundled `helm` writes | Cairn fails honestly when `helm` is missing. |
-| Metrics | 🟡 metrics-server or a configured Prometheus endpoint | ✅ Prometheus Operator, GKE Managed Prometheus, auto-detect | The provider is a coeffect now; discovery and recording rules are still missing. |
+| Metrics | 🟡 metrics-server, a configured endpoint, or service-convention discovery | ✅ Prometheus Operator, GKE Managed Prometheus, auto-detect | Cairn now finds an in-cluster Prometheus service and forwards it with kubectl; CR-based discovery and GKE managed endpoints are still absent. |
 | Events | ✅ cluster and per object | ✅ | Equivalent. |
 | Pod debug / node shell | ❌ | ✅ | `kubectl debug` ephemeral containers, configurable default image. |
 | Secret certificate details | ✅ PEM subject, issuer, SANs, serial, validity | ✅ 2.1 | Expired and not-yet-valid certificates are flagged. |
@@ -135,9 +135,13 @@ makes handover between providers safe, and the store keeps the metrics overlay a
 snapshots. Configuring an endpoint in Settings retires the built-in poller in place, without
 rebuilding the cluster fiber.
 
-Still different: Cairn does not discover endpoints or read recording rules, and a provider
-that answers nothing produces a labelled empty card rather than a guessed chart. The remaining
-work is service discovery, not the abstraction.
+Cairn now closes part of that gap with service-convention discovery: it lists Services,
+recognises `prometheus-k8s`, `prometheus-operated`, `prometheus-server`, and the
+`app.kubernetes.io/name=prometheus` label, then starts a `kubectl port-forward` child owned by
+the provider fiber and verifies the endpoint with a real query before taking over. Failure is
+reported in Settings and leaves metrics-server in charge. Still different: no
+`monitoring.coreos.com` introspection, no GKE Managed Prometheus, no recording rules, and the
+forward requires `kubectl` on the machine.
 - The provider is a component: loading it installs the client; retiring it cancels
   in-flight queries. That is a clean demonstration of coeffect/provider identity.
 

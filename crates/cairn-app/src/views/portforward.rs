@@ -44,6 +44,7 @@ struct ForwardStatus {
 #[derive(Clone, Debug)]
 struct ForwardConfig {
     context: String,
+    kubeconfig: Option<String>,
     namespace: String,
     target: String,
     local_port: u16,
@@ -194,6 +195,7 @@ impl PortForwardView {
         }));
         let config = ForwardConfig {
             context: cluster.info().name.clone(),
+            kubeconfig: cluster.info().kubeconfig.clone(),
             namespace: namespace.clone(),
             target: target.clone(),
             local_port,
@@ -263,6 +265,9 @@ fn port_forward_component() -> Component {
             }
 
             let mut command = Command::new("kubectl");
+            if let Some(kubeconfig) = &spec.kubeconfig {
+                command.args(["--kubeconfig", kubeconfig]);
+            }
             command.args([
                 "--context",
                 &spec.context,

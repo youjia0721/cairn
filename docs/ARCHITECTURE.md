@@ -230,15 +230,26 @@ interface says "cannot be retracted", and it offers no fabricated rollback UI.
 
 Metrics are a provider, not a hard-coded source. `cairn.metrics/provider@1` is a coeffect
 published by an ordinary component; the built-in metrics-server poll writes it on every round,
-and `cairn.prometheus/metrics@1` takes over when an endpoint is configured. The external
-component injects `["cluster"]`, uses its own HTTP client with an optional bearer token, and
-registers its inverse through `ctx.effect`: the poll thread stops, joins, and releases its claim
-only if it is still the current one. That generation guard matters because reconciliation may
-apply a new fiber before the old one disposes. Metrics are an overlay on objects, so
-`replace_kind` carries the existing overlay into each fresh snapshot; otherwise a three-second
-sync would erase what the provider just wrote. With no provider answering, the overview shows a
-labelled empty state instead of a chart pretending to be data. The provider is configured, not
-discovered, and the demo endpoint offers no metrics at all.
+and `cairn.prometheus/metrics@1` takes over when an endpoint is configured or discovered. The
+external component injects `["cluster"]`, uses its own HTTP client with an optional bearer token,
+and registers its inverse through `ctx.effect`: discovery stops, the `kubectl port-forward` child
+is killed, the poll thread joins, and the claim is released only if it is still the current one.
+That generation guard matters because reconciliation may apply a new fiber before the old one
+disposes. Discovery is service-convention based — `prometheus-k8s`, `prometheus-operated`,
+`prometheus-server`, or the Prometheus label — and the endpoint is verified with a real query
+before the component claims it; until then metrics-server stays in charge. Metrics are an
+overlay on objects, so `replace_kind` carries the existing overlay into each fresh snapshot;
+otherwise a three-second sync would erase what the provider just wrote. With no provider
+answering, the overview shows a labelled empty state instead of a chart pretending to be data,
+and Settings keeps the discovery failure separate from the provider's own error because both can
+be true at once. The demo endpoint offers no Prometheus service, so automatic mode reports that
+and falls back rather than inventing a source.
+
+Kubeconfig discovery is also extensible without changing the cluster fiber: Settings persists a
+list of extra files, the process installs them into the reader before the window exists, and
+`candidates()` reads them ahead of `KUBECONFIG`. Each `KubeContext` records the file it came
+from, so a `kubectl`-backed transport can pass both `--kubeconfig` and `--context` — a context in
+a file outside the default path would otherwise be invisible to the port-forward child.
 
 Secrets are in `SYNC_KINDS` so the detail drawer can show a masked view and parse TLS PEM into
 subject, issuer, SANs, serial and validity locally. Values stay masked until the operator asks

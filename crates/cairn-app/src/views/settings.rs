@@ -2,9 +2,10 @@
 
 use cairn_core::Context as CoreContext;
 use cairn_ui::theme::{Mode, RADIUS, Theme, palette};
-use cairn_ui::widget::{TextBox, badge, button, divider, icon, section_title};
+use cairn_ui::widget::{TextBox, badge, button, divider, dot, icon, section_title};
 use gpui_kit::{
-    AnyElement, App, Entity, MouseButton, Render, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, Entity, MouseButton, PathPromptOptions, Render, WeakEntity, Window, div,
+    prelude::*, px,
 };
 use gpui_kit::assets::IconName;
 
@@ -19,9 +20,12 @@ pub struct SettingsView {
     /// page says "0 contexts detected" and looks like the machine has no
     /// kubeconfig at all.
     errors: Vec<String>,
-    /// Prometheus endpoint for the metrics provider, or empty for the built-in
-    /// metrics-server source.
+    /// Prometheus endpoint for the metrics provider, or empty for discovery
+    /// and then the built-in metrics-server source.
     metrics_url: Entity<TextBox>,
+    /// Extra kubeconfig files, mirrored from the preferences store.
+    files: Vec<String>,
+    file_input: Entity<TextBox>,
 }
 
 impl SettingsView {
@@ -31,6 +35,7 @@ impl SettingsView {
         cx: &mut gpui_kit::Context<Self>,
     ) -> SettingsView {
         let discovery = cairn_kube::kubeconfig::discover_report();
+        let file_input = cx.new(|cx| TextBox::new("path to a kubeconfig file", cx).monospace(true));
         let metrics_url = cx.new(|cx| {
             let mut input = TextBox::new("http://localhost:9090", cx).monospace(true);
             if let Some(url) = crate::prefs::prometheus_url() {
@@ -44,7 +49,21 @@ impl SettingsView {
             contexts: discovery.contexts,
             errors: discovery.errors,
             metrics_url,
+            files: crate::prefs::kubeconfig_files(),
+            file_input,
         }
+    }
+
+    /// Replace the file list and re-read discovery. The preference write is
+    /// what installs the files into the process-wide reader, so it happens
+    /// before the refresh.
+    fn set_files(&mut self, files: Vec<String>, cx: &mut gpui_kit::Context<Self>) {
+        crate::prefs::set_kubeconfig_files(files);
+        let discovery = cairn_kube::kubeconfig::discover_report();
+        self.files = crate::prefs::kubeconfig_files();
+        self.contexts = discovery.contexts;
+        self.errors = discovery.errors;
+        cx.notify();
     }
 }
 
@@ -417,7 +436,152 @@ impl Render for SettingsView {
                     .child("revertible effects · reactive coeffects · dynamic composition"),
             );
 
+        let weak_files = cx.entity().downgrade();
+        let files_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_title("Kubeconfig files"))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(
+                        "Files added here are read before KUBECONFIG and ~/.kube/config. \
+                         Their contexts appear below and in the session menu.",
+                    ),
+            )
+            .children(self.files.iter().map(|file| {
+                let weak = weak_files.clone();
+                let key = file.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .p(px(8.0))
+                    .rounded(px(RADIUS))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(icon(IconName::FileText, 12.0, p.text_muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cairn_ui::theme::FONT_MONO)
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .child(file.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(gpui_kit::SharedString::from(format!("remove-kubeconfig-{file}")))
+                            .flex()
+                            .items_center()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let key = key.clone();
+                                let _ = weak.update(cx, |this, cx| {
+                                    let files = this
+                                        .files
+                                        .iter()
+                                        .filter(|file| **file != key)
+                                        .cloned()
+                                        .collect();
+                                    this.set_files(files, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_faint)
+                                    .child("Remove"),
+                            ),
+                    )
+                    .into_any_element()
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_1().child(self.file_input.clone()))
+                    .child(button(
+                        "kubeconfig-browse",
+                        "Browse…",
+                        false,
+                        {
+                            let weak = weak_files.clone();
+                            move |_, _window, cx| {
+                                let receiver = cx.prompt_for_paths(PathPromptOptions {
+                                    files: true,
+                                    directories: false,
+                                    multiple: false,
+                                    prompt: Some("Select a kubeconfig".into()),
+                                });
+                                let weak = weak.clone();
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(paths))) = receiver.await {
+                                        if let Some(path) = paths.first() {
+                                            let path = path.display().to_string();
+                                            let _ = weak.update(cx, |this, cx| {
+                                                let mut files = this.files.clone();
+                                                if !files.contains(&path) {
+                                                    files.push(path);
+                                                }
+                                                this.set_files(files, cx);
+                                            });
+                                        }
+                                    }
+                                })
+                                .detach();
+                            }
+                        },
+                    ))
+                    .child(button(
+                        "kubeconfig-add",
+                        "Add",
+                        false,
+                        {
+                            let weak = weak_files.clone();
+                            move |_, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    let path = this.file_input.read(cx).text().trim().to_string();
+                                    if path.is_empty() {
+                                        return;
+                                    }
+                                    let mut files = this.files.clone();
+                                    if !files.contains(&path) {
+                                        files.push(path);
+                                    }
+                                    this.set_files(files, cx);
+                                    this.file_input.update(cx, |input, cx| {
+                                        input.set_text(String::new(), cx);
+                                    });
+                                });
+                            }
+                        },
+                    )),
+            );
+
         let weak_settings = cx.entity().downgrade();
+        let weak_auto = cx.entity().downgrade();
+        let auto = crate::prefs::prometheus_auto();
+        let provider = self
+            .workbench
+            .upgrade()
+            .and_then(|wb| wb.read(cx).cluster())
+            .map(|cluster| {
+                (
+                    cluster.metrics_provider(),
+                    cluster.metrics_discovery_error(),
+                )
+            });
         let metrics = div()
             .flex()
             .flex_col()
@@ -428,8 +592,68 @@ impl Render for SettingsView {
                     .text_size(px(11.0))
                     .text_color(p.text_muted)
                     .child(
-                        "Prometheus endpoint. Empty uses the built-in metrics-server source. \
-                         A reachable endpoint takes over the moment it is applied.",
+                        "Auto-discovery looks for prometheus-k8s, prometheus-operated or \
+                         prometheus-server and forwards the service locally with kubectl. \
+                         An explicit endpoint overrides it; without either, metrics-server \
+                         stays in charge.",
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .py(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().text_size(px(12.0)).child("Discover automatically"))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_faint)
+                                    .child("Requires kubectl on PATH and a live cluster"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("metrics-auto")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = weak_auto.update(cx, |this, cx| {
+                                    let next = !crate::prefs::prometheus_auto();
+                                    let text =
+                                        this.metrics_url.read(cx).text().trim().to_string();
+                                    let url = if text.is_empty() {
+                                        None
+                                    } else {
+                                        Some(text)
+                                    };
+                                    let weak = this.workbench.clone();
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.set_prometheus_settings(url, next, cx);
+                                    });
+                                    cx.notify();
+                                });
+                            })
+                            .child(dot(if auto { p.success } else { p.text_faint }, 6.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child(if auto { "On" } else { "Off" }),
+                            ),
                     ),
             )
             .child(
@@ -440,7 +664,7 @@ impl Render for SettingsView {
                     .child(div().flex_1().child(self.metrics_url.clone()))
                     .child(button(
                         "metrics-apply",
-                        "Apply",
+                        "Apply endpoint",
                         false,
                         move |_, _, cx| {
                             let _ = weak_settings.update(cx, |this, cx| {
@@ -448,13 +672,89 @@ impl Render for SettingsView {
                                 let url = if text.is_empty() { None } else { Some(text) };
                                 let weak = this.workbench.clone();
                                 let _ = weak.update(cx, |this, cx| {
-                                    this.set_prometheus_url(url, cx);
+                                    this.set_prometheus_settings(
+                                        url,
+                                        crate::prefs::prometheus_auto(),
+                                        cx,
+                                    );
                                 });
                                 cx.notify();
                             });
                         },
                     )),
             )
+            .when_some(provider.clone(), |el, (state, discovery_error)| {
+                let name = state
+                    .provider
+                    .as_ref()
+                    .map(|info| info.name.clone())
+                    .unwrap_or_else(|| "no provider".into());
+                let detail = state
+                    .provider
+                    .as_ref()
+                    .map(|info| {
+                        let endpoint = info.endpoint.clone().unwrap_or_default();
+                        if endpoint.is_empty() {
+                            info.detail.clone()
+                        } else {
+                            format!("{} · {}", endpoint, info.detail)
+                        }
+                    })
+                    .unwrap_or_default();
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .p(px(8.0))
+                        .rounded(px(RADIUS))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.border_soft)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(dot(
+                                    if state.available { p.success } else { p.warning },
+                                    6.0,
+                                ))
+                                .child(div().text_size(px(11.0)).child(name))
+                                .child(div().flex_1())
+                                .child(badge(
+                                    if state.available { "answering" } else { "no data" },
+                                    if state.available { p.success } else { p.warning },
+                                    None,
+                                )),
+                        )
+                        .when(!detail.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_family(cairn_ui::theme::FONT_MONO)
+                                    .text_color(p.text_faint)
+                                    .child(detail),
+                            )
+                        })
+                        .when_some(state.error.clone(), |el, error| {
+                            el.child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(p.danger)
+                                    .child(error),
+                            )
+                        })
+                        .when_some(discovery_error, |el, error| {
+                            el.child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(p.warning)
+                                    .child(format!("Auto-discovery: {error}")),
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .text_size(px(9.5))
@@ -501,6 +801,8 @@ impl Render for SettingsView {
                     .child(appearance)
                     .child(divider())
                     .child(cluster_section)
+                    .child(divider())
+                    .child(files_section)
                     .child(divider())
                     .child(metrics)
                     .child(divider())

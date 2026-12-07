@@ -151,6 +151,9 @@ A component may declare workbench panels in its manifest:
 - A panel is still declared by the manifest, still appears in the Extensions panel, and still
   starts and stops with `Entry::disabled`. The host has no branch for any particular extension
   name; `views::create` looks only at the renderer id.
+- An enabled panel can be pinned to the workbench hotbar from the Extensions page. The pin is a
+  window preference (`extension/panel`), not a fiber and not domain state: unpinning it does not
+  disable or unload anything, and the navigator entry remains under Extend.
 - **Declarative panels (recommended)**: replace `renderer` with `view`, pointing at a key whose
   schema is `cairn.view/panel.v1`. The host draws it with its own interpreter; a third party
   neither needs nor can supply GPUI code. `view` and `renderer` are mutually exclusive: one

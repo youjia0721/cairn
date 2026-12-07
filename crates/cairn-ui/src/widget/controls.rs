@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use gpui_kit::{App, ClipboardItem, IntoElement, MouseDownEvent, MouseButton, Rgba, SharedString, Window, div, prelude::*, px, svg};
 use gpui_kit::assets::{IconName, IconNamed};
 
-use crate::theme::{FONT_MONO, FONT_UI, RADIUS, palette};
+use crate::theme::{FONT_MONO, FONT_UI, RADIUS};
 
 /// A Lucide icon at a fixed size and colour.
 pub fn icon(name: IconName, size: f32, color: Rgba) -> impl IntoElement {

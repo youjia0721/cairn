@@ -14,7 +14,7 @@ use gpui_kit::{
     AnyElement, MouseButton, Render, SharedString, WeakEntity, Window, div, prelude::*, px,
 };
 
-use crate::app::Cairn;
+use crate::app::{Cairn, panel_icon};
 
 /// How this component reaches the process: a host-compiled factory, a native
 /// library, or a WASM module.
@@ -56,6 +56,7 @@ impl Render for ExtensionsView {
         let workspace = &state.workspace;
         let fibers = workspace.runtime.inspect();
         let report = &workspace.extensions.report;
+        let pinned = crate::prefs::pinned_panels();
 
         let rows: Vec<AnyElement> = workspace
             .extensions
@@ -141,6 +142,62 @@ impl Render for ExtensionsView {
                     );
                 }
 
+                let panel_actions: Vec<AnyElement> = manifest
+                    .panels
+                    .iter()
+                    .map(|panel| {
+                        let key = format!("{}/{}", manifest.name, panel.id);
+                        let is_pinned = pinned.contains(&key);
+                        let weak_pin = self.workbench.clone();
+                        let pin_key = key.clone();
+                        let panel_title = panel.title.clone();
+                        div()
+                            .id(SharedString::from(format!("panel-pin-{key}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = weak_pin.update(cx, |this, cx| {
+                                    this.set_panel_pinned(&pin_key, !is_pinned, cx);
+                                    this.toast(
+                                        format!(
+                                            "{} {}",
+                                            panel_title,
+                                            if is_pinned {
+                                                "removed from hotbar"
+                                            } else {
+                                                "pinned to hotbar"
+                                            }
+                                        ),
+                                        1,
+                                        cx,
+                                    );
+                                });
+                            })
+                            .child(icon(panel_icon(&panel.icon), 11.0, p.cyan))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child(panel.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(if is_pinned { p.success } else { p.text_faint })
+                                    .child(if is_pinned { "on hotbar" } else { "pin" }),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
                 div()
                     .flex()
                     .flex_col()
@@ -193,6 +250,16 @@ impl Render for ExtensionsView {
                         )
                     })
                     .child(div().flex().gap(px(5.0)).children(keys))
+                    .when(!panel_actions.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_wrap()
+                                .children(panel_actions),
+                        )
+                    })
                     .into_any_element()
             })
             .collect();

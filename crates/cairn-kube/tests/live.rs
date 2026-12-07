@@ -76,6 +76,7 @@ fn context_for(server: String) -> KubeContext {
         password: None,
         exec: None,
         auth_provider: None,
+        file: None,
         base_dir: PathBuf::from("."),
     }
 }

@@ -49,7 +49,11 @@ impl ClusterSource {
 
     pub fn from_context(ctx: &KubeContext) -> ClusterSource {
         ClusterSource::Kubeconfig {
-            path: ctx.name.clone(),
+            path: ctx
+                .file
+                .as_ref()
+                .map(|file| file.display().to_string())
+                .unwrap_or_default(),
             context: ctx.name.clone(),
             server: ctx.server.clone(),
             namespace: ctx.namespace.clone(),
@@ -187,6 +191,10 @@ pub fn cluster_component() -> Component {
                         provider: "kubeconfig".into(),
                         user: found.user.clone(),
                         namespace: namespace.clone(),
+                        kubeconfig: found
+                            .file
+                            .as_ref()
+                            .map(|path| path.display().to_string()),
                     };
                     live::spawn(info, found)
                 }

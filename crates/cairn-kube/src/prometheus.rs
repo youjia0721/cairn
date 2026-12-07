@@ -13,10 +13,15 @@
 //! says so in its `detail` line rather than presenting it as node-exporter data.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::io::Read;
+use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::client::KubeClient;
 use crate::metrics::MetricSample;
 use crate::store::Store;
 
@@ -59,6 +64,35 @@ impl PrometheusClient {
         &self.base
     }
 
+    /// The two things an operator needs before trusting a discovered endpoint:
+    /// it speaks the Prometheus HTTP API, and it answers a query. A port-forward
+    /// can come up before the process behind it is ready, so this is retried by
+    /// the caller rather than assumed.
+    pub fn probe(&self) -> Result<(), String> {
+        let url = format!("{}/api/v1/query?query=1", self.base);
+        let mut request = self.agent.get(&url);
+        if let Some(token) = &self.token {
+            request = request.set("Authorization", &format!("Bearer {token}"));
+        }
+        let response = request
+            .call()
+            .map_err(|error| format!("Prometheus is not reachable: {error}"))?;
+        let text = response
+            .into_string()
+            .map_err(|error| format!("Prometheus answered unreadably: {error}"))?;
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("Prometheus did not answer with JSON: {error}"))?;
+        if body.get("status").and_then(|status| status.as_str()) == Some("success") {
+            Ok(())
+        } else {
+            let message = body
+                .get("error")
+                .and_then(|error| error.as_str())
+                .unwrap_or("query rejected");
+            Err(format!("Prometheus rejected a probe query: {message}"))
+        }
+    }
+
     /// One round: both queries, merged by `(namespace, pod)`.
     pub fn pod_samples(&self) -> Result<Vec<MetricSample>, String> {
         let cpu = self.query(CPU_QUERY)?;
@@ -92,6 +126,256 @@ pub struct VectorPoint {
     pub namespace: String,
     pub pod: String,
     pub value: f64,
+}
+
+/// One Prometheus service the cluster exposes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscoveredPrometheus {
+    pub namespace: String,
+    pub name: String,
+    /// Service port to forward. It is the port an operator would use with
+    /// `kubectl port-forward`, not the container port.
+    pub port: u16,
+    /// Why this service was picked, so the UI can say it rather than imply
+    /// something was auto-detected without evidence.
+    pub evidence: String,
+}
+
+/// Scores a service list. Kept separate from the client so it is testable
+/// without a cluster: discovery is a naming convention, not a protocol.
+pub fn pick_service(services: &[Value]) -> Option<DiscoveredPrometheus> {
+    let mut best: Option<(u16, DiscoveredPrometheus)> = None;
+    for item in services {
+        let metadata = item.get("metadata");
+        let name = metadata
+            .and_then(|m| m.get("name"))
+            .and_then(|n| n.as_str())
+            .unwrap_or("");
+        let namespace = metadata
+            .and_then(|m| m.get("namespace"))
+            .and_then(|n| n.as_str())
+            .unwrap_or("");
+        if name.is_empty() || namespace.is_empty() {
+            continue;
+        }
+        let labels = metadata.and_then(|m| m.get("labels"));
+        let label = |key: &str| {
+            labels
+                .and_then(|labels| labels.get(key))
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+        };
+
+        let mut score = 0u16;
+        let mut evidence = String::new();
+        for (candidate, weight) in [
+            ("prometheus-k8s", 100u16),
+            ("prometheus-operated", 90),
+            ("prometheus-server", 80),
+            ("prometheus", 70),
+        ] {
+            if name == candidate {
+                score += weight;
+                evidence = format!("service name `{candidate}`");
+                break;
+            }
+        }
+        if label("app.kubernetes.io/name") == "prometheus" {
+            score += 40;
+            if evidence.is_empty() {
+                evidence = "label app.kubernetes.io/name=prometheus".into();
+            }
+        }
+        if label("app") == "prometheus" && score < 30 {
+            score += 30;
+            if evidence.is_empty() {
+                evidence = "label app=prometheus".into();
+            }
+        }
+        if label("app.kubernetes.io/component") == "prometheus" && score < 20 {
+            score += 20;
+            if evidence.is_empty() {
+                evidence = "label app.kubernetes.io/component=prometheus".into();
+            }
+        }
+        if score == 0 {
+            continue;
+        }
+
+        let ports = item
+            .get("spec")
+            .and_then(|spec| spec.get("ports"))
+            .and_then(|ports| ports.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let Some(port) = pick_port(ports) else {
+            continue;
+        };
+        let candidate = DiscoveredPrometheus {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+            port,
+            evidence,
+        };
+        match &best {
+            Some((best_score, _)) if *best_score >= score => {}
+            _ => best = Some((score, candidate)),
+        }
+    }
+    best.map(|(_, service)| service)
+}
+
+fn pick_port(ports: &[Value]) -> Option<u16> {
+    let mut fallback: Option<u16> = None;
+    for port in ports {
+        let Some(number) = port
+            .get("port")
+            .and_then(|value| value.as_u64())
+            .and_then(|value| u16::try_from(value).ok())
+        else {
+            continue;
+        };
+        let name = port.get("name").and_then(|name| name.as_str()).unwrap_or("");
+        if matches!(name, "web" | "http" | "http-web" | "web-http") {
+            return Some(number);
+        }
+        if number == 9090 {
+            return Some(number);
+        }
+        fallback.get_or_insert(number);
+    }
+    fallback
+}
+
+/// Read every Service once and pick the best Prometheus candidate.
+pub fn discover(client: &KubeClient) -> Result<DiscoveredPrometheus, String> {
+    let services = client
+        .list("/api/v1/services")
+        .map_err(|error| format!("cannot list services: {error}"))?;
+    pick_service(&services).ok_or_else(|| {
+        "no Prometheus service found (looked for prometheus-k8s, prometheus-operated, \
+         prometheus-server, and app.kubernetes.io/name=prometheus)"
+            .to_string()
+    })
+}
+
+/// A `kubectl port-forward` child that makes a ClusterIP Prometheus reachable
+/// from this machine. It owns exactly one process; `Drop` is the inverse.
+pub struct LocalForward {
+    child: Child,
+    stderr: Arc<Mutex<String>>,
+    pub local_port: u16,
+}
+
+impl LocalForward {
+    pub fn start(
+        kubeconfig: Option<&str>,
+        context: &str,
+        namespace: &str,
+        service: &str,
+        remote_port: u16,
+    ) -> Result<LocalForward, String> {
+        let local_port = free_local_port()?;
+        let mut command = Command::new("kubectl");
+        if let Some(kubeconfig) = kubeconfig {
+            command.args(["--kubeconfig", kubeconfig]);
+        }
+        command.args([
+            "--context",
+            context,
+            "-n",
+            namespace,
+            "port-forward",
+            &format!("svc/{service}"),
+            &format!("{local_port}:{remote_port}"),
+            "--address",
+            "127.0.0.1",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                format!("cannot run kubectl: {error} (is it installed and on PATH?)")
+            })?;
+        let stderr = Arc::new(Mutex::new(String::new()));
+        if let Some(mut pipe) = child.stderr.take() {
+            let sink = stderr.clone();
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                if let Ok(mut sink) = sink.lock() {
+                    *sink = text;
+                }
+            });
+        }
+        Ok(LocalForward {
+            child,
+            stderr,
+            local_port,
+        })
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.local_port)
+    }
+
+    /// A forward is usable only when the process is alive and the API answers.
+    /// Retry until both hold, or return the process' own error.
+    pub fn wait_ready(&mut self, client: &PrometheusClient, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut last = String::from("forward did not answer");
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                let text = self
+                    .stderr
+                    .lock()
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default();
+                return Err(if text.is_empty() {
+                    format!("kubectl port-forward exited with {status}")
+                } else {
+                    format!("kubectl port-forward exited with {status}: {text}")
+                });
+            }
+            match client.probe() {
+                Ok(()) => return Ok(()),
+                Err(error) => last = error,
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        Err(last)
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for LocalForward {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_local_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|error| format!("cannot reserve a local port: {error}"))?;
+    let port = listener
+        .local_addr()
+        .map(|address| address.port())
+        .map_err(|error| format!("cannot read the reserved port: {error}"))?;
+    drop(listener);
+    Ok(port)
 }
 
 /// `{"status":"success","data":{"resultType":"vector","result":[…]}}`
@@ -245,6 +529,52 @@ mod tests {
     fn an_error_response_is_an_error_not_an_empty_result() {
         let body = json!({"status": "error", "error": "parse error"});
         assert!(parse_vector(&body).is_err());
+    }
+
+    #[test]
+    fn discovery_prefers_the_operator_service_and_its_web_port() {
+        let services = vec![
+            json!({
+                "metadata": {"name": "kubernetes", "namespace": "default", "labels": {}},
+                "spec": {"ports": [{"port": 443, "name": "https"}]}
+            }),
+            json!({
+                "metadata": {"name": "prometheus-k8s", "namespace": "monitoring",
+                             "labels": {"app.kubernetes.io/name": "prometheus"}},
+                "spec": {"ports": [{"port": 9090, "name": "web"}]}
+            }),
+            json!({
+                "metadata": {"name": "prometheus-operated", "namespace": "monitoring",
+                             "labels": {}},
+                "spec": {"ports": [{"port": 9090, "name": "web"}]}
+            }),
+        ];
+        let found = pick_service(&services).expect("a candidate");
+        assert_eq!(found.name, "prometheus-k8s");
+        assert_eq!(found.port, 9090);
+        assert_eq!(found.evidence, "service name `prometheus-k8s`");
+    }
+
+    #[test]
+    fn a_label_only_service_is_still_discovered() {
+        let services = vec![json!({
+            "metadata": {"name": "metrics-proxy", "namespace": "obs",
+                         "labels": {"app.kubernetes.io/name": "prometheus"}},
+            "spec": {"ports": [{"port": 8080}]}
+        })];
+        let found = pick_service(&services).expect("a candidate");
+        assert_eq!(found.namespace, "obs");
+        assert_eq!(found.port, 8080);
+        assert!(found.evidence.contains("app.kubernetes.io/name"));
+    }
+
+    #[test]
+    fn an_unrelated_service_list_yields_none() {
+        let services = vec![json!({
+            "metadata": {"name": "metrics-server", "namespace": "kube-system", "labels": {}},
+            "spec": {"ports": [{"port": 443}]}
+        })];
+        assert!(pick_service(&services).is_none());
     }
 
     #[test]

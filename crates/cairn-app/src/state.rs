@@ -296,7 +296,12 @@ impl Workspace {
         // the host's component is the one that actually loads.
         let extensions =
             ExtensionSet::load_default_with(&factories, cairn_ai::builtin_specs());
-        let entries = configured_entries(&source, &extensions, crate::prefs::prometheus_url());
+        let entries = configured_entries(
+            &source,
+            &extensions,
+            crate::prefs::prometheus_url(),
+            crate::prefs::prometheus_auto(),
+        );
         let mut loader = Loader::new(ctx.clone());
         loader.render(&entries);
 
@@ -477,19 +482,41 @@ impl Workspace {
     }
 }
 
-pub fn base_entries(source: &ClusterSource, prometheus_url: Option<String>) -> Vec<Entry> {
+pub fn base_entries(
+    source: &ClusterSource,
+    prometheus_url: Option<String>,
+    prometheus_auto: bool,
+) -> Vec<Entry> {
     let url = prometheus_url.unwrap_or_default();
+    // A context from a file: `kubectl port-forward` needs both halves. Auto
+    // discovery is meaningless for the simulator, and a URL still wins.
+    let (context, kubeconfig) = match source {
+        ClusterSource::Kubeconfig { context, path, .. } => (
+            context.clone(),
+            if path.trim().is_empty() {
+                None
+            } else {
+                Some(path.clone())
+            },
+        ),
+        _ => (String::new(), None),
+    };
+    let live = matches!(source, ClusterSource::Kubeconfig { .. });
+    let explicit = !url.trim().is_empty();
     let mut prometheus = Entry::new(
         "prometheus",
         prometheus_component(),
         ConfigValue::new(PrometheusConfig {
             url: url.clone(),
+            auto: prometheus_auto,
             token: std::env::var("CAIRN_PROMETHEUS_TOKEN").ok(),
+            context,
+            kubeconfig,
         }),
     );
-    // An empty endpoint means "no external provider": the component exists in
-    // the configuration (so the inspector can show it) but is not loaded.
-    prometheus.disabled = url.trim().is_empty();
+    // The component stays in the configuration (so the inspector can show it)
+    // but is only loaded when it has something to do.
+    prometheus.disabled = !explicit && !(prometheus_auto && live);
     vec![
         Entry::new(
             "cluster",
@@ -505,14 +532,49 @@ pub fn base_entries(source: &ClusterSource, prometheus_url: Option<String>) -> V
 
 #[derive(Clone, Debug)]
 pub struct PrometheusConfig {
+    /// Explicit endpoint. When non-empty it wins over discovery.
     pub url: String,
+    /// Look for a Prometheus service and forward it with `kubectl`.
+    pub auto: bool,
     pub token: Option<String>,
+    /// Context and file for the `kubectl` child. Empty context means the
+    /// source was not a kubeconfig and discovery cannot run.
+    pub context: String,
+    pub kubeconfig: Option<String>,
 }
 
 static PROMETHEUS: OnceLock<Component> = OnceLock::new();
 
+/// Sleep in small steps so a disposed component does not wait out a retry
+/// interval. Returns true when it is time to stop.
+fn wait_or_stop(stop: &AtomicBool, duration: Duration) -> bool {
+    let deadline = std::time::Instant::now() + duration;
+    while std::time::Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+fn report_metrics_error(handle: &cairn_kube::ClusterHandle, last: &mut Option<String>, error: String) {
+    handle.set_metrics_available(false);
+    handle.set_metrics_error(Some(error.clone()));
+    if last.as_deref() != Some(error.as_str()) {
+        crate::startup::note(format!("metrics provider: {error}"));
+        *last = Some(error);
+    }
+}
+
 /// The first external metrics provider: an ordinary component that injects the
 /// cluster and publishes the same numbers the built-in source does.
+///
+/// With an explicit URL it polls that endpoint. Without one, it discovers a
+/// Prometheus service and owns a `kubectl port-forward` child for the lifetime
+/// of the fiber; the child is killed when the fiber is disposed, not leaked.
+/// Discovery failure leaves metrics-server in charge and reports why — it never
+/// claims a provider that is not answering.
 fn prometheus_component() -> Component {
     PROMETHEUS
         .get_or_init(|| {
@@ -522,95 +584,59 @@ fn prometheus_component() -> Component {
                     let Some(cfg) = config.with::<PrometheusConfig, _>(Clone::clone) else {
                         return Err("prometheus: invalid component configuration".into());
                     };
-                    if cfg.url.trim().is_empty() {
-                        return Err("prometheus: no endpoint configured".into());
+                    let explicit = !cfg.url.trim().is_empty();
+                    let auto = cfg.auto && !cfg.context.is_empty();
+                    if !explicit && !auto {
+                        return Err("prometheus: no endpoint configured and discovery is off".into());
                     }
-                    let client = cairn_kube::prometheus::PrometheusClient::new(
-                        &cfg.url,
-                        cfg.token.clone(),
-                    )?;
                     let cluster = ctx
                         .resolve::<cairn_kube::ClusterHandle>("cluster")
                         .map_err(|error| error.to_string())?;
-                    let info = cairn_kube::metrics::ProviderInfo {
-                        name: "Prometheus".into(),
-                        endpoint: Some(client.endpoint().to_string()),
-                        detail: "pod usage · nodes summed from pods".into(),
-                    };
-                    // The component becomes the source: the cluster stops its own
-                    // metrics-server poll so the two cannot overwrite each other.
-                    let generation = cluster.claim_external_metrics();
-                    cluster.set_metrics_provider(info.clone());
-                    let _ = ctx.set(
-                        cairn_kube::metrics::PROVIDER_KEY,
-                        cairn_kube::metrics::ProviderBinding {
-                            name: info.name.clone(),
-                            endpoint: info.endpoint.clone(),
-                        },
-                    );
 
                     let stop = Arc::new(AtomicBool::new(false));
                     let thread_stop = stop.clone();
                     let handle = cluster.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name("cairn-prometheus".into())
-                        .spawn(move || {
-                            let mut last_error: Option<String> = None;
-                            // The first round can land before the cluster's first
-                            // snapshot, when the store has no objects to match.
-                            // Retry quickly until at least one sample applies,
-                            // then settle into the normal interval.
-                            let mut interval = Duration::from_secs(2);
-                            loop {
-                                match client.pod_samples() {
-                                    Ok(pods) => {
-                                        let nodes = cairn_kube::prometheus::node_samples(
-                                            &handle.store(),
-                                            &pods,
-                                        );
-                                        let mut samples = pods;
-                                        samples.extend(nodes);
-                                        let applied = handle.store().apply_metrics(&samples);
-                                        handle.set_metrics_available(applied > 0);
-                                        handle.set_metrics_error(None);
-                                        if last_error.take().is_some() {
-                                            crate::startup::note(
-                                                "metrics provider: prometheus recovered",
-                                            );
-                                        }
-                                        interval = if applied > 0 {
-                                            Duration::from_secs(15)
-                                        } else {
-                                            Duration::from_secs(1)
-                                        };
-                                    }
-                                    Err(error) => {
-                                        handle.set_metrics_available(false);
-                                        handle.set_metrics_error(Some(error.clone()));
-                                        if last_error.as_deref() != Some(error.as_str()) {
-                                            crate::startup::note(format!(
-                                                "metrics provider: {error}"
-                                            ));
-                                            last_error = Some(error);
-                                        }
-                                        interval = Duration::from_secs(15);
-                                    }
-                                }
-                                handle.record_usage_sample();
-                                let steps =
-                                    (interval.as_millis() / 150).max(1) as u32;
-                                for _ in 0..steps {
-                                    if thread_stop.load(Ordering::Relaxed) {
-                                        return;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(150));
-                                }
-                            }
-                        });
+                    let spawned = if explicit {
+                        let handle = (*cluster).clone();
+                        let client = cairn_kube::prometheus::PrometheusClient::new(
+                            &cfg.url,
+                            cfg.token.clone(),
+                        )?;
+                        let info = cairn_kube::metrics::ProviderInfo {
+                            name: "Prometheus".into(),
+                            endpoint: Some(client.endpoint().to_string()),
+                            detail: "pod usage · nodes summed from pods".into(),
+                        };
+                        let generation = cluster.claim_external_metrics();
+                        cluster.set_metrics_provider(info.clone());
+                        let _ = ctx.set(
+                            cairn_kube::metrics::PROVIDER_KEY,
+                            cairn_kube::metrics::ProviderBinding {
+                                name: info.name.clone(),
+                                endpoint: info.endpoint.clone(),
+                            },
+                        );
+                        std::thread::Builder::new()
+                            .name("cairn-prometheus".into())
+                            .spawn(move || {
+                                run_poller(handle, client, thread_stop, generation, true);
+                            })
+                    } else {
+                        // Discovery publishes no binding until it has an
+                        // endpoint; `ClusterHandle::metrics_provider` is the
+                        // authoritative state either way.
+                        let handle = (*cluster).clone();
+                        let config = cfg.clone();
+                        std::thread::Builder::new()
+                            .name("cairn-prometheus-discover".into())
+                            .spawn(move || {
+                                run_discovery(handle, config, thread_stop);
+                            })
+                    };
                     let thread = match spawned {
                         Ok(thread) => thread,
                         Err(error) => {
-                            cluster.release_external_metrics(generation);
+                            cluster.release_external_metrics(u64::MAX);
                             return Err(format!("prometheus: cannot start the poll thread: {error}").into());
                         }
                     };
@@ -620,7 +646,9 @@ fn prometheus_component() -> Component {
                         scope.on_dispose(move || {
                             stop.store(true, Ordering::Relaxed);
                             let _ = thread.join();
-                            cleanup_cluster.release_external_metrics(generation);
+                            // A claim is released inside the thread; this is a
+                            // second, idempotent release for the explicit path.
+                            cleanup_cluster.release_external_metrics(u64::MAX);
                         });
                     });
                     Ok(())
@@ -630,18 +658,215 @@ fn prometheus_component() -> Component {
         .clone()
 }
 
+/// Poll a fixed endpoint. Shared with the discovered path once it is ready.
+fn run_poller(
+    handle: cairn_kube::ClusterHandle,
+    client: cairn_kube::prometheus::PrometheusClient,
+    stop: Arc<AtomicBool>,
+    generation: u64,
+    claims: bool,
+) {
+    let mut last_error: Option<String> = None;
+    let mut interval = Duration::from_secs(2);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match client.pod_samples() {
+            Ok(pods) => {
+                let nodes = cairn_kube::prometheus::node_samples(&handle.store(), &pods);
+                let mut samples = pods;
+                samples.extend(nodes);
+                let applied = handle.store().apply_metrics(&samples);
+                handle.set_metrics_available(applied > 0);
+                handle.set_metrics_error(None);
+                last_error = None;
+                interval = if applied > 0 {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(1)
+                };
+            }
+            Err(error) => {
+                report_metrics_error(&handle, &mut last_error, error);
+                interval = Duration::from_secs(15);
+            }
+        }
+        handle.record_usage_sample();
+        if wait_or_stop(&stop, interval) {
+            break;
+        }
+    }
+    if claims {
+        handle.release_external_metrics(generation);
+    }
+}
+
+/// Discover, forward, verify, then poll. If the forward dies or the endpoint
+/// stops answering, release the claim so metrics-server takes over again and
+/// start over after a pause.
+fn run_discovery(
+    handle: cairn_kube::ClusterHandle,
+    config: PrometheusConfig,
+    stop: Arc<AtomicBool>,
+) {
+    let mut last_error: Option<String> = None;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(client) = handle.client() else {
+            // The component is applied as soon as the cluster fiber publishes
+            // its handle, which is before the connection attempt finishes.
+            // Absence here is "not yet", not a provider failure.
+            if wait_or_stop(&stop, Duration::from_secs(2)) {
+                return;
+            }
+            continue;
+        };
+        let found = match cairn_kube::prometheus::discover(&client) {
+            Ok(found) => found,
+            Err(error) => {
+                handle.set_metrics_discovery(Some(error.clone()));
+                report_metrics_error(&handle, &mut last_error, error);
+                if wait_or_stop(&stop, Duration::from_secs(20)) {
+                    return;
+                }
+                continue;
+            }
+        };
+        let mut forward = match cairn_kube::prometheus::LocalForward::start(
+            config.kubeconfig.as_deref(),
+            &config.context,
+            &found.namespace,
+            &found.name,
+            found.port,
+        ) {
+            Ok(forward) => forward,
+            Err(error) => {
+                handle.set_metrics_discovery(Some(error.clone()));
+                report_metrics_error(&handle, &mut last_error, error);
+                if wait_or_stop(&stop, Duration::from_secs(20)) {
+                    return;
+                }
+                continue;
+            }
+        };
+        let prometheus = match cairn_kube::prometheus::PrometheusClient::new(
+            &forward.url(),
+            config.token.clone(),
+        ) {
+            Ok(client) => client,
+            Err(error) => {
+                handle.set_metrics_discovery(Some(error.clone()));
+                report_metrics_error(&handle, &mut last_error, error);
+                if wait_or_stop(&stop, Duration::from_secs(20)) {
+                    return;
+                }
+                continue;
+            }
+        };
+        if let Err(error) = forward.wait_ready(&prometheus, Duration::from_secs(12)) {
+            handle.set_metrics_discovery(Some(error.clone()));
+            report_metrics_error(&handle, &mut last_error, error);
+            if wait_or_stop(&stop, Duration::from_secs(20)) {
+                return;
+            }
+            continue;
+        }
+
+        let endpoint = format!("{}/{}", found.namespace, found.name);
+        let info = cairn_kube::metrics::ProviderInfo {
+            name: "Prometheus (discovered)".into(),
+            endpoint: Some(endpoint.clone()),
+            detail: format!(
+                "{} · forwarded to 127.0.0.1:{}",
+                found.evidence, forward.local_port
+            ),
+        };
+        let generation = handle.claim_external_metrics();
+        handle.set_metrics_provider(info);
+        handle.set_metrics_available(true);
+        handle.set_metrics_error(None);
+        handle.set_metrics_discovery(None);
+        last_error = None;
+        crate::startup::note(format!(
+            "metrics provider: discovered Prometheus at {endpoint} ({})",
+            found.evidence
+        ));
+        let mut interval = Duration::from_secs(2);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                handle.release_external_metrics(generation);
+                return;
+            }
+            if !forward.is_alive() {
+                let error = "discovered Prometheus port-forward exited".to_string();
+                handle.set_metrics_discovery(Some(error.clone()));
+                report_metrics_error(&handle, &mut last_error, error);
+                break;
+            }
+            match prometheus.pod_samples() {
+                Ok(pods) => {
+                    let nodes = cairn_kube::prometheus::node_samples(&handle.store(), &pods);
+                    let mut samples = pods;
+                    samples.extend(nodes);
+                    let applied = handle.store().apply_metrics(&samples);
+                    handle.set_metrics_available(applied > 0);
+                    handle.set_metrics_error(None);
+                    last_error = None;
+                    interval = if applied > 0 {
+                        Duration::from_secs(15)
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                }
+                Err(error) => {
+                    report_metrics_error(&handle, &mut last_error, error);
+                    interval = Duration::from_secs(15);
+                }
+            }
+            handle.record_usage_sample();
+            if wait_or_stop(&stop, interval) {
+                handle.release_external_metrics(generation);
+                return;
+            }
+        }
+        handle.release_external_metrics(generation);
+        if wait_or_stop(&stop, Duration::from_secs(5)) {
+            return;
+        }
+    }
+}
+
 impl Workspace {
     /// Reconfigure the Prometheus provider in place. Only its entry changes, so
     /// the cluster and every extension keep their identity.
-    pub fn set_prometheus_url(&mut self, url: Option<String>) {
+    pub fn set_prometheus_settings(&mut self, url: Option<String>, auto: bool) {
         crate::prefs::set_prometheus_url(url.clone());
+        crate::prefs::set_prometheus_auto(auto);
         let url = url.unwrap_or_default();
+        let live = matches!(self.cluster_source, ClusterSource::Kubeconfig { .. });
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == "prometheus") {
+            let (context, kubeconfig) = match &self.cluster_source {
+                ClusterSource::Kubeconfig { context, path, .. } => (
+                    context.clone(),
+                    if path.trim().is_empty() {
+                        None
+                    } else {
+                        Some(path.clone())
+                    },
+                ),
+                _ => (String::new(), None),
+            };
             entry.config = ConfigValue::new(PrometheusConfig {
                 url: url.clone(),
+                auto,
                 token: std::env::var("CAIRN_PROMETHEUS_TOKEN").ok(),
+                context,
+                kubeconfig,
             });
-            entry.disabled = url.trim().is_empty();
+            entry.disabled = url.trim().is_empty() && !(auto && live);
             self.loader.render(&self.entries);
             self.runtime.refresh_all();
         }
@@ -690,8 +915,9 @@ pub fn configured_entries(
     source: &ClusterSource,
     extensions: &ExtensionSet,
     prometheus_url: Option<String>,
+    prometheus_auto: bool,
 ) -> Vec<Entry> {
-    let mut entries = base_entries(source, prometheus_url);
+    let mut entries = base_entries(source, prometheus_url, prometheus_auto);
     entries.push(Entry::new("host", host_snapshot_component(), ()));
     entries.extend(extensions.entries());
     entries

@@ -112,10 +112,11 @@ Key 不在这个文件里。
 
 - 像 `kubectl` 一样读取 kubeconfig：客户端证书、Bearer token、basic auth、`auth-provider`，
   以及 `exec` 插件（`aws eks get-token`、`gke-gcloud-auth-plugin`、`kubelogin`、`oidc-login`），
-  token 过期会自动刷新。
+  token 过期会自动刷新。设置里可以额外指定 kubeconfig 文件，它们先于 `KUBECONFIG`
+  与 `~/.kube/config` 读取。
 - API discovery：CRD 与内置类型一起出现在 Catalog 里，可以列出、可以同步。
 - 多集群热栏：每个会话是一个根上下文，有自己的 fiber、标签页、抽屉与 AI 会话。
-  一键切换，不重连。
+  一键切换，不重连。扩展面板可以固定到同一栏，从任何分区直接打开。
 - 一键 **DEMO / LIVE**。顶栏徽标始终标明当前是哪一个，Cairn 不会把模拟数据当作真实数据展示。
 
 **浏览与操作**
@@ -127,8 +128,9 @@ Key 不在这个文件里。
   last-applied 配置会单独展示。
 - Pod 的每个容器一张卡片：状态、重启、镜像、端口、挂载、探针、requests/limits、
   实时 CPU/内存与 sparkline。
-- 用量数据默认来自 `metrics.k8s.io`，也可以在设置里填 Prometheus 端点；没有人应答时
-  卡片会如实说明，而不是画一条让人安心的空曲线。
+- 用量数据默认来自 `metrics.k8s.io`，也可以来自 Prometheus：设置里填端点，或自动发现
+  `prometheus-k8s` / `prometheus-operated` / `prometheus-server` 服务并用 `kubectl`
+  在本地转发。没有人应答时卡片会如实说明，而不是画一条让人安心的空曲线。
 - 常用类型有专门视图：Job/CronJob、Service、Ingress、RBAC、ConfigMap、Secret（默认掩码，
   可在本地解码；TLS PEM 会解析出 subject、issuer、SAN、序列号与有效期，并标出过期证书）、
   PVC/PV、HPA、Node。
@@ -244,9 +246,11 @@ Cairn 宁愿说「未实现」，也不伪造结果：
   在 `pods/exec` 上具备 `create` 权限（除 `get` 之外）。
 - **轮询而不是 watch。** 每种资源每 3 秒一次 list，失败时退避。语义确定、不会静默失效，
   但在超大集群上不是延迟最低的方案。
-- **Prometheus 需要手动配置，不会自动发现。** Cairn 查询你填写的 Prometheus HTTP query API，
-  不会自动发现 Prometheus Operator 或 GKE Managed Prometheus，也不读取 recording rules。
-  未填端点时使用内置 metrics-server；两者都无应答时概览页会说明。
+- **Prometheus 的自动发现基于 Service 约定。** Cairn 列出 Service，识别 Operator 与常见
+  chart 的命名和标签；它不读取 `monitoring.coreos.com` 资源，不发现 GKE Managed Prometheus，
+  也不使用 recording rules。发现到的服务通过 `kubectl port-forward` 子进程访问，因此自动模式
+  需要 PATH 上的 `kubectl` 以及 `services/portforward` 的 `create` 权限；缺少任一项时设置页
+  会说明原因，metrics-server 继续负责指标。
 - **传输层是委托的。** 端口转发与 Helm 写操作调用本机 `kubectl` / `helm`；
   Cairn 自己既不实现 SPDY 多路复用，也不实现 Helm 的 chart 渲染。两者在 DEMO 上直接禁用，
   而不是模拟。
@@ -264,7 +268,7 @@ Cairn 宁愿说「未实现」，也不伪造结果：
 cargo test --workspace
 ```
 
-工作区共 183 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
+工作区共 188 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
 reconciliation 不动点、hot swap 回滚）、Kubernetes 客户端对本地 HTTP 服务器的行为
 （list 解析、CRD discovery、指标折算、凭据与 401 路径）、组件边界（key 命名、schema 校验、
 能力拒绝、原生与 WASM 加载器、信任策略）、AI sidecar 协议，以及 UI 的纯函数。

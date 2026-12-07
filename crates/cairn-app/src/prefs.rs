@@ -13,13 +13,34 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-#[derive(Default)]
 struct Prefs {
     /// Hidden column titles, keyed by resource kind.
     hidden: BTreeMap<String, BTreeSet<String>>,
-    /// Prometheus endpoint for the metrics provider; empty means the built-in
-    /// metrics-server source stays in charge.
+    /// Prometheus endpoint for the metrics provider; empty means discovery or
+    /// the built-in metrics-server source, depending on `prometheus_auto`.
     prometheus_url: Option<String>,
+    /// Look for a Prometheus service in the cluster when no URL is configured.
+    prometheus_auto: bool,
+    /// Extra kubeconfig files the operator named in Settings, in discovery
+    /// order. Paths are kept verbatim so a relative path means the same thing
+    /// it did when it was added.
+    kubeconfig_files: Vec<String>,
+    /// Extension panels pinned to the hotbar, keyed `extension/panel`.
+    pinned: BTreeSet<String>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            hidden: BTreeMap::new(),
+            prometheus_url: None,
+            // Automatic discovery is the useful default: without a configured
+            // URL, a cluster running the Prometheus Operator should just work.
+            prometheus_auto: true,
+            kubeconfig_files: Vec::new(),
+            pinned: BTreeSet::new(),
+        }
+    }
 }
 
 static PREFS: OnceLock<Mutex<Prefs>> = OnceLock::new();
@@ -62,6 +83,34 @@ fn decode(text: &str) -> Prefs {
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_string);
+    prefs.prometheus_auto = value
+        .get("prometheus_auto")
+        .and_then(|auto| auto.as_bool())
+        .unwrap_or(true);
+    prefs.kubeconfig_files = value
+        .get("kubeconfig_files")
+        .and_then(|files| files.as_array())
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|file| file.as_str())
+                .map(str::trim)
+                .filter(|file| !file.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    prefs.pinned = value
+        .get("pinned")
+        .and_then(|pinned| pinned.as_array())
+        .map(|pinned| {
+            pinned
+                .iter()
+                .filter_map(|panel| panel.as_str())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     if let Some(columns) = value.get("columns").and_then(|c| c.as_object()) {
         for (kind, titles) in columns {
             let set: BTreeSet<String> = titles
@@ -108,6 +157,34 @@ fn encode(prefs: &Prefs) -> String {
             serde_json::Value::String(url.clone()),
         );
     }
+    document.insert(
+        "prometheus_auto".into(),
+        serde_json::Value::Bool(prefs.prometheus_auto),
+    );
+    if !prefs.kubeconfig_files.is_empty() {
+        document.insert(
+            "kubeconfig_files".into(),
+            serde_json::Value::Array(
+                prefs
+                    .kubeconfig_files
+                    .iter()
+                    .map(|file| serde_json::Value::String(file.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if !prefs.pinned.is_empty() {
+        document.insert(
+            "pinned".into(),
+            serde_json::Value::Array(
+                prefs
+                    .pinned
+                    .iter()
+                    .map(|panel| serde_json::Value::String(panel.clone()))
+                    .collect(),
+            ),
+        );
+    }
     serde_json::Value::Object(document).to_string()
 }
 
@@ -146,6 +223,75 @@ pub fn set_prometheus_url(url: Option<String>) {
     prefs.prometheus_url = url
         .map(|url| url.trim().to_string())
         .filter(|url| !url.is_empty());
+    save(&prefs);
+}
+
+pub fn prometheus_auto() -> bool {
+    store()
+        .lock()
+        .map(|prefs| prefs.prometheus_auto)
+        .unwrap_or(true)
+}
+
+pub fn set_prometheus_auto(auto: bool) {
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    prefs.prometheus_auto = auto;
+    save(&prefs);
+}
+
+pub fn kubeconfig_files() -> Vec<String> {
+    store()
+        .lock()
+        .map(|prefs| prefs.kubeconfig_files.clone())
+        .unwrap_or_default()
+}
+
+pub fn set_kubeconfig_files(files: Vec<String>) {
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    let mut unique: Vec<String> = Vec::new();
+    for file in files {
+        let file = file.trim().to_string();
+        if !file.is_empty() && !unique.contains(&file) {
+            unique.push(file);
+        }
+    }
+    prefs.kubeconfig_files = unique;
+    save(&prefs);
+    drop(prefs);
+    apply_kubeconfig_files();
+}
+
+/// Hand the named files to the kubeconfig reader. This is process discovery
+/// configuration; the active cluster fiber does not depend on it, so changing
+/// it never reconnects a session.
+pub fn apply_kubeconfig_files() {
+    let files = kubeconfig_files()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    cairn_kube::kubeconfig::set_extra_files(files);
+}
+
+pub fn pinned_panels() -> BTreeSet<String> {
+    store()
+        .lock()
+        .map(|prefs| prefs.pinned.clone())
+        .unwrap_or_default()
+}
+
+pub fn set_panel_pinned(key: &str, pinned: bool) {
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    if pinned {
+        prefs.pinned.insert(key.to_string());
+    } else {
+        prefs.pinned.remove(key);
+    }
     save(&prefs);
 }
 
@@ -188,12 +334,15 @@ mod tests {
     #[test]
     fn preferences_round_trip() {
         let prefs = decode(
-            r#"{"columns":{"Deployment":["Labels","Images"]},"prometheus_url":"http://localhost:9090"}"#,
+            r#"{"columns":{"Deployment":["Labels","Images"]},"prometheus_url":"http://localhost:9090","prometheus_auto":false,"kubeconfig_files":["C:////kube////team.yaml"],"pinned":["acme.hello/board"]}"#,
         );
         assert_eq!(
             prefs.prometheus_url.as_deref(),
             Some("http://localhost:9090")
         );
+        assert!(!prefs.prometheus_auto);
+        assert_eq!(prefs.kubeconfig_files.len(), 1);
+        assert!(prefs.pinned.contains("acme.hello/board"));
         assert_eq!(
             prefs.hidden.get("Deployment").map(|set| set.len()),
             Some(2)
@@ -204,6 +353,9 @@ mod tests {
             again.hidden.get("Deployment"),
             prefs.hidden.get("Deployment")
         );
+        assert_eq!(again.kubeconfig_files, prefs.kubeconfig_files);
+        assert_eq!(again.pinned, prefs.pinned);
+        assert!(!again.prometheus_auto);
     }
 
     #[test]
