@@ -100,9 +100,9 @@ and no assets), and their installers were deleted on 2026-12-06. Do not
 distribute them; build a new version instead.
 
 `v0.1.4-beta.9` is **published** as a prerelease (2026-12-07): Windows x64 setup,
-portable zip and `SHA256SUMS.txt`. `v0.1.5-beta.1`, `v0.1.5-beta.2` and
-`v0.1.5-beta.3` are published the same way, on the 0.1.5 line. Their tags and the
-published assets are the copies that matter.
+portable zip and `SHA256SUMS.txt`. `v0.1.5-beta.1` through `v0.1.5-beta.4` are
+published the same way, on the 0.1.5 line. Their tags and the published assets
+are the copies that matter.
 
 ## Checklist
 
