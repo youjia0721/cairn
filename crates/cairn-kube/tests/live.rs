@@ -268,6 +268,8 @@ fn metrics_are_folded_onto_the_objects_they_belong_to() {
             name: "ledger".into(),
             cpu_millis: 137,
             memory_mib: 412,
+            rx_bps: Some(12_000),
+            tx_bps: Some(3_000),
             containers: vec![cairn_kube::metrics::ContainerMetric {
                 name: "app".into(),
                 cpu_millis: 137,
@@ -281,6 +283,8 @@ fn metrics_are_folded_onto_the_objects_they_belong_to() {
             name: "ghost".into(),
             cpu_millis: 1,
             memory_mib: 1,
+            rx_bps: None,
+            tx_bps: None,
             containers: vec![],
         },
     ];
@@ -288,6 +292,14 @@ fn metrics_are_folded_onto_the_objects_they_belong_to() {
     let applied = store.apply_metrics(&samples);
     assert_eq!(applied, 1);
     let pod_object = store.get_by("Pod", Some("payments"), "ledger").unwrap();
+    assert_eq!(
+        cairn_kube::object::jint(&pod_object.raw, "metrics.network_rx_bps"),
+        Some(12_000)
+    );
+    assert_eq!(
+        cairn_kube::object::jint(&pod_object.raw, "metrics.network_tx_bps"),
+        Some(3_000)
+    );
     assert_eq!(cairn_kube::object::jint(&pod_object.raw, "metrics.cpu_millis"), Some(137));
     assert_eq!(cairn_kube::object::jint(&pod_object.raw, "metrics.memory_mib"), Some(412));
     assert_eq!(

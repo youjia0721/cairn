@@ -26,6 +26,10 @@ pub struct MetricSample {
     pub name: String,
     pub cpu_millis: i64,
     pub memory_mib: i64,
+    /// Network rates in bytes per second. `None` when the provider has no
+    /// network series (metrics-server does not expose one).
+    pub rx_bps: Option<i64>,
+    pub tx_bps: Option<i64>,
     /// Empty for nodes; one entry per container for pods.
     pub containers: Vec<ContainerMetric>,
 }
@@ -101,6 +105,8 @@ pub fn node_samples(document: &serde_json::Value) -> Vec<MetricSample> {
                     .and_then(|mem| mem.as_str())
                     .and_then(parse_memory_mib)
                     .unwrap_or(0),
+                rx_bps: None,
+                tx_bps: None,
                 containers: Vec::new(),
             })
         })
@@ -161,6 +167,8 @@ pub fn pod_samples(document: &serde_json::Value) -> Vec<MetricSample> {
                 name,
                 cpu_millis,
                 memory_mib,
+                rx_bps: None,
+                tx_bps: None,
                 containers: samples,
             })
         })

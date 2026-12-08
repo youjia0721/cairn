@@ -30,6 +30,12 @@ pub const CPU_QUERY: &str =
     r#"sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{container!="",container!="POD"}[5m]))"#;
 /// Working set per pod, in bytes.
 pub const MEMORY_QUERY: &str = r#"sum by (namespace, pod) (container_memory_working_set_bytes{container!="",container!="POD"})"#;
+/// Pod network receive/transmit, in bytes per second. cAdvisor exposes these
+/// on the pod sandbox; `interface!="lo"` keeps loopback chatter out.
+pub const RX_QUERY: &str =
+    r#"sum by (namespace, pod) (rate(container_network_receive_bytes_total{interface!="lo"}[5m]))"#;
+pub const TX_QUERY: &str =
+    r#"sum by (namespace, pod) (rate(container_network_transmit_bytes_total{interface!="lo"}[5m]))"#;
 
 pub struct PrometheusClient {
     base: String,
@@ -97,7 +103,9 @@ impl PrometheusClient {
     pub fn pod_samples(&self) -> Result<Vec<MetricSample>, String> {
         let cpu = self.query(CPU_QUERY)?;
         let memory = self.query(MEMORY_QUERY)?;
-        Ok(merge_by_pod(&cpu, &memory))
+        let rx = self.query(RX_QUERY)?;
+        let tx = self.query(TX_QUERY)?;
+        Ok(merge_by_pod_net(&cpu, &memory, &rx, &tx))
     }
 
     fn query(&self, expression: &str) -> Result<Vec<VectorPoint>, String> {
@@ -424,25 +432,48 @@ pub fn parse_vector(body: &Value) -> Result<Vec<VectorPoint>, String> {
     Ok(points)
 }
 
-/// Join the CPU and memory vectors. A pod that appears in only one query still
-/// contributes that half rather than being dropped.
+/// Join the CPU and memory vectors. Kept for callers that do not ask for
+/// network; the provider uses [`merge_by_pod_net`].
 pub fn merge_by_pod(cpu: &[VectorPoint], memory: &[VectorPoint]) -> Vec<MetricSample> {
-    let mut merged: BTreeMap<(String, String), (f64, f64)> = BTreeMap::new();
+    merge_by_pod_net(cpu, memory, &[], &[])
+}
+
+/// Join CPU, memory, receive and transmit vectors by `(namespace, pod)`.
+pub fn merge_by_pod_net(
+    cpu: &[VectorPoint],
+    memory: &[VectorPoint],
+    rx: &[VectorPoint],
+    tx: &[VectorPoint],
+) -> Vec<MetricSample> {
+    let mut merged: BTreeMap<(String, String), (f64, f64, Option<f64>, Option<f64>)> =
+        BTreeMap::new();
     for point in cpu {
         merged
             .entry((point.namespace.clone(), point.pod.clone()))
-            .or_insert((0.0, 0.0))
+            .or_insert((0.0, 0.0, None, None))
             .0 = point.value;
     }
     for point in memory {
         merged
             .entry((point.namespace.clone(), point.pod.clone()))
-            .or_insert((0.0, 0.0))
+            .or_insert((0.0, 0.0, None, None))
             .1 = point.value;
+    }
+    for point in rx {
+        merged
+            .entry((point.namespace.clone(), point.pod.clone()))
+            .or_insert((0.0, 0.0, None, None))
+            .2 = Some(point.value);
+    }
+    for point in tx {
+        merged
+            .entry((point.namespace.clone(), point.pod.clone()))
+            .or_insert((0.0, 0.0, None, None))
+            .3 = Some(point.value);
     }
     merged
         .into_iter()
-        .map(|((namespace, pod), (cpu, memory))| MetricSample {
+        .map(|((namespace, pod), (cpu, memory, rx, tx))| MetricSample {
             kind: "Pod",
             namespace: Some(namespace),
             name: pod,
@@ -450,6 +481,8 @@ pub fn merge_by_pod(cpu: &[VectorPoint], memory: &[VectorPoint]) -> Vec<MetricSa
             // and MiB, like the metrics-server parser does.
             cpu_millis: (cpu * 1000.0).round() as i64,
             memory_mib: (memory / (1024.0 * 1024.0)).round() as i64,
+            rx_bps: rx.map(|value| value.round() as i64),
+            tx_bps: tx.map(|value| value.round() as i64),
             containers: Vec::new(),
         })
         .collect()
@@ -461,7 +494,7 @@ pub fn node_samples_with(
     pods: &[MetricSample],
     node_of: impl Fn(&str, &str) -> Option<String>,
 ) -> Vec<MetricSample> {
-    let mut nodes: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let mut nodes: BTreeMap<String, (i64, i64, Option<i64>, Option<i64>)> = BTreeMap::new();
     for pod in pods {
         let Some(namespace) = pod.namespace.as_deref() else {
             continue;
@@ -469,18 +502,26 @@ pub fn node_samples_with(
         let Some(node) = node_of(namespace, &pod.name) else {
             continue;
         };
-        let entry = nodes.entry(node).or_insert((0, 0));
+        let entry = nodes.entry(node).or_insert((0, 0, None, None));
         entry.0 += pod.cpu_millis;
         entry.1 += pod.memory_mib;
+        if let Some(rx) = pod.rx_bps {
+            entry.2 = Some(entry.2.unwrap_or(0) + rx);
+        }
+        if let Some(tx) = pod.tx_bps {
+            entry.3 = Some(entry.3.unwrap_or(0) + tx);
+        }
     }
     nodes
         .into_iter()
-        .map(|(name, (cpu, memory))| MetricSample {
+        .map(|(name, (cpu, memory, rx, tx))| MetricSample {
             kind: "Node",
             namespace: None,
             name,
             cpu_millis: cpu,
             memory_mib: memory,
+            rx_bps: rx,
+            tx_bps: tx,
             containers: Vec::new(),
         })
         .collect()
@@ -604,6 +645,8 @@ mod tests {
                 name: "ledger-0".into(),
                 cpu_millis: 100,
                 memory_mib: 256,
+                rx_bps: Some(1_000),
+                tx_bps: Some(400),
                 containers: Vec::new(),
             },
             MetricSample {
@@ -612,6 +655,8 @@ mod tests {
                 name: "ledger-1".into(),
                 cpu_millis: 50,
                 memory_mib: 128,
+                rx_bps: Some(500),
+                tx_bps: Some(100),
                 containers: Vec::new(),
             },
         ];
@@ -626,5 +671,7 @@ mod tests {
         assert_eq!(nodes[0].name, "worker-1");
         assert_eq!(nodes[0].cpu_millis, 150);
         assert_eq!(nodes[0].memory_mib, 384);
+        assert_eq!(nodes[0].rx_bps, Some(1_500));
+        assert_eq!(nodes[0].tx_bps, Some(500));
     }
 }

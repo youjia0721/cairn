@@ -110,11 +110,18 @@ impl Store {
                     )
                 })
                 .collect();
-            value["metrics"] = serde_json::json!({
+            let mut metrics = serde_json::json!({
                 "cpu_millis": sample.cpu_millis,
                 "memory_mib": sample.memory_mib,
                 "containers": containers,
             });
+            if let Some(rx) = sample.rx_bps {
+                metrics["network_rx_bps"] = serde_json::json!(rx);
+            }
+            if let Some(tx) = sample.tx_bps {
+                metrics["network_tx_bps"] = serde_json::json!(tx);
+            }
+            value["metrics"] = metrics;
             if let Some(parsed) = crate::object::Resource::parse(resource.kind, value) {
                 map.insert(uid.clone(), parsed);
                 applied += 1;
@@ -237,8 +244,10 @@ impl Store {
                     if r.status() == "Ready" {
                         summary.nodes_ready += 1;
                     }
-                    summary.cpu_capacity += jint(&r.raw, "status.capacity.cpu_millis").unwrap_or(0);
-                    summary.mem_capacity += jint(&r.raw, "status.capacity.memory_mib").unwrap_or(0);
+                    summary.cpu_capacity +=
+                        crate::object::node_cpu_capacity_millis(&r.raw);
+                    summary.mem_capacity +=
+                        crate::object::node_memory_capacity_mib(&r.raw);
                     summary.cpu_used += jint(&r.raw, "metrics.cpu_millis").unwrap_or(0);
                     summary.mem_used += jint(&r.raw, "metrics.memory_mib").unwrap_or(0);
                 }

@@ -3,11 +3,11 @@
 //! Rows are uniform height and drawn through `uniform_list`, so a namespace with
 //! five thousand pods scrolls at the same cost as one with five.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
-    App, MouseButton, Rgba, SharedString, UniformListScrollHandle, Window, div, prelude::*, px,
-    uniform_list,
+    App, CursorStyle, MouseButton, Rgba, SharedString, UniformListScrollHandle, Window, div,
+    prelude::*, px, uniform_list,
 };
 
 use crate::theme::{FONT_MONO, FONT_UI, HEADER_HEIGHT, ROW_HEIGHT, palette};
@@ -99,6 +99,7 @@ pub fn data_table<OnRow, OnSort>(
     scroll: UniformListScrollHandle,
     on_row: OnRow,
     on_sort: OnSort,
+    on_resize: Option<Arc<dyn Fn(usize, f32, bool, &mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement
 where
     OnRow: Fn(usize, &mut Window, &mut App) + Clone + 'static,
@@ -110,8 +111,31 @@ where
         .flex_1()
         .min_h_0()
         .w_full()
-        .child(header(cx, columns.clone(), sort, on_sort))
+        .child(header(cx, columns.clone(), sort, on_sort, on_resize))
         .child(body(cx, id, columns, rows, selected, scroll, on_row))
+}
+
+#[derive(Clone)]
+struct HeaderResize {
+    index: usize,
+    start_width: f32,
+    /// Pointer x at the first drag-move. Column widths are recomputed from
+    /// this origin, so a re-render mid-drag cannot accumulate deltas.
+    origin: Arc<Mutex<Option<f32>>>,
+    last: Arc<Mutex<f32>>,
+    moved: Arc<Mutex<bool>>,
+}
+
+struct ResizeGhost;
+
+impl gpui_kit::Render for ResizeGhost {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut gpui_kit::Context<Self>,
+    ) -> impl IntoElement {
+        div().w(px(1.0)).h(px(1.0))
+    }
 }
 
 fn header<OnSort>(
@@ -119,6 +143,7 @@ fn header<OnSort>(
     columns: Arc<Vec<TableColumn>>,
     sort: Option<(usize, bool)>,
     on_sort: OnSort,
+    on_resize: Option<Arc<dyn Fn(usize, f32, bool, &mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement
 where
     OnSort: Fn(usize, &mut Window, &mut App) + Clone + 'static,
@@ -137,8 +162,19 @@ where
             let on_sort = on_sort.clone();
             let active = sort.map(|(i, _)| i == index).unwrap_or(false);
             let ascending = sort.map(|(_, a)| a).unwrap_or(true);
+            let resize = on_resize.clone().map(|on_resize| {
+                let state = HeaderResize {
+                    index,
+                    start_width: column.width,
+                    origin: Arc::new(Mutex::new(None)),
+                    last: Arc::new(Mutex::new(column.width)),
+                    moved: Arc::new(Mutex::new(false)),
+                };
+                (state, on_resize)
+            });
             div()
                 .id(SharedString::from(format!("th-{index}")))
+                .relative()
                 .flex()
                 .items_center()
                 .gap_1()
@@ -161,6 +197,43 @@ where
                         div()
                             .text_size(px(9.0))
                             .child(if ascending { "▲" } else { "▼" }),
+                    )
+                })
+                .when_some(resize, |el, (state, on_resize)| {
+                    let drag_state = state.clone();
+                    let move_state = state.clone();
+                    let end_state = state;
+                    let on_resize_move = on_resize.clone();
+                    let on_resize_end = on_resize;
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("th-resize-{index}")))
+                            .absolute()
+                            .right(px(-5.0))
+                            .top(px(0.0))
+                            .w(px(10.0))
+                            .h(px(HEADER_HEIGHT))
+                            .bg(p.border)
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .hover(|style| style.bg(p.accent))
+                            .occlude()
+                            .on_drag(drag_state, |_, _, _, cx| cx.new(|_| ResizeGhost))
+                            .on_drag_move::<HeaderResize>(move |event, window, cx| {
+                                let pointer = f32::from(event.event.position.x);
+                                let mut origin = move_state.origin.lock().unwrap();
+                                let start = *origin.get_or_insert(pointer);
+                                let width = (move_state.start_width + pointer - start)
+                                    .clamp(48.0, 560.0);
+                                *move_state.last.lock().unwrap() = width;
+                                *move_state.moved.lock().unwrap() = true;
+                                on_resize_move(move_state.index, width, false, window, cx);
+                            })
+                            .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                                if *end_state.moved.lock().unwrap() {
+                                    let width = *end_state.last.lock().unwrap();
+                                    on_resize_end(end_state.index, width, true, window, cx);
+                                }
+                            }),
                     )
                 })
         }))

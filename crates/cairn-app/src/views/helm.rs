@@ -751,6 +751,7 @@ impl Render for HelmView {
                         });
                     },
                     |_index: usize, _window, _cx| {},
+                    None,
                 ))
             })
             .when_some(detail, |el, detail| el.child(detail))

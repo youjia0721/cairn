@@ -2,7 +2,10 @@
 //! "is anything wrong?" in under a second.
 
 use cairn_core::Context as CoreContext;
-use cairn_kube::object::{Resource, Summary, format_cpu, format_mem, jint, jstr};
+use cairn_kube::object::{
+    Resource, Summary, format_cpu, format_mem, jint, jstr, node_cpu_capacity_millis,
+    node_memory_capacity_mib,
+};
 use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
 use cairn_ui::widget::{badge, dot, empty, icon};
 use gpui_kit::{
@@ -147,9 +150,9 @@ impl Render for OverviewView {
             .iter()
             .map(|node| {
                 let cpu = jint(&node.raw, "metrics.cpu_millis").unwrap_or(0);
-                let cap = jint(&node.raw, "status.capacity.cpu_millis").unwrap_or(1);
+                let cap = node_cpu_capacity_millis(&node.raw).max(1);
                 let mem = jint(&node.raw, "metrics.memory_mib").unwrap_or(0);
-                let mem_cap = jint(&node.raw, "status.capacity.memory_mib").unwrap_or(1);
+                let mem_cap = node_memory_capacity_mib(&node.raw).max(1);
                 div()
                     .flex()
                     .items_center()

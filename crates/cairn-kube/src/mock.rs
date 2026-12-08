@@ -249,7 +249,12 @@ fn seed(store: &Store, rng: &mut Rng) {
                         {"type": "Hostname", "address": node.name},
                     ],
                 },
-                "metrics": {"cpu_millis": used_cpu, "memory_mib": used_mem},
+                "metrics": {
+                    "cpu_millis": used_cpu,
+                    "memory_mib": used_mem,
+                    "network_rx_bps": rng.range(200_000, 8_000_000) as i64,
+                    "network_tx_bps": rng.range(100_000, 3_000_000) as i64,
+                },
             }),
         );
     }
@@ -383,6 +388,8 @@ fn seed(store: &Store, rng: &mut Rng) {
                     "metrics": {
                         "cpu_millis": cpu,
                         "memory_mib": mem,
+                        "network_rx_bps": rng.range(4_000, 2_400_000) as i64,
+                        "network_tx_bps": rng.range(2_000, 900_000) as i64,
                         "containers": container_metrics,
                     },
                 }),
@@ -901,6 +908,8 @@ fn tick(store: &Store, rng: &mut Rng) {
             *metrics = json!({
                 "cpu_millis": cpu,
                 "memory_mib": mem,
+                "network_rx_bps": rng.range(4_000, 2_400_000) as i64,
+                "network_tx_bps": rng.range(2_000, 900_000) as i64,
                 "containers": container_metrics,
             });
         }
@@ -942,7 +951,12 @@ fn tick(store: &Store, rng: &mut Rng) {
         let mem_cap = crate::object::jint(&value, "status.capacity.memory_mib").unwrap_or(65536);
         let cpu = rng.range((capacity as u64) / 6, (capacity as u64) * 2 / 3) as i64;
         let mem = rng.range((mem_cap as u64) / 5, (mem_cap as u64) * 3 / 4) as i64;
-        value["metrics"] = json!({"cpu_millis": cpu, "memory_mib": mem});
+        value["metrics"] = json!({
+            "cpu_millis": cpu,
+            "memory_mib": mem,
+            "network_rx_bps": rng.range(200_000, 8_000_000) as i64,
+            "network_tx_bps": rng.range(100_000, 3_000_000) as i64,
+        });
         if let Some(r) = Resource::parse("Node", value) {
             store.upsert(r);
         }

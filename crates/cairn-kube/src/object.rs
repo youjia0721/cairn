@@ -156,6 +156,73 @@ pub fn format_mem(mib: i64) -> String {
     }
 }
 
+/// CPU usage in the table: always millicores, so `1500m` cannot be mistaken for
+/// 1.5 of some other unit. (The compact [`format_cpu`] is for capacity labels.)
+pub fn format_cpu_usage(millis: i64) -> String {
+    format!("{millis}m")
+}
+
+/// Table cells distinguish "not measured" from a real zero.
+fn format_cpu_cell(v: &Value) -> String {
+    jint(v, "metrics.cpu_millis")
+        .map(format_cpu_usage)
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_mem_cell(v: &Value) -> String {
+    jint(v, "metrics.memory_mib")
+        .map(format_mem)
+        .unwrap_or_else(|| "—".into())
+}
+
+fn net_rx(v: &Value) -> String {
+    jint(v, "metrics.network_rx_bps")
+        .map(format_rate)
+        .unwrap_or_else(|| "—".into())
+}
+
+fn net_tx(v: &Value) -> String {
+    jint(v, "metrics.network_tx_bps")
+        .map(format_rate)
+        .unwrap_or_else(|| "—".into())
+}
+
+/// Bytes per second, in the largest unit that stays readable.
+pub fn format_rate(bytes_per_sec: i64) -> String {
+    let b = bytes_per_sec.max(0) as f64;
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    if b >= GIB {
+        format!("{:.2} GiB/s", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB/s", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB/s", b / KIB)
+    } else {
+        format!("{:.0} B/s", b)
+    }
+}
+
+/// `status.capacity.cpu` is a quantity string on a real node, while the
+/// simulator writes normalized `*_millis`. Read both, so cluster percentages
+/// are not silently 0 on live clusters.
+pub fn node_cpu_capacity_millis(v: &Value) -> i64 {
+    jint(v, "status.capacity.cpu_millis").unwrap_or_else(|| {
+        jstr(v, "status.capacity.cpu")
+            .and_then(crate::metrics::parse_cpu_millis)
+            .unwrap_or(0)
+    })
+}
+
+pub fn node_memory_capacity_mib(v: &Value) -> i64 {
+    jint(v, "status.capacity.memory_mib").unwrap_or_else(|| {
+        jstr(v, "status.capacity.memory")
+            .and_then(crate::metrics::parse_memory_mib)
+            .unwrap_or(0)
+    })
+}
+
 /// A rendered cell of a resource table.
 #[derive(Clone, Copy)]
 pub struct Column {
@@ -442,8 +509,14 @@ static POD_COLUMNS: &[Column] = &[
     Column::text("Ready", 60.0, pod_ready),
     Column::text("Status", 130.0, pod_status),
     Column::numeric("Restarts", 72.0, |v| pod_restarts(v).to_string(), pod_restarts),
-    Column::numeric("CPU", 64.0, |v| format_cpu(pod_cpu(v)), pod_cpu),
-    Column::numeric("Memory", 84.0, |v| format_mem(pod_mem(v)), pod_mem),
+    Column::numeric("CPU", 72.0, format_cpu_cell, pod_cpu),
+    Column::numeric("Memory", 84.0, format_mem_cell, pod_mem),
+    Column::numeric("Net In", 92.0, net_rx, |v| {
+        jint(v, "metrics.network_rx_bps").unwrap_or(0)
+    }),
+    Column::numeric("Net Out", 92.0, net_tx, |v| {
+        jint(v, "metrics.network_tx_bps").unwrap_or(0)
+    }),
     Column::text("Ports", 110.0, pod_ports),
     Column::text("Node", 128.0, pod_node),
     Column::numeric("Age", 60.0, age, |v| -created_key(v)),
@@ -500,8 +573,14 @@ static NODE_COLUMNS: &[Column] = &[
             .unwrap_or("—")
             .to_string()
     }),
-    Column::numeric("CPU", 64.0, |v| format_cpu(pod_cpu(v)), pod_cpu),
-    Column::numeric("Memory", 84.0, |v| format_mem(pod_mem(v)), pod_mem),
+    Column::numeric("CPU", 72.0, format_cpu_cell, pod_cpu),
+    Column::numeric("Memory", 84.0, format_mem_cell, pod_mem),
+    Column::numeric("Net In", 92.0, net_rx, |v| {
+        jint(v, "metrics.network_rx_bps").unwrap_or(0)
+    }),
+    Column::numeric("Net Out", 92.0, net_tx, |v| {
+        jint(v, "metrics.network_tx_bps").unwrap_or(0)
+    }),
     Column::numeric("Age", 60.0, age, |v| -created_key(v)),
 ];
 
@@ -978,4 +1057,44 @@ pub struct Summary {
     pub cpu_capacity: i64,
     pub mem_used: i64,
     pub mem_capacity: i64,
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cpu_usage_is_expressed_in_millicores_at_every_scale() {
+        assert_eq!(format_cpu_usage(0), "0m");
+        assert_eq!(format_cpu_usage(250), "250m");
+        assert_eq!(format_cpu_usage(1500), "1500m");
+    }
+
+    #[test]
+    fn missing_metrics_are_a_dash_not_zero() {
+        assert_eq!(format_cpu_cell(&json!({})), "—");
+        assert_eq!(format_mem_cell(&json!({})), "—");
+        assert_eq!(net_rx(&json!({})), "—");
+        assert_eq!(net_tx(&json!({})), "—");
+    }
+
+    #[test]
+    fn network_rates_pick_a_readable_unit() {
+        assert_eq!(format_rate(900), "900 B/s");
+        assert_eq!(format_rate(1536), "1.5 KiB/s");
+        assert_eq!(format_rate(2 * 1024 * 1024), "2.0 MiB/s");
+        assert_eq!(format_rate(3 * 1024 * 1024 * 1024), "3.00 GiB/s");
+    }
+
+    #[test]
+    fn live_node_capacity_quantities_are_parsed() {
+        let node = json!({
+            "status": {
+                "capacity": {"cpu": "8", "memory": "16384000Ki"}
+            }
+        });
+        assert_eq!(node_cpu_capacity_millis(&node), 8000);
+        assert_eq!(node_memory_capacity_mib(&node), 16000);
+    }
 }

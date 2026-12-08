@@ -1,6 +1,6 @@
 //! The resource list: the pane you spend the day in.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cairn_core::Context as CoreContext;
@@ -39,6 +39,8 @@ pub struct ResourceListView {
     /// Titles the operator hid for this kind. Mirrors the persisted preference
     /// and is reloaded only when the pane is constructed.
     hidden: BTreeSet<String>,
+    /// Operator-resized widths, keyed by column title.
+    widths: BTreeMap<String, f32>,
     columns_open: bool,
 }
 
@@ -51,13 +53,14 @@ impl ResourceListView {
     ) -> ResourceListView {
         let filter = cx.new(|cx| TextBox::new("Filter by name, namespace, label", cx));
         let hidden = prefs::hidden_columns(kind);
+        let widths = prefs::column_widths(kind);
         let weak = cx.entity().downgrade();
         filter.update(cx, |text_box, _| {
             text_box.set_on_change(Box::new(move |_, _, cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
             }));
         });
-        let columns = Arc::new(table_columns(kind, &hidden));
+        let columns = Arc::new(table_columns(kind, &hidden, &widths));
         let view = ResourceListView {
             workbench,
             core,
@@ -73,6 +76,7 @@ impl ResourceListView {
             rows: Arc::new(Vec::new()),
             columns,
             hidden,
+            widths,
             // Debug hook: draw the column menu open, so screenshots and the
             // demo script can show it without synthesising a click.
             columns_open: std::env::var("CAIRN_COLUMNS").is_ok_and(|value| value == "1"),
@@ -119,9 +123,30 @@ impl ResourceListView {
         if hidden && self.sort.as_ref().map(|(sorted, _)| sorted == title).unwrap_or(false) {
             self.sort = None;
         }
-        self.columns = Arc::new(table_columns(self.kind, &self.hidden));
+        self.columns = Arc::new(table_columns(self.kind, &self.hidden, &self.widths));
         // Cells are rebuilt against the new column set on the next frame.
         self.cache_version = u64::MAX;
+        cx.notify();
+    }
+
+    /// Live resizing updates the in-memory columns; the terminal mouse-up
+    /// commits the width to preferences, so a drag writes the file once.
+    fn set_column_width(
+        &mut self,
+        index: usize,
+        width: f32,
+        commit: bool,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let Some(title) = self.columns.get(index).map(|c| c.title.to_string()) else {
+            return;
+        };
+        let width = width.clamp(48.0, 560.0);
+        if commit {
+            prefs::set_column_width(self.kind, &title, width);
+        }
+        self.widths.insert(title, width);
+        self.columns = Arc::new(table_columns(self.kind, &self.hidden, &self.widths));
         cx.notify();
     }
 
@@ -240,8 +265,9 @@ impl ResourceListView {
                             let _ = weak_reset.update(cx, |this, cx| {
                                 prefs::reset_columns(this.kind);
                                 this.hidden.clear();
+                                this.widths.clear();
                                 this.columns =
-                                    Arc::new(table_columns(this.kind, &this.hidden));
+                                    Arc::new(table_columns(this.kind, &this.hidden, &this.widths));
                                 this.cache_version = u64::MAX;
                                 cx.notify();
                             });
@@ -345,17 +371,29 @@ impl ResourceListView {
 }
 
 /// The table's header, built from the visible subset of the kind's columns.
-fn table_columns(kind: &str, hidden: &BTreeSet<String>) -> Vec<TableColumn> {
+fn table_columns(
+    kind: &str,
+    hidden: &BTreeSet<String>,
+    widths: &BTreeMap<String, f32>,
+) -> Vec<TableColumn> {
     columns_for(kind)
         .iter()
         .enumerate()
         .filter(|(index, column)| *index == 0 || !hidden.contains(column.title))
         .map(|(index, column)| {
-            let mut tc = TableColumn::new(column.title, column.width.max(56.0));
+            let width = widths
+                .get(column.title)
+                .copied()
+                .unwrap_or(column.width)
+                .clamp(48.0, 560.0);
+            let mut tc = TableColumn::new(column.title, width.max(56.0));
             if column.sort_key.is_some() {
                 tc = tc.numeric();
             }
-            if index == 0 {
+            // The identity column flexes only until the operator gives it an
+            // explicit width; otherwise resizing Name would change state with
+            // no visible effect.
+            if index == 0 && !widths.contains_key(column.title) {
                 tc = tc.flexible();
             }
             tc
@@ -444,6 +482,7 @@ impl Render for ResourceListView {
         let list_sort = cx.entity().downgrade();
         let list_refresh = cx.entity().downgrade();
         let list_columns = cx.entity().downgrade();
+        let list_resize = cx.entity().downgrade();
         let items = self.items.clone();
         let workbench = self.workbench.clone();
         let kind = self.kind;
@@ -577,6 +616,13 @@ impl Render for ResourceListView {
                             cx.notify();
                         });
                     },
+                    Some(std::sync::Arc::new(
+                        move |index: usize, width: f32, commit: bool, _window, cx| {
+                            let _ = list_resize.update(cx, |this, cx| {
+                                this.set_column_width(index, width, commit, cx);
+                            });
+                        },
+                    )),
                 ))
             })
             .child(
