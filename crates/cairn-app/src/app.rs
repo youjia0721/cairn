@@ -105,6 +105,9 @@ pub struct Cairn {
     detail_width: f32,
     /// Mouse-down origin and the width it started from, while a drag is active.
     drawer_drag: Option<(f32, f32)>,
+    /// AI dock width, dragged from its left edge and remembered across runs.
+    ai_width: f32,
+    ai_drag: Option<(f32, f32)>,
     ai_open: bool,
     ai_view: Option<Entity<views::assistant::AssistantView>>,
     toast: Option<(String, u8, Instant)>,
@@ -119,6 +122,17 @@ pub struct Cairn {
     sessions: Vec<SessionSlot>,
     active_session: usize,
     _ticker: gpui_kit::Task<()>,
+}
+
+/// The AI dock's ceiling: keep 480 px for the table after the rail, sidebar
+/// and dock. The clamp keeps it usable on a narrow window.
+fn ai_max_width(viewport: f32, sidebar_open: bool) -> f32 {
+    let sidebar = if sidebar_open {
+        cairn_ui::theme::SIDEBAR_WIDTH
+    } else {
+        0.0
+    };
+    (viewport - cairn_ui::theme::RAIL_WIDTH - sidebar - 480.0).clamp(300.0, 720.0)
 }
 
 /// The widest the drawer may get without squeezing the table away. The rail,
@@ -348,6 +362,8 @@ impl Cairn {
             detail: None,
             detail_width: crate::prefs::detail_width(),
             drawer_drag: None,
+            ai_width: crate::prefs::ai_width(),
+            ai_drag: None,
             ai_open: false,
             ai_view: None,
             toast: None,
@@ -2661,13 +2677,61 @@ impl Cairn {
                 views::assistant::AssistantView::new(weak, core, cx)
             }));
         }
-        let width = if window.viewport_size().width < px(1180.0) {
-            340.0
-        } else {
-            420.0
-        };
+        let width = self.ai_width.min(ai_max_width(
+            f32::from(window.viewport_size().width),
+            self.sidebar_open,
+        ));
+        let p = palette(cx);
         let view = self.ai_view.clone().expect("AI view created");
+        let handle = div()
+            .id("ai-resize")
+            .absolute()
+            .left(px(-4.0))
+            .top(px(0.0))
+            .w(px(12.0))
+            .h_full()
+            .occlude()
+            .bg(p.panel)
+            .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(p.accent_soft))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, _window, cx| {
+                    this.ai_drag = Some((f32::from(event.position.x), this.ai_width));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.ai_drag.take().is_some() {
+                        crate::prefs::set_ai_width(this.ai_width);
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_drag(0.0f32, |_, _, _, cx| cx.new(|_| DragGhost))
+            .on_drag_move::<f32>(
+                cx.listener(|this, event: &gpui_kit::DragMoveEvent<f32>, window, cx| {
+                    let Some((origin, start)) = this.ai_drag else {
+                        return;
+                    };
+                    let delta = origin - f32::from(event.event.position.x);
+                    let max = ai_max_width(
+                        f32::from(window.viewport_size().width),
+                        this.sidebar_open,
+                    );
+                    let next = (start + delta).clamp(crate::prefs::MIN_AI_WIDTH, max);
+                    if (next - this.ai_width).abs() > 0.5 {
+                        this.ai_width = next;
+                        cx.notify();
+                    }
+                }),
+            );
+
         div()
+            .id("ai-dock")
+            .relative()
             .flex()
             .flex_col()
             .w(px(width))
@@ -2675,8 +2739,9 @@ impl Cairn {
             .flex_shrink_0()
             .min_h_0()
             .border_l_1()
-            .border_color(palette(cx).border)
+            .border_color(p.border)
             .child(view)
+            .child(handle)
             .into_any_element()
     }
 

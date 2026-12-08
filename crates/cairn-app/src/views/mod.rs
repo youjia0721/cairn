@@ -8,6 +8,7 @@ pub mod detail;
 pub mod extensions;
 pub mod helm;
 pub mod logs;
+pub mod markdown;
 pub mod overview;
 pub mod portforward;
 pub mod resources;

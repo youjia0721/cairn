@@ -29,6 +29,7 @@ struct Prefs {
     pinned: BTreeSet<String>,
     /// Width of the detail drawer in logical pixels.
     detail_width: f32,
+    ai_width: f32,
 }
 
 impl Default for Prefs {
@@ -42,6 +43,7 @@ impl Default for Prefs {
             kubeconfig_files: Vec::new(),
             pinned: BTreeSet::new(),
             detail_width: DEFAULT_DETAIL_WIDTH,
+            ai_width: DEFAULT_AI_WIDTH,
         }
     }
 }
@@ -51,6 +53,10 @@ impl Default for Prefs {
 pub const DEFAULT_DETAIL_WIDTH: f32 = 440.0;
 /// Below this the metadata rows wrap into unreadable columns.
 pub const MIN_DETAIL_WIDTH: f32 = 320.0;
+/// The AI dock's default width and floor. Below the floor the composer wraps
+/// into unreadable fragments; above 720 the table disappears.
+pub const DEFAULT_AI_WIDTH: f32 = 420.0;
+pub const MIN_AI_WIDTH: f32 = 300.0;
 
 static PREFS: OnceLock<Mutex<Prefs>> = OnceLock::new();
 
@@ -114,6 +120,11 @@ fn decode(text: &str) -> Prefs {
         .and_then(|width| width.as_f64())
         .map(|width| (width as f32).clamp(320.0, 900.0))
         .unwrap_or(DEFAULT_DETAIL_WIDTH);
+    prefs.ai_width = value
+        .get("ai_width")
+        .and_then(|width| width.as_f64())
+        .map(|width| (width as f32).clamp(MIN_AI_WIDTH, 720.0))
+        .unwrap_or(DEFAULT_AI_WIDTH);
     prefs.pinned = value
         .get("pinned")
         .and_then(|pinned| pinned.as_array())
@@ -187,6 +198,7 @@ fn encode(prefs: &Prefs) -> String {
             ),
         );
     }
+    document.insert("ai_width".into(), serde_json::json!(prefs.ai_width));
     document.insert(
         "detail_width".into(),
         serde_json::json!(prefs.detail_width),
@@ -309,6 +321,21 @@ pub fn set_detail_width(width: f32) {
     save(&prefs);
 }
 
+pub fn ai_width() -> f32 {
+    store()
+        .lock()
+        .map(|prefs| prefs.ai_width)
+        .unwrap_or(DEFAULT_AI_WIDTH)
+}
+
+pub fn set_ai_width(width: f32) {
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    prefs.ai_width = width.clamp(MIN_AI_WIDTH, 720.0);
+    save(&prefs);
+}
+
 pub fn pinned_panels() -> BTreeSet<String> {
     store()
         .lock()
@@ -367,7 +394,7 @@ mod tests {
     #[test]
     fn preferences_round_trip() {
         let prefs = decode(
-            r#"{"columns":{"Deployment":["Labels","Images"]},"prometheus_url":"http://localhost:9090","prometheus_auto":false,"kubeconfig_files":["C:////kube////team.yaml"],"pinned":["acme.hello/board"],"detail_width":580}"#,
+            r#"{"columns":{"Deployment":["Labels","Images"]},"prometheus_url":"http://localhost:9090","prometheus_auto":false,"kubeconfig_files":["C:////kube////team.yaml"],"pinned":["acme.hello/board"],"detail_width":580,"ai_width":520}"#,
         );
         assert_eq!(
             prefs.prometheus_url.as_deref(),
@@ -377,6 +404,7 @@ mod tests {
         assert_eq!(prefs.kubeconfig_files.len(), 1);
         assert!(prefs.pinned.contains("acme.hello/board"));
         assert_eq!(prefs.detail_width, 580.0);
+        assert_eq!(prefs.ai_width, 520.0);
         assert_eq!(
             prefs.hidden.get("Deployment").map(|set| set.len()),
             Some(2)
@@ -391,6 +419,7 @@ mod tests {
         assert_eq!(again.pinned, prefs.pinned);
         assert!(!again.prometheus_auto);
         assert_eq!(again.detail_width, 580.0);
+        assert_eq!(again.ai_width, 520.0);
     }
 
     #[test]

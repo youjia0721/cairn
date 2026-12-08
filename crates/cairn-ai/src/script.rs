@@ -10,8 +10,10 @@ pub const BRIDGE_SCRIPT: &str = r#"
 import json
 import os
 import sys
+import threading
 import time
 import traceback
+import types
 import uuid
 
 harness = None
@@ -19,6 +21,9 @@ session_id = None
 session = None
 cfg = {}
 echo = os.environ.get("CAIRN_AI_ECHO") == "1"
+busy = False
+pending_questions = {}
+question_lock = threading.Lock()
 
 
 def emit(**fields):
@@ -57,6 +62,7 @@ def ensure_harness():
         "model": cfg.get("model") or "deepseek-v4-flash",
         "dsh_home": os.environ["CAIRN_DSH_HOME"],
         "cwd": os.environ["CAIRN_AI_WORKSPACE"],
+        "on_user_question": ask_user,
     }
     if cfg.get("base_url"):
         kwargs["base_url"] = cfg["base_url"]
@@ -90,6 +96,9 @@ def ensure_harness():
 
 def handle_configure(message):
     global session_id, session, cfg
+    if busy:
+        emit(event="error", message="cannot reconfigure while a turn is running", fatal=False)
+        return
     close_harness()
     # The next prompt must attach to the persisted session, not reuse a Session
     # object owned by the harness that was just closed.
@@ -193,22 +202,101 @@ def run_turn(harness, text, on_stream):
             return session.run(text, on_notification=on_stream)
 
 
+def ask_user(request, cancelled):
+    """Park the runtime on a user question until the UI answers it.
+
+    The turn runs on a worker thread, so the stdin loop stays free to read the
+    `answer` op. A closed/cancelled turn returns the native dismissal shape.
+    """
+    rid = request.request_id
+    box = {"event": threading.Event(), "answer": None}
+    with question_lock:
+        pending_questions[rid] = box
+    emit(event="question", request_id=rid, questions=request.questions)
+    while not box["event"].wait(0.2):
+        if cancelled.is_set():
+            break
+    with question_lock:
+        pending_questions.pop(rid, None)
+    if cancelled.is_set() or box["answer"] is None:
+        return {"cancelled": True}
+    return box["answer"]
+
+
+def handle_answer(message):
+    rid = message.get("request_id") or ""
+    with question_lock:
+        box = pending_questions.get(rid)
+    if box is None:
+        emit(event="notice", message="answer for an unknown question was ignored")
+        return
+    box["answer"] = {"answers": message.get("answers") or []}
+    box["event"].set()
+
+
 def handle_prompt(message):
+    global busy
+    if busy:
+        emit(event="error", id=message.get("id"), message="a turn is already running", fatal=False)
+        return
+    busy = True
+
+    def work():
+        global busy
+        try:
+            run_prompt(message)
+        except Exception as exc:
+            traceback.print_exc()
+            emit(event="error", id=message.get("id"), message="DSH request failed: %s" % exc, fatal=False)
+        finally:
+            busy = False
+
+    threading.Thread(target=work, name="cairn-ai-turn", daemon=True).start()
+
+
+def run_prompt(message):
     pid = message.get("id")
     text = message.get("text") or ""
     emit(event="started", id=pid)
     if echo:
         emit(event="notice", message="offline echo mode: no model was called")
         body = (
-            "**Offline echo** - the DSH bridge is running without a model.\n\n"
-            "The prompt reached the sidecar (%d chars). Set an API key and "
-            "reconfigure to call DeepSeek.\n\n"
+            "Offline echo\n\n"
+            "**The DSH bridge is running without a model.** The prompt reached the "
+            "sidecar (%d chars). Set an API key and reconfigure to call DeepSeek.\n\n"
+            "- **Bold** and *italic* text\n"
+            "- Inline `code` and a list item\n"
+            "- [A link](https://example.com)\n\n"
             "This is also the shape of a proposed mutation; it is *not* executed:\n\n"
             "```cairn-action\n"
             '{"action":"delete","resource":"Pod","namespace":"payments",'
             '"name":"api-7f9c","reason":"demo of the confirmation path"}\n'
             "```"
         ) % len(text)
+        emit(
+            event="reasoning",
+            id=pid,
+            text="Reading the cluster context. Checking the target namespace and whether the "
+            "write is reversible before proposing anything.\n",
+        )
+        if os.environ.get("CAIRN_AI_ECHO_QUESTION") == "1":
+            answer = ask_user(
+                types.SimpleNamespace(
+                    request_id="echo-%s" % pid,
+                    questions=[
+                        {
+                            "id": "namespace",
+                            "question": "Which namespace should I use for this write?",
+                            "detail": "Echo mode asks this without calling a model.",
+                            "options": ["default", "payments", "monitoring"],
+                            "allowCustom": True,
+                        }
+                    ],
+                ),
+                threading.Event(),
+            )
+            body += "\n\nEcho answer: `%s`" % json.dumps(answer, ensure_ascii=False)
+
         # Exercise the same delta path as a real model, so the panel's
         # streaming renderer is verifiable without an API key.
         delay = float(os.environ.get("CAIRN_AI_ECHO_DELAY_MS", "0")) / 1000.0
@@ -222,11 +310,16 @@ def handle_prompt(message):
     def emit_chunk(chunk):
         if not isinstance(chunk, dict):
             return
-        if chunk.get("type") != "text-delta":
+        ctype = str(chunk.get("type") or "")
+        piece = chunk.get("text") or chunk.get("reasoning") or chunk.get("thinking") or ""
+        if not isinstance(piece, str) or not piece:
             return
-        piece = chunk.get("text") or ""
-        if piece:
-            emit(event="delta", id=pid, text=piece)
+        if "reasoning" in ctype or "thinking" in ctype:
+            emit(event="reasoning", id=pid, text=piece)
+            return
+        if ctype != "text-delta":
+            return
+        emit(event="delta", id=pid, text=piece)
 
     def on_stream(notification):
         payload = getattr(notification, "payload", None) or {}
@@ -293,6 +386,8 @@ def main():
             handle_configure(message)
         elif op == "prompt":
             handle_prompt(message)
+        elif op == "answer":
+            handle_answer(message)
         elif op == "shutdown":
             break
         else:

@@ -4,9 +4,12 @@
 //! YAML finder all share one behaviour: byte-safe editing, select-all, copy and
 //! paste, submit and cancel callbacks.
 
+use std::ops::Range;
+
 use gpui_kit::{
-    App, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, Render, SharedString,
-    Window, div, prelude::*, px,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    KeyDownEvent, MouseButton, Render, SharedString, UTF16Selection, Window, div, prelude::*, px,
+    size,
 };
 
 use crate::theme::{FONT_UI, palette};
@@ -16,6 +19,10 @@ pub struct TextBox {
     /// Cursor position as a character index.
     cursor: usize,
     selected: bool,
+    /// Byte range the IME is currently composing, if any.
+    marked: Option<Range<usize>>,
+    /// Last click position, used as the IME candidate window anchor.
+    last_bounds: Option<Bounds<gpui_kit::Pixels>>,
     placeholder: SharedString,
     focus: FocusHandle,
     monospace: bool,
@@ -35,6 +42,8 @@ impl TextBox {
             text: String::new(),
             cursor: 0,
             selected: false,
+            marked: None,
+            last_bounds: None,
             placeholder: placeholder.into(),
             focus: cx.focus_handle(),
             monospace: false,
@@ -117,6 +126,7 @@ impl TextBox {
         self.text = text.into();
         self.cursor = self.text.chars().count();
         self.selected = false;
+        self.marked = None;
         cx.notify();
     }
 
@@ -124,6 +134,7 @@ impl TextBox {
         self.text.clear();
         self.cursor = 0;
         self.selected = false;
+        self.marked = None;
         cx.notify();
     }
 
@@ -146,6 +157,7 @@ impl TextBox {
     }
 
     fn insert(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
         if self.selected {
             self.text.clear();
             self.cursor = 0;
@@ -159,6 +171,7 @@ impl TextBox {
     }
 
     fn backspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
         if self.selected {
             self.text.clear();
             self.cursor = 0;
@@ -169,6 +182,68 @@ impl TextBox {
             self.cursor -= 1;
         }
         self.emit_change(window, cx);
+        cx.notify();
+    }
+
+    fn offset_to_utf16(&self, byte_offset: usize) -> usize {
+        let mut utf16 = 0;
+        let mut bytes = 0;
+        for ch in self.text.chars() {
+            if bytes >= byte_offset {
+                break;
+            }
+            bytes += ch.len_utf8();
+            utf16 += ch.len_utf16();
+        }
+        utf16
+    }
+
+    fn offset_from_utf16(&self, utf16_offset: usize) -> usize {
+        let mut utf16 = 0;
+        let mut bytes = 0;
+        for ch in self.text.chars() {
+            if utf16 >= utf16_offset {
+                break;
+            }
+            utf16 += ch.len_utf16();
+            bytes += ch.len_utf8();
+        }
+        bytes
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+    }
+
+    fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end)
+    }
+
+    /// Replace one UTF-16 range and leave the cursor after the insertion.
+    fn replace_range(&mut self, range: Option<Range<usize>>, text: &str, mark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let range = range
+            .map(|range| self.range_from_utf16(&range))
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| {
+                if self.selected {
+                    0..self.text.len()
+                } else {
+                    let at = self.byte_index(self.cursor);
+                    at..at
+                }
+            });
+        let start = range.start.min(self.text.len());
+        let end = range.end.min(self.text.len());
+        self.text.replace_range(start..end, text);
+        self.marked = if mark && !text.is_empty() {
+            Some(start..start + text.len())
+        } else {
+            None
+        };
+        self.cursor = self.text[..start + text.len()].chars().count();
+        self.selected = false;
+        self.emit_change(window, cx);
+        window.notify_text_input_changed(&self.focus);
         cx.notify();
     }
 
@@ -258,23 +333,10 @@ impl TextBox {
                     cx.notify();
                 }
             }
-            _ => {
-                if modifiers.control || modifiers.platform || modifiers.alt {
-                    return;
-                }
-                if let Some(ch) = &event.keystroke.key_char {
-                    if ch.chars().count() == 1 {
-                        let ch = ch.chars().next().unwrap();
-                        if !ch.is_control() {
-                            self.insert(ch, window, cx);
-                        }
-                    } else {
-                        for ch in ch.chars().filter(|c| !c.is_control()) {
-                            self.insert(ch, window, cx);
-                        }
-                    }
-                }
-            }
+            // Printable characters arrive through the platform input handler
+            // (`replace_text_in_range`), which also carries IME composition.
+            // Inserting `key_char` here as well duplicated every ASCII glyph.
+            _ => {}
         }
     }
 }
@@ -283,6 +345,16 @@ impl Render for TextBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let focused = self.focus.is_focused(window);
+        if focused {
+            // Registering on click alone missed keyboard focus (Tab) and left
+            // the platform without a handler for WM_CHAR / IME composition.
+            let bounds = self.last_bounds.unwrap_or_else(|| window.bounds());
+            window.handle_input(
+                &self.focus,
+                ElementInputHandler::new(bounds, cx.entity()),
+                cx,
+            );
+        }
         let chars: Vec<char> = self.text.chars().collect();
         let before: String = chars[..self.cursor.min(chars.len())].iter().collect();
         let after: String = chars[self.cursor.min(chars.len())..].iter().collect();
@@ -318,9 +390,13 @@ impl Render for TextBox {
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _: &gpui_kit::MouseDownEvent, window, cx| {
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
                     this.selected = false;
+                    this.last_bounds = Some(Bounds::new(
+                        event.position,
+                        size(px(1.0), px(18.0)),
+                    ));
                     cx.notify();
                 }),
             )
@@ -346,5 +422,112 @@ impl Render for TextBox {
                         .child("selected"),
                 )
             })
+    }
+}
+
+impl EntityInputHandler for TextBox {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.range_from_utf16(&range_utf16);
+        adjusted_range.replace(self.range_to_utf16(&range));
+        Some(self.text[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let range = if self.selected {
+            0..self.text.len()
+        } else {
+            let at = self.byte_index(self.cursor);
+            at..at
+        };
+        Some(UTF16Selection {
+            range: self.range_to_utf16(&range),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|range| self.range_to_utf16(range))
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_range(range, text, false, window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_range(range, new_text, true, window, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _element_bounds: Bounds<gpui_kit::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<gpui_kit::Pixels>> {
+        self.last_bounds
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui_kit::Point<gpui_kit::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.offset_to_utf16(self.byte_index(self.cursor)))
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.range_from_utf16(&range_utf16);
+        self.cursor = self.text[..range.end.min(self.text.len())].chars().count();
+        self.selected = false;
+        window.notify_text_selection_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.text.encode_utf16().count())
     }
 }

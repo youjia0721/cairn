@@ -97,11 +97,18 @@ process.
 - **It can read the object you mean.** Type `@` to attach a resource by name, namespace or kind;
   the attached YAML travels with the question, with Secrets redacted. With nothing attached,
   Cairn sends a cluster summary, unhealthy pods and Warning events.
-- **Streaming, and honest failures.** Replies stream token by token. A failed request shows the
-  HTTP status and message from your gateway instead of an empty bubble.
+- **Streaming, with the work shown.** Reasoning streams into a separate muted block, the answer
+  renders as Markdown (headings, lists, tables, code, inline emphasis), and a failed request
+  shows the HTTP status and message from your gateway instead of an empty bubble.
+- **Questions are part of the conversation.** When the runtime calls `ask_user_question`, the
+  dock shows its options and a free-text field; the turn stays parked until you answer.
 - **Actions are proposals, not surprises.** The model may only propose `delete`, `restart` or
-  `scale`, rendered as cards. The first click arms, the second executes. Writes against a live
-  cluster are real API calls, and the interface states plainly that they cannot be undone.
+  `scale`, rendered as cards and as a persistent banner above the composer. The first click arms,
+  the second executes. Writes against a live cluster are real API calls, and the interface
+  states plainly that they cannot be undone.
+- **A dock you can size, in the language you type.** Drag its left edge to resize; the width is
+  remembered. Text fields register an IME handler, so Chinese (and other IME) input composes and
+  commits instead of dropping characters.
 - **Runtime included.** `runtime/python` ships CPython 3.12 and the DSH SDK, so there is no pip
   install, no separate Python and no download at first use.
 

@@ -30,7 +30,14 @@ pub enum BridgeEvent {
     Ready { model: String, runtime: String },
     Started { id: u64 },
     Delta { id: u64, text: String },
+    Reasoning { id: u64, text: String },
     Final { text: String, finish: String },
+    /// The runtime is blocked on `ask_user_question`; the UI answers with
+    /// `AiHandle::answer` and the turn continues.
+    Question {
+        request_id: String,
+        questions: Value,
+    },
     Error { message: String, fatal: bool },
     Notice { message: String },
 }
@@ -66,6 +73,22 @@ impl BridgeEvent {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
+            }),
+            "reasoning" => Some(BridgeEvent::Reasoning {
+                id: value.get("id").and_then(Value::as_u64).unwrap_or(0),
+                text: value
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            }),
+            "question" => Some(BridgeEvent::Question {
+                request_id: value
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                questions: value.get("questions").cloned().unwrap_or(Value::Null),
             }),
             "final" => Some(BridgeEvent::Final {
                 text: value

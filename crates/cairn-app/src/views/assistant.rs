@@ -11,9 +11,13 @@
 //! performs a real API write or mutates the simulator. The model cannot execute
 //! anything by itself.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-use cairn_ai::{ActionProposal, AiHandle, Message, Phase, Protocol, Role, redact_secret};
+use cairn_ai::{
+    ActionProposal, AiHandle, Message, Phase, Protocol, QuestionAnswer, Role, UserQuestion,
+    redact_secret,
+};
 use cairn_core::Context as CoreContext;
 use cairn_kube::object::jstr;
 use cairn_ui::theme::{FONT_MONO, palette};
@@ -24,6 +28,7 @@ use gpui_kit::{
 };
 
 use crate::app::Cairn;
+use super::markdown;
 
 pub struct AssistantView {
     workbench: WeakEntity<Cairn>,
@@ -38,6 +43,11 @@ pub struct AssistantView {
     protocol_menu_open: bool,
     settings_open: bool,
     armed: Option<u64>,
+    /// Request id of the question currently rendered, so a new batch resets
+    /// the option selections and custom inputs exactly once.
+    question_request: Option<String>,
+    question_selected: Vec<BTreeSet<String>>,
+    question_inputs: Vec<Entity<TextBox>>,
     scroll: ScrollHandle,
     poll: Option<gpui_kit::Task<()>>,
     pending: Option<String>,
@@ -171,6 +181,9 @@ impl AssistantView {
             protocol_menu_open: false,
             settings_open,
             armed: None,
+            question_request: None,
+            question_selected: Vec::new(),
+            question_inputs: Vec::new(),
             scroll: ScrollHandle::new(),
             poll: None,
             pending: std::env::var("CAIRN_AI_PROMPT").ok(),
@@ -547,6 +560,178 @@ impl AssistantView {
             .into_any_element()
     }
 
+    /// A native `ask_user_question` batch. Options are chips; every question
+    /// also accepts free text. One Answer button submits the whole batch.
+    fn question_card(
+        &self,
+        question: &UserQuestion,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let request_id = question.request_id.clone();
+        let questions = question.questions.clone();
+        let mut rows = Vec::new();
+        for (index, item) in question.questions.iter().enumerate() {
+            let mut chips = Vec::new();
+            for option in &item.options {
+                let label = option.clone();
+                let selected = self
+                    .question_selected
+                    .get(index)
+                    .map(|set| set.contains(&label))
+                    .unwrap_or(false);
+                let multi = item.multi;
+                chips.push(
+                    div()
+                        .id(gpui_kit::SharedString::from(format!(
+                            "ai-question-{index}-{label}"
+                        )))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(if selected { p.accent } else { p.border })
+                        .when(selected, |el| el.bg(p.accent_soft))
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .text_color(if selected { p.accent } else { p.text_muted })
+                        .child(label.clone())
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(set) = this.question_selected.get_mut(index) {
+                                    if multi {
+                                        if !set.remove(&label) {
+                                            set.insert(label.clone());
+                                        }
+                                    } else {
+                                        set.clear();
+                                        set.insert(label.clone());
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                );
+            }
+            rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(item.text.clone()),
+                    )
+                    .when_some(item.detail.clone(), |el, detail| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(p.text_faint)
+                                .child(detail),
+                        )
+                    })
+                    .when(!chips.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .children(chips),
+                        )
+                    })
+                    .when_some(self.question_inputs.get(index).cloned(), |el, input| {
+                        el.child(input)
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .flex_shrink_0()
+            .id("ai-question-card")
+            .max_h(px(300.0))
+            .overflow_y_scroll()
+            .bg(p.purple.opacity(0.08))
+            .border_t_1()
+            .border_color(p.purple.opacity(0.45))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(IconName::Sparkles, 12.0, p.purple))
+                    .child(
+                        div()
+                            .text_size(px(10.0)
+                            )
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.purple)
+                            .child("The assistant needs your input"),
+                    ),
+            )
+            .children(rows)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("ai-question-answer")
+                            .flex()
+                            .items_center()
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(4.0))
+                            .bg(p.accent)
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(p.bg)
+                            .child("Answer")
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    let custom = this
+                                        .question_inputs
+                                        .iter()
+                                        .map(|input| input.read(cx).text().to_string())
+                                        .collect::<Vec<_>>();
+                                    let answers = questions
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(index, item)| QuestionAnswer {
+                                            id: item.id.clone(),
+                                            selected: this
+                                                .question_selected
+                                                .get(index)
+                                                .map(|set| set.iter().cloned().collect())
+                                                .unwrap_or_default(),
+                                            custom: custom.get(index).cloned(),
+                                        })
+                                        .collect();
+                                    if let Some(handle) = this.handle() {
+                                        let _ = handle.answer(&request_id, answers);
+                                    }
+                                    this.question_request = None;
+                                    this.question_selected.clear();
+                                    this.question_inputs.clear();
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn last_scroll_to_bottom(&self) {
         self.scroll.scroll_to_bottom();
     }
@@ -786,6 +971,7 @@ impl AssistantView {
         &self,
         message: &Message,
         streaming: bool,
+        window: &gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
@@ -842,7 +1028,15 @@ impl AssistantView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(prose(&message.text, p, streaming))
+                            .when(!message.reasoning.is_empty(), |el| {
+                                el.child(reasoning_block(&message.reasoning, p))
+                            })
+                            .child(markdown::render(
+                                &message.text,
+                                p,
+                                window,
+                                streaming,
+                            ))
                             .children(action),
                     )
                     .into_any_element()
@@ -852,7 +1046,7 @@ impl AssistantView {
 }
 
 impl Render for AssistantView {
-    fn render(&mut self, _window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         if let Some(draft) = self.draft.take() {
             self.input
                 .update(cx, |input, cx| input.set_text(draft.clone(), cx));
@@ -901,6 +1095,28 @@ impl Render for AssistantView {
                 .into_any_element();
         };
         let state = handle.state();
+        // A new question batch owns fresh selections and inputs. Creating the
+        // fields here (rather than in the bridge thread) keeps every GPUI
+        // entity on the UI thread.
+        if let Some(question) = state.pending_question.clone() {
+            if self.question_request.as_deref() != Some(question.request_id.as_str()) {
+                self.question_request = Some(question.request_id.clone());
+                self.question_selected = vec![BTreeSet::new(); question.questions.len()];
+                self.question_inputs = question
+                    .questions
+                    .iter()
+                    .map(|_| cx.new(|cx| TextBox::new("Or type a custom answer…", cx)))
+                    .collect();
+            }
+        } else if self.question_request.is_some() {
+            self.question_request = None;
+            self.question_selected.clear();
+            self.question_inputs.clear();
+        }
+        let question_card = state
+            .pending_question
+            .as_ref()
+            .map(|question| self.question_card(question, cx));
         if state.phase.is_working() {
             self.ensure_poll(cx);
         }
@@ -1336,7 +1552,7 @@ impl Render for AssistantView {
             let streaming = state.phase == Phase::Busy
                 && message.role == Role::Assistant
                 && Some(message.id) == streaming_id;
-            rows.push(self.render_message(message, streaming, cx));
+            rows.push(self.render_message(message, streaming, window, cx));
         }
         if state.phase.is_busy() {
             rows.push(
@@ -1504,6 +1720,7 @@ impl Render for AssistantView {
             .when(self.mention_open, |el| {
                 el.child(self.mention_picker(&mention_options, cx))
             })
+            .when_some(question_card, |el, card| el.child(card))
             .when_some(pending_action, |el, (message_id, action, failure)| {
                 let armed = self.armed == Some(message_id);
                 let color = if failure.is_some() || armed {
@@ -1556,18 +1773,22 @@ impl Render for AssistantView {
                                         .on_mouse_down(
                                             gpui_kit::MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
-                                                if this.armed == Some(message_id) {
-                                                    if let Some(handle) = this.handle() {
-                                                        let _ =
-                                                            this.workbench.update(cx, |workbench, cx| {
+                                                if armed {
+                                                    let accepted = if let Some(handle) = this.handle() {
+                                                        this.workbench
+                                                            .update(cx, |workbench, cx| {
                                                                 workbench.apply_ai_action_tracked(
                                                                     action.clone(),
                                                                     Some((handle, message_id)),
                                                                     cx,
-                                                                );
-                                                            });
-                                                    }
-                                                    this.armed = None;
+                                                                )
+                                                            })
+                                                            .unwrap_or(false)
+                                                    } else {
+                                                        false
+                                                    };
+                                                    this.armed =
+                                                        if accepted { None } else { Some(message_id) };
                                                 } else {
                                                     this.armed = Some(message_id);
                                                 }
@@ -1689,6 +1910,36 @@ fn remove_mention_token(text: &str) -> String {
 }
 
 /// A small, dependency-free Markdown surface: paragraphs and fenced code.
+/// The model's working notes, kept visually separate from the answer. It is
+/// shown while streaming and after the turn: an operator deciding whether to
+/// trust a proposal needs to see what the assistant looked at.
+fn reasoning_block(text: &str, p: cairn_ui::theme::Palette) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .mb(px(6.0))
+        .pl(px(8.0))
+        .border_l_2()
+        .border_color(p.purple.opacity(0.45))
+        .child(
+            div()
+                .text_size(px(9.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(p.purple)
+                .child("REASONING"),
+        )
+        .child(
+            div()
+                .id("ai-reasoning")
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .text_size(px(10.5))
+                .text_color(p.text_muted)
+                .child(text.trim().to_string()),
+        )
+        .into_any_element()
+}
+
 fn prose(text: &str, p: cairn_ui::theme::Palette, streaming: bool) -> AnyElement {
     let parts: Vec<&str> = text.split("```").collect();
     let mut blocks: Vec<AnyElement> = Vec::new();
@@ -1898,17 +2149,29 @@ fn action_card(
                                 if applied {
                                     return;
                                 }
-                                if this.armed == Some(message_id) {
-                                    if let Some(handle) = this.handle() {
-                                        let _ = this.workbench.update(cx, |workbench, cx| {
-                                            workbench.apply_ai_action_tracked(
-                                                action.clone(),
-                                                Some((handle, message_id)),
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                    this.armed = None;
+                                // The label the operator clicked is the
+                                // authority: "Confirm write" always executes.
+                                // Comparing against live state made a second
+                                // click arm again after any intervening render.
+                                if armed {
+                                    let accepted = if let Some(handle) = this.handle() {
+                                        this.workbench
+                                            .update(cx, |workbench, cx| {
+                                                workbench.apply_ai_action_tracked(
+                                                    action.clone(),
+                                                    Some((handle, message_id)),
+                                                    cx,
+                                                )
+                                            })
+                                            .unwrap_or(false)
+                                    } else {
+                                        false
+                                    };
+                                    // A preflight refusal keeps the button in
+                                    // Confirm state. Resetting it made a real
+                                    // refusal look like the two states were
+                                    // toggling forever.
+                                    this.armed = if accepted { None } else { Some(message_id) };
                                 } else {
                                     this.armed = Some(message_id);
                                 }

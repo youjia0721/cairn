@@ -268,11 +268,92 @@ pub enum Role {
     Notice,
 }
 
+/// One `ask_user_question` batch from the runtime. The runtime blocks until
+/// the UI answers, so this is state, not a transient event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserQuestion {
+    pub request_id: String,
+    pub questions: Vec<QuestionItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionItem {
+    pub id: String,
+    pub text: String,
+    pub detail: Option<String>,
+    pub options: Vec<String>,
+    pub multi: bool,
+}
+
+impl UserQuestion {
+    pub fn from_value(request_id: String, value: &Value) -> Option<UserQuestion> {
+        let items = value.as_array()?;
+        let mut questions = Vec::new();
+        for item in items {
+            let id = item.get("id").and_then(Value::as_str)?.to_string();
+            let text = ["question", "text", "prompt", "title"]
+                .iter()
+                .find_map(|key| item.get(*key).and_then(Value::as_str))
+                .unwrap_or("The assistant needs an answer")
+                .to_string();
+            let detail = item
+                .get("detail")
+                .or_else(|| item.get("description"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let options = item
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|options| {
+                    options
+                        .iter()
+                        .filter_map(|option| match option {
+                            Value::String(label) => Some(label.clone()),
+                            Value::Object(map) => ["label", "value", "title", "text"]
+                                .iter()
+                                .find_map(|key| map.get(*key).and_then(Value::as_str))
+                                .map(str::to_string),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let multi = ["multiple", "multiSelect", "multi_select", "multi"]
+                .iter()
+                .any(|key| item.get(*key).and_then(Value::as_bool).unwrap_or(false));
+            questions.push(QuestionItem {
+                id,
+                text,
+                detail,
+                options,
+                multi,
+            });
+        }
+        if questions.is_empty() {
+            None
+        } else {
+            Some(UserQuestion {
+                request_id,
+                questions,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestionAnswer {
+    pub id: String,
+    pub selected: Vec<String>,
+    pub custom: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Message {
     pub id: u64,
     pub role: Role,
     pub text: String,
+    /// Streamed reasoning/thinking text, kept separate from the answer.
+    pub reasoning: String,
     pub action: Option<ActionProposal>,
     pub applied: bool,
     /// Set when a live write was dispatched but the API rejected it. The card
@@ -293,6 +374,9 @@ pub struct AiState {
     pub runtime: Option<String>,
     /// True when the managed venv (or an external CAIRN_PYTHON) imports the SDK.
     pub runtime_ready: bool,
+    /// A question the runtime is waiting on; the composer is replaced by the
+    /// answer card until it is answered.
+    pub pending_question: Option<UserQuestion>,
 }
 
 impl Default for AiState {
@@ -307,6 +391,7 @@ impl Default for AiState {
             error: None,
             runtime: None,
             runtime_ready: false,
+            pending_question: None,
         }
     }
 }
@@ -919,6 +1004,7 @@ impl AiHandle {
                 id,
                 role: Role::User,
                 text: question.trim().to_string(),
+                reasoning: String::new(),
                 action: None,
                 applied: false,
                 failure: None,
@@ -958,6 +1044,7 @@ impl AiHandle {
                 id: self.0.next_message.fetch_add(1, Ordering::SeqCst),
                 role: Role::Notice,
                 text: "request cancelled; DSH restarted".into(),
+                reasoning: String::new(),
                 action: None,
                 applied: false,
                 failure: None,
@@ -969,6 +1056,38 @@ impl AiHandle {
         } else {
             self.0.state.lock().phase = Phase::NeedsKey;
         }
+    }
+
+    /// Send the UI's answer to a pending `ask_user_question` batch. The
+    /// sidecar is blocked in its question handler; this releases it.
+    pub fn answer(&self, request_id: &str, answers: Vec<QuestionAnswer>) -> Result<(), String> {
+        let payload = json!({
+            "op": "answer",
+            "request_id": request_id,
+            "answers": answers.into_iter().map(|answer| {
+                let mut value = json!({
+                    "id": answer.id,
+                    "selected": answer.selected,
+                });
+                if let Some(custom) = answer.custom.filter(|text| !text.trim().is_empty()) {
+                    value["custom"] = Value::String(custom);
+                }
+                value
+            }).collect::<Vec<_>>(),
+        });
+        let mut guard = self.0.bridge.lock();
+        let Some(bridge) = guard.as_mut() else {
+            return Err("DSH bridge is not running".into());
+        };
+        bridge.send(&payload)?;
+        drop(guard);
+        if let Some(question) = self.0.state.lock().pending_question.as_ref() {
+            if question.request_id == request_id {
+                self.0.state.lock().pending_question = None;
+            }
+        }
+        self.bump();
+        Ok(())
     }
 
     pub fn mark_applied(&self, message_id: u64) {
@@ -1027,6 +1146,7 @@ impl AiHandle {
                 id: self.0.next_message.fetch_add(1, Ordering::SeqCst),
                 role: Role::Notice,
                 text: message,
+                reasoning: String::new(),
                 action: None,
                 applied: false,
                 failure: None,
@@ -1117,6 +1237,7 @@ fn apply_final(
             id: next_message.fetch_add(1, Ordering::SeqCst),
             role: Role::Assistant,
             text,
+            reasoning: String::new(),
             action,
             applied: false,
             failure: None,
@@ -1134,6 +1255,7 @@ fn apply_final(
             id: next_message.fetch_add(1, Ordering::SeqCst),
             role: Role::Notice,
             text: format!("{reason}. The sidecar reported no further detail."),
+            reasoning: String::new(),
             action: None,
             applied: false,
             failure: None,
@@ -1160,7 +1282,9 @@ impl Inner {
             }
             BridgeEvent::Started { .. } => {
                 *self.streaming.lock() = None;
-                self.state.lock().phase = Phase::Busy;
+                let mut state = self.state.lock();
+                state.phase = Phase::Busy;
+                state.pending_question = None;
             }
             BridgeEvent::Delta { text, .. } => {
                 if text.is_empty() {
@@ -1177,6 +1301,7 @@ impl Inner {
                             id,
                             role: Role::Assistant,
                             text: String::new(),
+                            reasoning: String::new(),
                             action: None,
                             applied: false,
                             failure: None,
@@ -1192,10 +1317,52 @@ impl Inner {
                 }
                 state.phase = Phase::Busy;
             }
+            BridgeEvent::Reasoning { text, .. } => {
+                if text.is_empty() {
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                let mut streaming = self.streaming.lock();
+                let message_id = match *streaming {
+                    Some(id) => id,
+                    None => {
+                        let id = self.next_message.fetch_add(1, Ordering::SeqCst);
+                        let mut state = self.state.lock();
+                        state.messages.push(Message {
+                            id,
+                            role: Role::Assistant,
+                            text: String::new(),
+                            reasoning: String::new(),
+                            action: None,
+                            applied: false,
+                            failure: None,
+                        });
+                        state.phase = Phase::Busy;
+                        *streaming = Some(id);
+                        id
+                    }
+                };
+                let mut state = self.state.lock();
+                if let Some(message) = state.messages.iter_mut().find(|m| m.id == message_id) {
+                    message.reasoning.push_str(&text);
+                }
+                state.phase = Phase::Busy;
+            }
+            BridgeEvent::Question {
+                request_id,
+                questions,
+            } => {
+                if let Some(question) = UserQuestion::from_value(request_id, &questions) {
+                    let mut state = self.state.lock();
+                    state.pending_question = Some(question);
+                    state.phase = Phase::Busy;
+                }
+            }
             BridgeEvent::Final { text, finish } => {
                 let mut streaming = self.streaming.lock();
                 let mut state = self.state.lock();
                 apply_final(&mut state, &mut streaming, text, &finish, &self.next_message);
+                state.pending_question = None;
             }
             BridgeEvent::Error { message, fatal } => {
                 let mut streaming = self.streaming.lock();
@@ -1207,11 +1374,13 @@ impl Inner {
                         .retain(|m| !(m.id == id && m.text.trim().is_empty()));
                 }
                 state.error = Some(message.clone());
+                state.pending_question = None;
                 state.phase = if fatal { Phase::Error } else { Phase::Ready };
                 state.messages.push(Message {
                     id: self.next_message.fetch_add(1, Ordering::SeqCst),
                     role: Role::Notice,
                     text: message,
+                    reasoning: String::new(),
                     action: None,
                     applied: false,
                     failure: None,
@@ -1222,6 +1391,7 @@ impl Inner {
                     id: self.next_message.fetch_add(1, Ordering::SeqCst),
                     role: Role::Notice,
                     text: message,
+                    reasoning: String::new(),
                     action: None,
                     applied: false,
                     failure: None,
@@ -1386,6 +1556,7 @@ mod tests {
             id: 1,
             role: Role::Assistant,
             text: String::new(),
+            reasoning: String::new(),
             action: None,
             applied: false,
             failure: None,
@@ -1422,6 +1593,7 @@ mod tests {
             id: 1,
             role: Role::Assistant,
             text: "partial".into(),
+            reasoning: String::new(),
             action: None,
             applied: false,
             failure: None,
