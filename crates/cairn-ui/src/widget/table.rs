@@ -9,6 +9,7 @@ use gpui_kit::{
     App, CursorStyle, MouseButton, Rgba, SharedString, UniformListScrollHandle, Window, div,
     prelude::*, px, uniform_list,
 };
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 
 use crate::theme::{FONT_MONO, FONT_UI, HEADER_HEIGHT, ROW_HEIGHT, palette};
 
@@ -257,6 +258,7 @@ where
     // The container owns the height; the list fills it. Without this the list
     // sizes to its content and pushes the status bar out of the window.
     div()
+        .relative()
         .flex()
         .flex_grow(1.0)
         .min_h_0()
@@ -305,6 +307,11 @@ where
     .flex_grow(1.0)
     .size_full()
     .track_scroll(&scroll),
+        )
+        .child(
+            Scrollbar::vertical(&scroll)
+                .mode(ScrollbarMode::Always)
+                .viewport_from_layout(),
         )
 }
 
