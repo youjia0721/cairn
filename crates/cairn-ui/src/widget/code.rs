@@ -17,9 +17,14 @@ pub fn yaml_view(
     text: &str,
     scroll: UniformListScrollHandle,
 ) -> impl IntoElement {
-    let lines: Vec<Vec<(String, Rgba)>> = text
+    let lines: Vec<Vec<(String, Rgba, bool)>> = text
         .lines()
-        .map(|line| highlight_line(line, palette(cx)))
+        .map(|line| {
+            highlight_line(line, palette(cx))
+                .into_iter()
+                .map(|(text, color)| (text, color, false))
+                .collect()
+        })
         .collect();
     code_body(cx, "yaml", lines, scroll, true)
 }
@@ -27,7 +32,7 @@ pub fn yaml_view(
 pub fn code_body(
     cx: &App,
     id: &'static str,
-    lines: Vec<Vec<(String, Rgba)>>,
+    lines: Vec<Vec<(String, Rgba, bool)>>,
     scroll: UniformListScrollHandle,
     gutter: bool,
 ) -> impl IntoElement {
@@ -75,10 +80,14 @@ pub fn code_body(
                                     .pl(px(6.0))
                                     .text_size(px(12.0))
                                     .font_family(FONT_MONO)
-                                    .children(spans.iter().map(|(text, color)| {
+                                    .children(spans.iter().map(|(text, color, highlight)| {
                                         div()
                                             .flex_shrink_0()
-                                            .text_color(*color)
+                                            .when(*highlight, |el| {
+                                                el.bg(p.warning.opacity(0.22))
+                                                    .text_color(p.warning)
+                                            })
+                                            .when(!*highlight, |el| el.text_color(*color))
                                             .child(SharedString::from(text.clone()))
                                     })),
                             ),
@@ -196,26 +205,79 @@ pub fn log_view(
     id: &'static str,
     lines: &[LogLine],
     scroll: UniformListScrollHandle,
+    query: &str,
 ) -> impl IntoElement {
     let p = palette(cx);
-    let rows: Vec<Vec<(String, Rgba)>> = lines
+    let query = query.trim();
+    let rows: Vec<Vec<(String, Rgba, bool)>> = lines
         .iter()
         .map(|line| {
-            let mut spans: Vec<(String, Rgba)> = Vec::new();
+            let mut raw: Vec<(String, Rgba)> = Vec::new();
             // Timestamp prefix, if the line starts with one.
             if let Some(space) = line.text.find(' ') {
                 let (head, rest) = line.text.split_at(space);
                 if head.contains('T') || head.contains(':') {
-                    spans.push((head.to_string(), p.text_faint));
-                    spans.push((rest.to_string(), line.level.color(p)));
-                    return spans;
+                    raw.push((head.to_string(), p.text_faint));
+                    raw.push((rest.to_string(), line.level.color(p)));
+                } else {
+                    raw.push((line.text.clone(), line.level.color(p)));
                 }
+            } else {
+                raw.push((line.text.clone(), line.level.color(p)));
             }
-            spans.push((line.text.clone(), line.level.color(p)));
+            let mut spans: Vec<(String, Rgba, bool)> = Vec::new();
+            for (text, color) in raw {
+                push_highlighted(&text, color, query, &mut spans);
+            }
             spans
         })
         .collect();
     code_body(cx, id, rows, scroll, false)
+}
+
+/// Split one span around case-insensitive matches, marking the matched pieces
+/// for a background highlight. Falls back to the unhighlighted span if a
+/// lowercased index does not land on a valid UTF-8 boundary.
+fn push_highlighted(
+    text: &str,
+    color: Rgba,
+    query: &str,
+    out: &mut Vec<(String, Rgba, bool)>,
+) {
+    if query.is_empty() {
+        out.push((text.to_string(), color, false));
+        return;
+    }
+    let haystack = text.to_lowercase();
+    let needle = query.to_lowercase();
+    let mut cursor = 0;
+    for (index, _) in haystack.match_indices(&needle) {
+        if index < cursor {
+            continue;
+        }
+        let end = index + needle.len();
+        let (Some(before), Some(found), Some(after)) = (
+            text.get(cursor..index),
+            text.get(index..end),
+            text.get(end..),
+        ) else {
+            out.push((text.to_string(), color, false));
+            return;
+        };
+        if !before.is_empty() {
+            out.push((before.to_string(), color, false));
+        }
+        out.push((found.to_string(), color, true));
+        cursor = end;
+        if after.is_empty() {
+            return;
+        }
+    }
+    if let Some(rest) = text.get(cursor..) {
+        if !rest.is_empty() {
+            out.push((rest.to_string(), color, false));
+        }
+    }
 }
 
 /// A horizontal rule with a label, used to separate sections of a log.
@@ -235,4 +297,36 @@ pub fn rule(cx: &App, label: impl Into<SharedString>) -> impl IntoElement {
                 .child(label.into()),
         )
         .child(div().flex_1().h(px(1.0)).bg(p.border))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlights_are_case_insensitive_and_keep_the_rest_plain() {
+        let mut spans = Vec::new();
+        push_highlighted("ERROR: connection reset", gpui_kit::rgb(0xffffff), "error", &mut spans);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].0, "ERROR");
+        assert!(spans[0].2);
+        assert_eq!(spans[1].0, ": connection reset");
+        assert!(!spans[1].2);
+    }
+
+    #[test]
+    fn every_match_is_highlighted() {
+        let mut spans = Vec::new();
+        push_highlighted("retry retry retry", gpui_kit::rgb(0xffffff), "retry", &mut spans);
+        assert_eq!(spans.iter().filter(|span| span.2).count(), 3);
+        assert_eq!(spans.iter().filter(|span| !span.2).count(), 2);
+    }
+
+    #[test]
+    fn no_query_leaves_the_span_alone() {
+        let mut spans = Vec::new();
+        push_highlighted("a line", gpui_kit::rgb(0xffffff), "", &mut spans);
+        assert_eq!(spans.len(), 1);
+        assert!(!spans[0].2);
+    }
 }

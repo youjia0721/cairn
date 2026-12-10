@@ -12,8 +12,8 @@ use cairn_ui::theme::{FONT_MONO, palette};
 use cairn_ui::widget::code::{LogLevel, LogLine, log_view};
 use cairn_ui::widget::{badge, dot, icon, icon_button};
 use gpui_kit::{
-    AnyElement, App, Entity, MouseButton, Render, UniformListScrollHandle, WeakEntity, Window, div,
-    prelude::*, px,
+    AnyElement, App, Entity, MouseButton, Render, ScrollStrategy, UniformListScrollHandle,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_kit::assets::IconName;
 
@@ -39,6 +39,9 @@ pub struct LogsView {
     pending_first_fetch: bool,
     started: Instant,
     shown: usize,
+    /// Scroll to the newest line after the next batch. Set by fetches and by
+    /// demo growth; cleared once the list has been asked to scroll.
+    auto_scroll: bool,
     lines: Vec<LogLine>,
     filter: Entity<cairn_ui::widget::TextBox>,
     scroll: UniformListScrollHandle,
@@ -61,7 +64,10 @@ impl LogsView {
         let weak = cx.entity().downgrade();
         filter.update(cx, |text_box, _| {
             text_box.set_on_change(Box::new(move |_, _, cx| {
-                let _ = weak.update(cx, |_, cx| cx.notify());
+                let _ = weak.update(cx, |this, cx| {
+                    this.auto_scroll = true;
+                    cx.notify();
+                });
             }));
         });
         // Both values come from the coeffects injected by `open`. Reading the
@@ -85,6 +91,7 @@ impl LogsView {
             pending_first_fetch: live,
             started: Instant::now(),
             shown: 40,
+            auto_scroll: true,
             lines: Vec::new(),
             filter,
             scroll: UniformListScrollHandle::new(),
@@ -152,6 +159,7 @@ impl LogsView {
                 match result {
                     Ok(text) => {
                         this.lines = parse_live_lines(&text);
+                        this.auto_scroll = true;
                         this.error = None;
                     }
                     Err(error) => {
@@ -200,6 +208,7 @@ impl LogsView {
         if target != self.shown || self.lines.is_empty() {
             self.shown = target;
             self.lines = synth_logs(&self.pod, target);
+            self.auto_scroll = self.following;
         }
         let _ = cx;
     }
@@ -216,7 +225,8 @@ impl Render for LogsView {
         }
         let p = palette(cx);
         self.refresh_lines(cx);
-        let query = self.filter.read(cx).text().to_lowercase();
+        let raw_query = self.filter.read(cx).text().to_string();
+        let query = raw_query.to_lowercase();
         let visible: Vec<LogLine> = if query.is_empty() {
             self.lines.clone()
         } else {
@@ -236,10 +246,19 @@ impl Render for LogsView {
             .count();
         let header = self.header(&p, visible.len(), errors, warnings, cx);
         let status = self.status_bar(&p, cx);
+        // Opening the pane lands on the newest line, and follow mode keeps
+        // landing there. The flag is one-shot, so scrolling up is not undone
+        // on the next repaint.
+        if self.auto_scroll && self.following && !visible.is_empty() {
+            self.scroll
+                .scroll_to_item(visible.len() - 1, ScrollStrategy::Bottom);
+            self.auto_scroll = false;
+        }
         let body = if visible.is_empty() {
             self.empty_body(&p)
         } else {
-            log_view(cx, "logs-body", &visible, self.scroll.clone()).into_any_element()
+            log_view(cx, "logs-body", &visible, self.scroll.clone(), &raw_query)
+                .into_any_element()
         };
         let mut root = div()
             .flex()

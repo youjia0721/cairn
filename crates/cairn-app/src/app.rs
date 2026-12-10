@@ -8,8 +8,8 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext, Context, Entity, FocusHandle, IntoElement, KeyBinding,
-    MouseButton, Render, SharedString, Window, actions, div, prelude::*, px,
+    AnyElement, AnyView, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, Render, SharedString, Window, actions, div, prelude::*, px,
 };
 use gpui_kit::assets::IconName;
 
@@ -110,6 +110,11 @@ pub struct Cairn {
     ai_drag: Option<(f32, f32)>,
     ai_open: bool,
     ai_view: Option<Entity<views::assistant::AssistantView>>,
+    /// Horizontal offset of the tab strip, driven by its arrows.
+    tab_scroll: gpui_kit::ScrollHandle,
+    /// Last tab count the strip laid out, used to schedule one follow-up
+    /// repaint so the arrow enabled state can see the new max offset.
+    tab_count_seen: usize,
     toast: Option<(String, u8, Instant)>,
     last_version: u64,
     /// Last connection-status revision seen, so a connection that succeeds or
@@ -366,6 +371,8 @@ impl Cairn {
             ai_drag: None,
             ai_open: false,
             ai_view: None,
+            tab_scroll: gpui_kit::ScrollHandle::new(),
+            tab_count_seen: 0,
             toast: None,
             last_version: 0,
             last_status: 0,
@@ -2603,7 +2610,7 @@ impl Cairn {
             )
     }
 
-    fn tabstrip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tabstrip(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs: Vec<TabItem> = self
             .workspace
             .tabs
@@ -2618,31 +2625,90 @@ impl Cairn {
                 .pinned_maybe(tab.pinned)
             })
             .collect();
+        if self.tab_count_seen != tabs.len() {
+            self.tab_count_seen = tabs.len();
+            // `max_offset` is only known after layout. Repaint once so the
+            // arrows do not stay dim after a tab first overflows the strip.
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(30))
+                    .await;
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
         let active = self.workspace.active.clone();
         let weak_select = cx.entity().downgrade();
         let weak_close = weak_select.clone();
+        let tab_scroll = self.tab_scroll.clone();
+        let tab_palette = palette(cx);
+        let tabs_weak = cx.entity().downgrade();
+        let offset = f32::from(tab_scroll.offset().x);
+        let max_offset = f32::from(tab_scroll.max_offset().x);
+        let can_left = offset > 1.0;
+        let can_right = offset < max_offset - 1.0;
+        let arrow = |id: &'static str, icon_name: IconName, enabled: bool, delta: f32, scroll: gpui_kit::ScrollHandle| {
+            let weak = tabs_weak.clone();
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(TABBAR_HEIGHT))
+                .flex_shrink_0()
+                .text_color(if enabled { tab_palette.text_muted } else { tab_palette.text_faint.opacity(0.35) })
+                .when(enabled, |el| {
+                    el.cursor_pointer().hover(|style| style.bg(tab_palette.hover))
+                })
+                .on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    move |_, _, cx| {
+                        if !enabled {
+                            return;
+                        }
+                        let current = f32::from(scroll.offset().x);
+                        let max = f32::from(scroll.max_offset().x);
+                        let next = (current + delta).clamp(0.0, max);
+                        scroll.set_offset(gpui_kit::point(px(next), px(0.0)));
+                        let _ = weak.update(cx, |_, cx| cx.notify());
+                    },
+                )
+                .child(cairn_ui::widget::icon(icon_name, 11.0, if enabled { tab_palette.text_muted } else { tab_palette.text_faint.opacity(0.35) }))
+        };
         div()
             .flex()
             .flex_row()
             .items_end()
+            .min_w_0()
             .bg(palette(cx).bg)
-            .child(cairn_ui::widget::tab_strip(
-                cx,
-                &tabs,
-                active.as_deref(),
-                move |id: SharedString, _window: &mut Window, cx: &mut App| {
-                    let _ = weak_select.update(cx, |this, cx| {
-                        this.workspace.active = Some(id.to_string());
-                        cx.notify();
-                    });
-                },
-                move |id: SharedString, _window: &mut Window, cx: &mut App| {
-                    let _ = weak_close.update(cx, |this, cx| {
-                        this.close(&id, cx);
-                    });
-                },
-            ))
-            .child(div().flex_1())
+            .child(arrow("tabs-left", IconName::ChevronLeft, can_left, -160.0, tab_scroll.clone()))
+            .child(
+                div()
+                    .id("tab-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tab_scroll)
+                    .child(cairn_ui::widget::tab_strip(
+                        cx,
+                        &tabs,
+                        active.as_deref(),
+                        move |id: SharedString, _window: &mut Window, cx: &mut App| {
+                            let _ = weak_select.update(cx, |this, cx| {
+                                this.workspace.active = Some(id.to_string());
+                                cx.notify();
+                            });
+                        },
+                        move |id: SharedString, _window: &mut Window, cx: &mut App| {
+                            let _ = weak_close.update(cx, |this, cx| {
+                                this.close(&id, cx);
+                            });
+                        },
+                    )),
+            )
+            .child(arrow("tabs-right", IconName::ChevronRight, can_right, 160.0, tab_scroll))
             .child(
                 div()
                     .flex()

@@ -147,6 +147,9 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 **Browse and act**
 
 - The object drawer's title has a copy button for the resource name, next to the close control.
+- Pod logs open on the newest line. The filter highlights every match in place, with the rest of the
+  line left readable. The tab strip has left/right arrows that light up only when the open tabs
+  overflow; they scroll the strip a page at a time.
 - Resource tables with columns, sorting, filtering, namespace scoping and per-kind column
   preferences that survive restarts. Drag any header divider to resize a column; widths are
   remembered per kind. The namespace filter is searchable and multi-select, and both topbar

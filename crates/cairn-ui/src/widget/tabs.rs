@@ -66,7 +66,6 @@ where
         .flex_row()
         .items_end()
         .h(px(TABBAR_HEIGHT))
-        .w_full()
         .flex_shrink_0()
         .bg(p.bg)
         .border_b_1()
