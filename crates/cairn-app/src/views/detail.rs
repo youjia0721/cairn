@@ -373,6 +373,11 @@ impl Render for DetailView {
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child(resource.name.clone()),
                     )
+                    .child(copy_button(
+                        format!("copy-resource-name-{}", resource.uid),
+                        resource.name.clone(),
+                        p.text_faint,
+                    ))
                     .child(icon_button(
                         "close-detail",
                         IconName::X,

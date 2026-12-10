@@ -171,6 +171,25 @@ def failure_detail(events):
     return None
 
 
+def collect_reasoning(value, out, depth=0):
+    """Pull reasoning text from a final assistant message when the provider did
+    not expose streamed reasoning chunks. Bounded, so a huge tool result cannot
+    stall the bridge."""
+    if depth > 6:
+        return
+    if isinstance(value, dict):
+        kind = str(value.get("type") or "")
+        text = value.get("text") or value.get("reasoning") or value.get("thinking")
+        if ("reasoning" in kind or "thinking" in kind) and isinstance(text, str) and text.strip():
+            out.append(text)
+        for key, child in value.items():
+            if key in ("content", "blocks", "message", "data"):
+                collect_reasoning(child, out, depth + 1)
+    elif isinstance(value, list):
+        for child in value:
+            collect_reasoning(child, out, depth + 1)
+
+
 def run_turn(harness, text, on_stream):
     """Run one turn, attaching to the persisted session when it already exists.
 
@@ -257,7 +276,45 @@ def handle_prompt(message):
 def run_prompt(message):
     pid = message.get("id")
     text = message.get("text") or ""
+    saw_reasoning = [False]
     emit(event="started", id=pid)
+    def emit_record(record):
+        """Accept both raw StreamChunks and the packed records in
+        `assistant/attempt` (`text-chunks` / `reasoning-chunks`)."""
+        if not isinstance(record, dict):
+            return
+        rtype = str(record.get("type") or "")
+        if rtype == "chunk":
+            emit_record(record.get("chunk"))
+            return
+        if rtype in ("reasoning-chunks", "thinking-chunks", "text-chunks"):
+            texts = record.get("texts")
+            if not isinstance(texts, list):
+                texts = [record.get("text") or ""]
+            reasoning = "reasoning" in rtype or "thinking" in rtype
+            for piece in texts:
+                if isinstance(piece, str) and piece:
+                    if reasoning:
+                        saw_reasoning[0] = True
+                    emit(event="reasoning" if reasoning else "delta", id=pid, text=piece)
+            return
+        emit_chunk(record)
+
+    def emit_chunk(chunk):
+        if not isinstance(chunk, dict):
+            return
+        ctype = str(chunk.get("type") or "")
+        piece = chunk.get("text") or chunk.get("reasoning") or chunk.get("thinking") or ""
+        if not isinstance(piece, str) or not piece:
+            return
+        if "reasoning" in ctype or "thinking" in ctype:
+            saw_reasoning[0] = True
+            emit(event="reasoning", id=pid, text=piece)
+            return
+        if ctype != "text-delta":
+            return
+        emit(event="delta", id=pid, text=piece)
+
     if echo:
         emit(event="notice", message="offline echo mode: no model was called")
         body = (
@@ -273,11 +330,14 @@ def run_prompt(message):
             '"name":"api-7f9c","reason":"demo of the confirmation path"}\n'
             "```"
         ) % len(text)
-        emit(
-            event="reasoning",
-            id=pid,
-            text="Reading the cluster context. Checking the target namespace and whether the "
-            "write is reversible before proposing anything.\n",
+        emit_record(
+            {
+                "type": "reasoning-chunks",
+                "texts": [
+                    "Reading the cluster context. Checking the target namespace and whether ",
+                    "the write is reversible before proposing anything.\n",
+                ],
+            }
         )
         if os.environ.get("CAIRN_AI_ECHO_QUESTION") == "1":
             answer = ask_user(
@@ -307,20 +367,6 @@ def run_prompt(message):
         emit(event="final", id=pid, text=body, finish_reason="completed")
         return
 
-    def emit_chunk(chunk):
-        if not isinstance(chunk, dict):
-            return
-        ctype = str(chunk.get("type") or "")
-        piece = chunk.get("text") or chunk.get("reasoning") or chunk.get("thinking") or ""
-        if not isinstance(piece, str) or not piece:
-            return
-        if "reasoning" in ctype or "thinking" in ctype:
-            emit(event="reasoning", id=pid, text=piece)
-            return
-        if ctype != "text-delta":
-            return
-        emit(event="delta", id=pid, text=piece)
-
     def on_stream(notification):
         payload = getattr(notification, "payload", None) or {}
         if payload.get("sessionId") != session_id:
@@ -336,15 +382,24 @@ def run_prompt(message):
         # that silently drops every event is indistinguishable from a hang.
         if etype == "assistant/attempt":
             for entry in data.get("stream") or []:
-                if isinstance(entry, dict) and entry.get("type") == "chunk":
-                    emit_chunk(entry.get("chunk"))
-                else:
-                    emit_chunk(entry)
+                emit_record(entry)
         elif etype == "assistant/chunk":
-            emit_chunk(data.get("chunk") if isinstance(data, dict) else None)
+            emit_record(data.get("chunk") if isinstance(data, dict) else None)
 
     try:
         result = run_turn(ensure_harness(), text, on_stream)
+        if not saw_reasoning[0]:
+            # Some providers commit reasoning only in `assistant/message`; show
+            # it after the turn rather than pretending there was none.
+            fallback = []
+            for event in getattr(result, "events", None) or []:
+                if isinstance(event, dict) and event.get("type") == "assistant/message":
+                    collect_reasoning(event.get("data"), fallback)
+            seen = set()
+            for piece in fallback:
+                if piece not in seen:
+                    seen.add(piece)
+                    emit(event="reasoning", id=pid, text=piece + "\n")
         answer = getattr(result, "final_response", "") or ""
         finish = str(getattr(result, "finish_reason", None) or "completed")
         if not answer.strip():

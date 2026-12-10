@@ -91,7 +91,7 @@ impl AssistantView {
         cx: &mut gpui_kit::Context<Self>,
     ) -> AssistantView {
         let input = cx.new(|cx| {
-            TextBox::new("Ask about the selected object, or the cluster…", cx)
+            TextBox::new("Ask about the selected object, or the cluster…", cx).multiline()
         });
         let key_input = cx.new(|cx| {
             TextBox::new("sk-… (stored in Windows Credential Manager)", cx).secure(true)
@@ -362,16 +362,7 @@ impl AssistantView {
                     .as_deref()
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let name = resource.name.to_ascii_lowercase();
-                let kind = resource.kind.to_ascii_lowercase();
-                match query.split_once('/') {
-                    Some((ns, name_query)) => {
-                        namespace.contains(ns) && name.contains(name_query.trim())
-                    }
-                    None => name.contains(&query)
-                        || kind.contains(&query)
-                        || namespace.contains(&query),
-                }
+                mention_matches(&resource.kind, &resource.name, &namespace, &query)
             })
             .collect();
         items.sort_by_key(|resource| {
@@ -1626,7 +1617,7 @@ impl Render for AssistantView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().flex_1().child(self.input.clone()))
+                    .child(div().flex_1().min_w_0().child(self.input.clone()))
                     .child(
                         div()
                             .id("ai-send")
@@ -1887,6 +1878,31 @@ fn welcome(p: cairn_ui::theme::Palette) -> AnyElement {
         .into_any_element()
 }
 
+/// The mention index is "Kind name" (and "namespace/name"). A query with a
+/// space is therefore a real search, not the end of the token: every term must
+/// match one of the composite forms.
+fn mention_matches(kind: &str, name: &str, namespace: &str, query: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let kind = kind.to_ascii_lowercase();
+    let namespace = namespace.to_ascii_lowercase();
+    let composite = format!("{kind} {name}");
+    let namespaced = if namespace.is_empty() {
+        name.clone()
+    } else {
+        format!("{namespace}/{name}")
+    };
+    match query.split_once('/') {
+        Some((ns, name_query)) => namespace.contains(ns) && name.contains(name_query.trim()),
+        None => query.split_whitespace().all(|term| {
+            name.contains(term)
+                || kind.contains(term)
+                || namespace.contains(term)
+                || composite.contains(term)
+                || namespaced.contains(term)
+        }),
+    }
+}
+
 fn mention_query(text: &str) -> Option<String> {
     let at = text.rfind('@')?;
     if at > 0 {
@@ -1896,7 +1912,9 @@ fn mention_query(text: &str) -> Option<String> {
         }
     }
     let query = &text[at + 1..];
-    if query.chars().any(char::is_whitespace) {
+    // Spaces are part of the query: the resource index is "Kind name", so
+    // `@Pod api` must keep searching instead of closing the picker.
+    if query.contains('\n') {
         return None;
     }
     Some(query.to_string())
@@ -2207,7 +2225,7 @@ fn action_card(
 
 #[cfg(test)]
 mod tests {
-    use super::{mention_query, remove_mention_token};
+    use super::{mention_matches, mention_query, remove_mention_token};
 
     #[test]
     fn mention_query_only_opens_on_a_word_boundary() {
@@ -2218,7 +2236,18 @@ mod tests {
         );
         assert_eq!(mention_query("why @api-7f9c").as_deref(), Some("api-7f9c"));
         assert_eq!(mention_query("mail@example.com"), None);
-        assert_eq!(mention_query("@led "), None);
+        assert_eq!(mention_query("@led ").as_deref(), Some("led "));
+        assert_eq!(mention_query("@Pod api").as_deref(), Some("Pod api"));
+    }
+
+    #[test]
+    fn multi_word_queries_match_the_kind_name_index() {
+        assert!(mention_matches("Pod", "ledger-1", "payments", "pod ledger"));
+        assert!(mention_matches("Pod", "ledger-1", "payments", "ledger pod"));
+        assert!(mention_matches("Pod", "ledger-1", "payments", "payments ledger"));
+        assert!(mention_matches("Service", "ledger", "payments", "payments/ledger"));
+        assert!(!mention_matches("Service", "ledger", "payments", "pod ledger"));
+        assert!(!mention_matches("Pod", "ledger-1", "payments", "postgres"));
     }
 
     #[test]

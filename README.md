@@ -102,6 +102,10 @@ process.
   shows the HTTP status and message from your gateway instead of an empty bubble.
 - **Questions are part of the conversation.** When the runtime calls `ask_user_question`, the
   dock shows its options and a free-text field; the turn stays parked until you answer.
+- **A composer that wraps and a mention index that accepts spaces.** The prompt field grows with
+  long text (`Shift+Enter` adds a line); `@` search matches the `Kind name` and
+  `namespace/name` forms, so `@Pod ledger` keeps the picker open instead of stopping at the
+  space. Reasoning arrives from both raw and packed `reasoning-chunks` records.
 - **Actions are proposals, not surprises.** The model may only propose `delete`, `restart` or
   `scale`, rendered as cards and as a persistent banner above the composer. The first click arms,
   the second executes. Writes against a live cluster are real API calls, and the interface
@@ -142,6 +146,7 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 
 **Browse and act**
 
+- The object drawer's title has a copy button for the resource name, next to the close control.
 - Resource tables with columns, sorting, filtering, namespace scoping and per-kind column
   preferences that survive restarts. Drag any header divider to resize a column; widths are
   remembered per kind. The namespace filter is searchable and multi-select, and both topbar

@@ -27,6 +27,9 @@ pub struct TextBox {
     focus: FocusHandle,
     monospace: bool,
     secure: bool,
+    /// Grow vertically and wrap long lines. Used by the AI composer; other
+    /// fields stay one line so the dense toolbars do not reflow.
+    multiline: bool,
     on_change: Option<Box<dyn Fn(&str, &mut Window, &mut App) + 'static>>,
     on_submit: Option<Box<dyn Fn(&str, &mut Window, &mut App) + 'static>>,
     on_cancel: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
@@ -48,12 +51,18 @@ impl TextBox {
             focus: cx.focus_handle(),
             monospace: false,
             secure: false,
+            multiline: false,
             on_change: None,
             on_submit: None,
             on_cancel: None,
             on_up: None,
             on_down: None,
         }
+    }
+
+    pub fn multiline(mut self) -> Self {
+        self.multiline = true;
+        self
     }
 
     pub fn monospace(mut self, yes: bool) -> Self {
@@ -284,6 +293,10 @@ impl TextBox {
                 cx.notify();
             }
             "enter" => {
+                if self.multiline && modifiers.shift {
+                    self.insert('\n', window, cx);
+                    return;
+                }
                 if let Some(f) = &self.on_submit {
                     f(&self.text, window, cx);
                 }
@@ -375,9 +388,11 @@ impl Render for TextBox {
 
         div()
             .flex()
-            .items_center()
+            .items_start()
             .gap_1()
-            .h(px(28.0))
+            .min_h(px(28.0))
+            .when(!self.multiline, |el| el.h(px(28.0)))
+            .when(self.multiline, |el| el.w_full().py(px(5.0)))
             .px_2()
             .rounded(px(6.0))
             .bg(p.elevated)
@@ -409,11 +424,23 @@ impl Render for TextBox {
                         .child(self.placeholder.clone()),
                 )
             })
-            .when(!self.text.is_empty(), |el| el.child(before))
-            .when(show_caret, |el| {
-                el.child(div().w(px(1.5)).h(px(14.0)).bg(p.accent))
+            .when(!self.text.is_empty(), |el| {
+                el.child(
+                    div()
+                        .when(self.multiline, |el| el.flex_1().min_w_0())
+                        .child(before),
+                )
             })
-            .when(!after.is_empty(), |el| el.child(after))
+            .when(show_caret, |el| {
+                el.child(div().w(px(1.5)).h(px(14.0)).mt(px(2.0)).bg(p.accent))
+            })
+            .when(!after.is_empty(), |el| {
+                el.child(
+                    div()
+                        .when(self.multiline, |el| el.flex_1().min_w_0())
+                        .child(after),
+                )
+            })
             .when(self.selected && !self.text.is_empty(), |el| {
                 el.child(
                     div()
