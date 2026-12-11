@@ -1,18 +1,21 @@
 //! The detail drawer: everything about one object, without leaving the list.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use cairn_core::Context as CoreContext;
 use cairn_kube::metrics::{parse_cpu_millis, parse_memory_mib};
 use cairn_kube::object::{
-    Resource, format_cpu, format_mem, jarr, jbool, jint, jstr, now_secs, parse_rfc3339,
+    Resource, format_cpu, format_mem, format_rate, jarr, jbool, jint, jstr, now_secs,
+    parse_rfc3339,
 };
 use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
 use cairn_ui::widget::{
     badge, copy_button, dot, empty, icon, icon_button, kv, kv_mono, section_title, segmented,
 };
 use cairn_ui::widget::code::yaml_view;
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Entity, MouseButton, Render, ScrollHandle, SharedString,
@@ -38,6 +41,7 @@ pub struct DetailView {
     /// Secret values stay masked until the operator asks for them.
     secret_revealed: bool,
     scroll: ScrollHandle,
+    events_scroll: ScrollHandle,
     yaml_scroll: UniformListScrollHandle,
     /// Latest usage per pod/container key; the drawer keeps a small window so
     /// each container can show a sparkline even though the metrics API is a
@@ -89,6 +93,7 @@ impl DetailView {
             applying: false,
             secret_revealed: false,
             scroll: ScrollHandle::new(),
+            events_scroll: ScrollHandle::new(),
             yaml_scroll: UniformListScrollHandle::new(),
             usage_history: HashMap::new(),
             last_usage: HashMap::new(),
@@ -1076,6 +1081,24 @@ impl DetailView {
             &self.series(&pod_key, 1),
         ));
 
+        let net_rx = jint(raw, "metrics.network_rx_bps");
+        let net_tx = jint(raw, "metrics.network_tx_bps");
+        let net_key = format!("{}/__net__", self.uid);
+        if net_rx.is_some() || net_tx.is_some() {
+            self.record_usage(
+                net_key.clone(),
+                (net_rx.unwrap_or(0), net_tx.unwrap_or(0)),
+            );
+        }
+        sections.push(section_title("Network").into_any_element());
+        sections.push(network_card(
+            &p,
+            net_rx,
+            net_tx,
+            &self.series(&net_key, 0),
+            &self.series(&net_key, 1),
+        ));
+
         sections.push(
             section_title(format!(
                 "Containers · {}",
@@ -1156,6 +1179,14 @@ impl DetailView {
             .collect();
         sections.push(div().flex().flex_col().children(conditions).into_any_element());
 
+        if let Some(cluster) = self.workbench.upgrade().and_then(|wb| wb.read(cx).cluster()) {
+            if let Some(resource) = cluster.store().get(&self.uid) {
+                let events = self.related_events(&resource, &cluster);
+                sections.push(section_title("Events").into_any_element());
+                sections.push(self.compact_events(&events, &p));
+            }
+        }
+
         div()
             .flex()
             .flex_col()
@@ -1228,6 +1259,27 @@ impl DetailView {
             .unwrap_or_default();
         pods.sort_by(|a, b| a.name.cmp(&b.name));
         let pod_count = pods.len() as i64;
+        let mut total_request_cpu = 0;
+        let mut total_request_mem = 0;
+        let mut total_limit_cpu = 0;
+        let mut total_limit_mem = 0;
+        for pod in &pods {
+            let containers = parse_containers(&pod.raw);
+            let app = containers.iter().filter(|container| !container.init);
+            let init = containers.iter().filter(|container| container.init);
+            let pod_request_cpu = app.clone().map(|c| c.requests_cpu).sum::<i64>()
+                + init.clone().map(|c| c.requests_cpu).max().unwrap_or(0);
+            let pod_request_mem = app.clone().map(|c| c.requests_mem).sum::<i64>()
+                + init.clone().map(|c| c.requests_mem).max().unwrap_or(0);
+            let pod_limit_cpu = app.clone().map(|c| c.limits_cpu).sum::<i64>()
+                + init.clone().map(|c| c.limits_cpu).max().unwrap_or(0);
+            let pod_limit_mem = app.map(|c| c.limits_mem).sum::<i64>()
+                + init.map(|c| c.limits_mem).max().unwrap_or(0);
+            total_request_cpu += pod_request_cpu;
+            total_request_mem += pod_request_mem;
+            total_limit_cpu += pod_limit_cpu;
+            total_limit_mem += pod_limit_mem;
+        }
 
         let node_key = format!("{}/__node__", self.uid);
         let pods_key = format!("{}/__node_pods__", self.uid);
@@ -1410,9 +1462,29 @@ impl DetailView {
             (usage_cpu, usage_mem, pod_count),
             (allocatable_cpu, allocatable_mem, allocatable_pods),
             (capacity_cpu, capacity_mem, capacity_pods),
+            (total_request_cpu, total_request_mem),
+            (total_limit_cpu, total_limit_mem),
             &self.series(&node_key, 0),
             &self.series(&node_key, 1),
             &self.series(&pods_key, 0),
+        ));
+
+        let net_rx = jint(raw, "metrics.network_rx_bps");
+        let net_tx = jint(raw, "metrics.network_tx_bps");
+        let net_key = format!("{}/__net__", self.uid);
+        if net_rx.is_some() || net_tx.is_some() {
+            self.record_usage(
+                net_key.clone(),
+                (net_rx.unwrap_or(0), net_tx.unwrap_or(0)),
+            );
+        }
+        sections.push(section_title("Network").into_any_element());
+        sections.push(network_card(
+            &p,
+            net_rx,
+            net_tx,
+            &self.series(&net_key, 0),
+            &self.series(&net_key, 1),
         ));
 
         sections.push(section_title("System").into_any_element());
@@ -2305,6 +2377,44 @@ impl DetailView {
             .into_any_element()
     }
 
+    fn related_events(
+        &self,
+        resource: &Resource,
+        cluster: &cairn_kube::ClusterHandle,
+    ) -> Vec<Resource> {
+        let mut events: Vec<Resource> = cluster
+            .store()
+            .list("Event", None)
+            .into_iter()
+            .filter(|event| {
+                if jstr(&event.raw, "involvedObject.name") != Some(resource.name.as_str()) {
+                    return false;
+                }
+                if let Some(namespace) = jstr(&event.raw, "involvedObject.namespace") {
+                    if resource.namespace.as_deref() != Some(namespace) {
+                        return false;
+                    }
+                }
+                if let Some(kind) = jstr(&event.raw, "involvedObject.kind") {
+                    if kind != resource.kind {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        events.sort_by_key(|event| {
+            Reverse(
+                jstr(&event.raw, "lastTimestamp")
+                    .or_else(|| jstr(&event.raw, "eventTime"))
+                    .or_else(|| jstr(&event.raw, "metadata.creationTimestamp"))
+                    .and_then(parse_rfc3339)
+                    .unwrap_or(0),
+            )
+        });
+        events
+    }
+
     fn events(
         &self,
         resource: &Resource,
@@ -2312,14 +2422,7 @@ impl DetailView {
         cx: &mut gpui_kit::Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
-        let events: Vec<Resource> = cluster
-            .store()
-            .list("Event", None)
-            .into_iter()
-            .filter(|event| {
-                jstr(&event.raw, "involvedObject.name") == Some(resource.name.as_str())
-            })
-            .collect();
+        let events = self.related_events(resource, cluster);
         if events.is_empty() {
             return div()
                 .flex_1()
@@ -2330,64 +2433,99 @@ impl DetailView {
                 ))
                 .into_any_element();
         }
-        let rows: Vec<AnyElement> = events
-            .iter()
-            .map(|event| {
-                let kind = jstr(&event.raw, "type").unwrap_or("Normal");
-                let color = if kind == "Warning" { p.warning } else { p.info };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .p(px(8.0))
-                    .mb(px(5.0))
-                    .rounded(px(RADIUS))
-                    .bg(p.elevated)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(dot(color, 6.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .child(
-                                        jstr(&event.raw, "reason")
-                                            .unwrap_or("Event")
-                                            .to_string(),
-                                    ),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(p.text_faint)
-                                    .child(event.age()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child(jstr(&event.raw, "message").unwrap_or("").to_string()),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+        let rows: Vec<AnyElement> = events.iter().map(|event| event_row(event, &p)).collect();
         div()
             .id("detail-events")
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.events_scroll)
+            .child(
+                Scrollbar::vertical(&self.events_scroll)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            )
             .px(px(12.0))
             .py(px(8.0))
             .children(rows)
             .into_any_element()
     }
+
+    fn compact_events(&self, events: &[Resource], p: &cairn_ui::theme::Palette) -> AnyElement {
+        if events.is_empty() {
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .py(px(4.0))
+                .text_size(px(9.5))
+                .text_color(p.text_faint)
+                .child(icon(IconName::Info, 11.0, p.text_faint))
+                .child("No events for this object")
+                .into_any_element();
+        }
+        let rows: Vec<AnyElement> = events.iter().map(|event| event_row(event, p)).collect();
+        let id = SharedString::from(format!("detail-compact-events-{}", self.uid));
+        div()
+            .id(id)
+            .relative()
+            .flex()
+            .flex_col()
+            .max_h(px(180.0))
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.events_scroll)
+            .child(
+                Scrollbar::vertical(&self.events_scroll)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+}
+
+fn event_row(event: &Resource, p: &cairn_ui::theme::Palette) -> AnyElement {
+    let kind = jstr(&event.raw, "type").unwrap_or("Normal");
+    let color = if kind == "Warning" { p.warning } else { p.info };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .p(px(8.0))
+        .mb(px(5.0))
+        .rounded(px(RADIUS))
+        .bg(p.elevated)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(dot(color, 6.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(jstr(&event.raw, "reason").unwrap_or("Event").to_string()),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(p.text_faint)
+                        .child(event.age()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(p.text_muted)
+                .child(jstr(&event.raw, "message").unwrap_or("").to_string()),
+        )
+        .into_any_element()
 }
 
 /// `kubectl apply` records exactly what it sent in this annotation. Showing it
@@ -2618,6 +2756,8 @@ fn node_usage_card(
     usage: (i64, i64, i64),
     allocatable: (i64, i64, i64),
     capacity: (i64, i64, i64),
+    requests: (i64, i64),
+    limits: (i64, i64),
     cpu_series: &[f32],
     mem_series: &[f32],
     pod_series: &[f32],
@@ -2658,6 +2798,8 @@ fn node_usage_card(
             usage.0,
             allocatable.0,
             capacity.0,
+            requests.0,
+            limits.0,
             cpu_series,
             p.accent,
             format_cpu,
@@ -2668,6 +2810,8 @@ fn node_usage_card(
             usage.1,
             allocatable.1,
             capacity.1,
+            requests.1,
+            limits.1,
             mem_series,
             p.purple,
             format_mem,
@@ -2678,6 +2822,8 @@ fn node_usage_card(
             usage.2,
             allocatable.2,
             capacity.2,
+            0,
+            0,
             pod_series,
             p.success,
             format_count,
@@ -2691,16 +2837,23 @@ fn node_metric_line(
     usage: i64,
     allocatable: i64,
     capacity: i64,
+    request: i64,
+    limit: i64,
     series: &[f32],
     color: gpui_kit::Rgba,
     format: fn(i64) -> String,
 ) -> AnyElement {
-    let denominator = if allocatable > 0 {
-        allocatable
-    } else {
-        capacity.max(1)
-    };
-    let fraction = (usage as f32 / denominator as f32).clamp(0.0, 1.0);
+    let scale = capacity
+        .max(allocatable)
+        .max(usage)
+        .max(request)
+        .max(limit)
+        .max(1) as f32;
+    let fraction = (usage as f32 / scale).clamp(0.0, 1.0);
+    let request_at = (request > 0).then(|| request as f32 / scale);
+    let limit_at = (limit > 0).then(|| limit as f32 / scale);
+    let capacity_at = (capacity > 0).then(|| capacity as f32 / scale);
+    let allocatable_at = (allocatable > 0).then(|| allocatable as f32 / scale);
     div()
         .flex()
         .flex_col()
@@ -2733,28 +2886,74 @@ fn node_metric_line(
                         .text_size(px(8.5))
                         .text_color(p.text_faint)
                         .child(format!(
-                            "alloc {} · cap {}",
+                            "alloc {} · cap {} · req {} · lim {}",
                             format(allocatable),
-                            format(capacity)
+                            format(capacity),
+                            if request > 0 { format(request) } else { "—".into() },
+                            if limit > 0 { format(limit) } else { "—".into() },
                         )),
                 )
                 .child(mini_sparkline(series, color, p)),
         )
         .child(
             div()
+                .relative()
                 .flex()
-                .h(px(3.0))
+                .h(px(5.0))
                 .w_full()
                 .rounded(px(2.0))
                 .bg(p.border)
                 .child(
                     div()
-                        .h(px(3.0))
+                        .h(px(5.0))
                         .rounded(px(2.0))
                         .bg(color)
-                        .flex_grow(fraction.max(0.001)),
+                        .w(relative(fraction)),
                 )
-                .child(div().flex_grow((1.0 - fraction).max(0.001))),
+                .when_some(allocatable_at, |el, at| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(relative(at))
+                            .top(px(-2.0))
+                            .w(px(1.0))
+                            .h(px(9.0))
+                            .bg(p.success),
+                    )
+                })
+                .when_some(request_at, |el, at| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(relative(at))
+                            .top(px(-2.0))
+                            .w(px(1.0))
+                            .h(px(9.0))
+                            .bg(p.info),
+                    )
+                })
+                .when_some(limit_at, |el, at| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(relative(at))
+                            .top(px(-2.0))
+                            .w(px(1.0))
+                            .h(px(9.0))
+                            .bg(p.warning),
+                    )
+                })
+                .when_some(capacity_at, |el, at| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(relative(at))
+                            .top(px(-2.0))
+                            .w(px(1.0))
+                            .h(px(9.0))
+                            .bg(p.text_muted),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -3147,11 +3346,10 @@ fn metric_line(
     } else {
         usage.max(1)
     };
-    let fraction = if capacity > 0 {
-        (usage as f32 / capacity as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let scale = capacity.max(usage).max(request).max(limit).max(1) as f32;
+    let fraction = (usage as f32 / scale).clamp(0.0, 1.0);
+    let request_at = (request > 0).then(|| request as f32 / scale);
+    let limit_at = (limit > 0).then(|| limit as f32 / scale);
     let detail = if request > 0 || limit > 0 {
         format!(
             "req {} · lim {}",
@@ -3199,20 +3397,110 @@ fn metric_line(
         )
         .child(
             div()
+                .relative()
                 .flex()
-                .h(px(3.0))
+                .h(px(5.0))
                 .w_full()
                 .rounded(px(2.0))
                 .bg(p.border)
                 .child(
                     div()
-                        .h(px(3.0))
+                        .h(px(5.0))
                         .rounded(px(2.0))
                         .bg(color)
-                        .flex_grow(fraction.max(0.001)),
+                        .w(relative(fraction)),
                 )
-                .child(div().flex_grow((1.0 - fraction).max(0.001))),
+                .when_some(request_at, |el, at| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(relative(at))
+                            .top(px(-2.0))
+                            .w(px(1.0))
+                            .h(px(9.0))
+                            .bg(p.info),
+                    )
+                })
+                .when_some(limit_at, |el, at| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(relative(at))
+                            .top(px(-2.0))
+                            .w(px(1.0))
+                            .h(px(9.0))
+                            .bg(p.warning),
+                    )
+                }),
         )
+        .into_any_element()
+}
+
+fn network_card(
+    p: &cairn_ui::theme::Palette,
+    rx: Option<i64>,
+    tx: Option<i64>,
+    rx_series: &[f32],
+    tx_series: &[f32],
+) -> AnyElement {
+    let line = |label: &'static str, value: Option<i64>, series: &[f32], color| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w(px(28.0))
+                    .text_size(px(8.5))
+                    .text_color(p.text_faint)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .w(px(78.0))
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(if value.is_some() { color } else { p.text_faint })
+                    .child(value.map(format_rate).unwrap_or_else(|| "—".into())),
+            )
+            .child(div().flex_1())
+            .child(mini_sparkline(series, color, p))
+            .into_any_element()
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .p(px(9.0))
+        .mb(px(6.0))
+        .rounded(px(RADIUS))
+        .bg(p.elevated)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(icon(IconName::Network, 11.0, p.text_faint))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(p.text_faint)
+                        .child("Network"),
+                )
+                .child(div().flex_1())
+                .when(rx.is_none() && tx.is_none(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(p.text_faint)
+                            .child("not exposed by this provider"),
+                    )
+                }),
+        )
+        .child(line("In", rx, rx_series, p.cyan))
+        .child(line("Out", tx, tx_series, p.purple))
         .into_any_element()
 }
 

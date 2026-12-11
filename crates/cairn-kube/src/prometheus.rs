@@ -27,15 +27,15 @@ use crate::store::Store;
 
 /// Cores used per pod, in a form that multiplies cleanly to millicores.
 pub const CPU_QUERY: &str =
-    r#"sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{container!="",container!="POD"}[5m]))"#;
+    r#"sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{container!="",container!="POD"}[1m]))"#;
 /// Working set per pod, in bytes.
 pub const MEMORY_QUERY: &str = r#"sum by (namespace, pod) (container_memory_working_set_bytes{container!="",container!="POD"})"#;
 /// Pod network receive/transmit, in bytes per second. cAdvisor exposes these
 /// on the pod sandbox; `interface!="lo"` keeps loopback chatter out.
 pub const RX_QUERY: &str =
-    r#"sum by (namespace, pod) (rate(container_network_receive_bytes_total{interface!="lo"}[5m]))"#;
+    r#"sum by (namespace, pod) (rate(container_network_receive_bytes_total{interface!="lo"}[1m]))"#;
 pub const TX_QUERY: &str =
-    r#"sum by (namespace, pod) (rate(container_network_transmit_bytes_total{interface!="lo"}[5m]))"#;
+    r#"sum by (namespace, pod) (rate(container_network_transmit_bytes_total{interface!="lo"}[1m]))"#;
 
 pub struct PrometheusClient {
     base: String,
@@ -547,6 +547,16 @@ pub fn node_samples(store: &Store, pods: &[MetricSample]) -> Vec<MetricSample> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rate_queries_use_a_one_minute_window() {
+        assert!(CPU_QUERY.contains("[1m]"));
+        assert!(RX_QUERY.contains("[1m]"));
+        assert!(TX_QUERY.contains("[1m]"));
+        assert!(!CPU_QUERY.contains("[5m]"));
+        assert!(!RX_QUERY.contains("[5m]"));
+        assert!(!TX_QUERY.contains("[5m]"));
+    }
 
     #[test]
     fn a_vector_response_becomes_points() {

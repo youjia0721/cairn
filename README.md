@@ -147,6 +147,7 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 **Browse and act**
 
 - The object drawer's title has a copy button for the resource name, next to the close control.
+  Pod drawers also carry a newest-first list of related events with its own scrollbar.
 - Pod logs open on the newest line. The filter highlights every match in place, with the rest of the
   line left readable. The tab strip has left/right arrows that light up only when the open tabs
   overflow; they scroll the strip a page at a time.
@@ -154,9 +155,11 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   preferences that survive restarts. Drag any header divider to resize a column; widths are
   remembered per kind. The namespace filter is searchable and multi-select, and both topbar
   menus scroll instead of clipping a long kubeconfig or namespace list.
-- Pod and Node tables show CPU in millicores (always suffixed `m`, never an unlabelled core
-  fraction), memory in MiB/GiB, and network receive/transmit rates from Prometheus. Missing
-  measurements show `—` instead of a fake zero.
+- Pod and Node tables and drawers show CPU in millicores (always suffixed `m`, never an unlabelled
+  core fraction), memory in MiB/GiB, and network receive/transmit rates from Prometheus. Drawer
+  charts mark requests and limits for pods, and capacity, total requests and total limits for
+  nodes. Prometheus rate queries use a one-minute window. Missing measurements show `—` instead
+  of a fake zero.
 - Detail drawer with metadata, labels, containers, conditions, rollout, routing, events and
   highlighted YAML. **Edit then Apply** issues a real `PUT` on LIVE. Values copy in one click,
   and the last configuration sent by `kubectl apply` appears as a separate section when present.
