@@ -345,8 +345,7 @@ impl KubeClient {
                         MAX_TEXT_BYTES / (1024 * 1024)
                     )));
                 }
-                String::from_utf8(bytes)
-                    .map_err(|e| ClientError::Transport(format!("{path}: {e}")))
+                Ok(decode_text(bytes))
             }
             Err(ureq::Error::Status(code, response)) => {
                 Err(self.api_error(code, path, snippet(response)))
@@ -760,4 +759,32 @@ fn parse_identity(
             ClientError::Config(format!("client key from {source} contained no key"))
         })?;
     Ok(Some((certs, key)))
+}
+
+
+/// Container logs are bytes, not guaranteed UTF-8. A binary or partially
+/// written line must not fail the whole `pods/log` request: decode lossily and
+/// let the invalid bytes render as U+FFFD.
+fn decode_text(bytes: Vec<u8>) -> String {
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_text;
+
+    #[test]
+    fn invalid_utf8_in_a_log_response_is_not_fatal() {
+        let mut bytes = b"2026-01-01T00:00:00Z INFO ok\n".to_vec();
+        bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        let text = decode_text(bytes);
+        assert!(text.starts_with("2026-01-01T00:00:00Z INFO ok"));
+        assert!(text.ends_with("\n"));
+        assert!(text.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn valid_utf8_is_unchanged() {
+        assert_eq!(decode_text("héllo".as_bytes().to_vec()), "héllo");
+    }
 }
