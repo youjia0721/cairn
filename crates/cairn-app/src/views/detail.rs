@@ -16,7 +16,7 @@ use cairn_ui::widget::{
 };
 use cairn_ui::widget::code::yaml_view;
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Entity, MouseButton, Render, ScrollHandle, SharedString,
     UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, relative,
@@ -35,7 +35,7 @@ pub struct DetailView {
     /// Armed by the first Delete click, spent by the second.
     confirm_delete: bool,
     editing: bool,
-    edit_state: Option<Entity<TextareaState>>,
+    edit_state: Option<Entity<EditorState>>,
     edit_error: Option<String>,
     applying: bool,
     /// Secret values stay masked until the operator asks for them.
@@ -118,7 +118,11 @@ impl DetailView {
         window: &mut Window,
         cx: &mut gpui_kit::Context<Self>,
     ) {
-        let state = cx.new(|cx| TextareaState::new(window, cx).default_value(yaml));
+        let state = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("yaml")
+                .default_value(yaml)
+        });
         self.edit_state = Some(state);
         self.editing = true;
         self.edit_error = None;
@@ -207,7 +211,7 @@ impl DetailView {
                     .border_color(p.border)
                     .bg(p.panel)
                     .child(
-                        Textarea::new(&state)
+                        Editor::new(&state)
                             .appearance(false)
                             .bordered(false)
                             .h(relative(1.0)),
@@ -224,10 +228,10 @@ impl DetailView {
             return;
         };
         let text = state.read(cx).value().to_string();
-        let document: serde_json::Value = match serde_yaml::from_str(&text) {
+        let document: serde_json::Value = match parse_manifest(&text) {
             Ok(document) => document,
             Err(error) => {
-                self.edit_error = Some(format!("YAML parse error: {error}"));
+                self.edit_error = Some(error);
                 cx.notify();
                 return;
             }
@@ -317,6 +321,84 @@ impl DetailView {
     fn close(&self, cx: &mut gpui_kit::Context<Self>) {
         let _ = self.workbench.update(cx, |wb, cx| wb.select(None, cx));
     }
+}
+
+
+/// Normalize the common editor artifacts that YAML itself rejects, then
+/// accept both JSON-compatible YAML and YAML-native scalars. A manifest is a
+/// single object; extra documents after `---` are not silently applied.
+fn parse_manifest(text: &str) -> Result<serde_json::Value, String> {
+    let normalized = text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n");
+    let mut lines = Vec::new();
+    let mut started = false;
+    for line in normalized.lines() {
+        let trimmed = line.trim_end();
+        if trimmed == "---" {
+            if started {
+                break;
+            }
+            started = true;
+            continue;
+        }
+        if started && trimmed == "..." {
+            break;
+        }
+        let indent = line.len() - line.trim_start_matches('\t').len();
+        if indent > 0 {
+            lines.push(format!("{}{}", "  ".repeat(indent), &line[indent..]));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    let document = lines.join("\n");
+    let value = match serde_yaml::from_str::<serde_json::Value>(&document) {
+        Ok(value) => value,
+        Err(_) => match serde_yaml::from_str::<serde_yaml::Value>(&document) {
+            Ok(value) => yaml_to_json(value).ok_or_else(|| {
+                "YAML contains a value that cannot be sent to the API server.".to_string()
+            })?,
+            Err(error) => return Err(format!("YAML parse error: {error}")),
+        },
+    };
+    if !value.is_object() {
+        return Err("YAML must contain a single object at the top level.".into());
+    }
+    Ok(value)
+}
+
+fn yaml_to_json(value: serde_yaml::Value) -> Option<serde_json::Value> {
+    use serde_json::json;
+    Some(match value {
+        serde_yaml::Value::Null => serde_json::Value::Null,
+        serde_yaml::Value::Bool(flag) => json!(flag),
+        serde_yaml::Value::Number(number) => {
+            if let Some(number) = number.as_i64() {
+                json!(number)
+            } else if let Some(number) = number.as_u64() {
+                json!(number)
+            } else if let Some(number) = number.as_f64() {
+                json!(number)
+            } else {
+                return None;
+            }
+        }
+        serde_yaml::Value::String(text) => json!(text),
+        serde_yaml::Value::Sequence(items) => {
+            serde_json::Value::Array(items.into_iter().map(yaml_to_json).collect::<Option<Vec<_>>>()?)
+        }
+        serde_yaml::Value::Mapping(mapping) => {
+            let mut object = serde_json::Map::new();
+            for (key, value) in mapping {
+                let key = match key {
+                    serde_yaml::Value::String(text) => text,
+                    other => serde_yaml::to_string(&other).ok()?.trim().to_string(),
+                };
+                object.insert(key, yaml_to_json(value)?);
+            }
+            serde_json::Value::Object(object)
+        }
+        serde_yaml::Value::Tagged(tagged) => yaml_to_json(tagged.value)?,
+    })
 }
 
 /// The drawer; the workbench embeds this beside the content.
@@ -3666,5 +3748,36 @@ pub fn kind_icon_for(kind: &str) -> IconName {
         "Event" => IconName::Bell,
         "PersistentVolumeClaim" | "PersistentVolume" => IconName::HardDrive,
         _ => IconName::Box,
+    }
+}
+
+#[cfg(test)]
+mod yaml_tests {
+    use super::{jstr, parse_manifest};
+
+    #[test]
+    fn editor_artifacts_do_not_break_a_manifest() {
+        let text = "\u{feff}---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n\tname: demo\nspec:\n  replicas: yes\n---\nkind: Other\n";
+        let document = parse_manifest(text).expect("normalized manifest parses");
+        assert_eq!(jstr(&document, "metadata.name"), Some("demo"));
+        assert_eq!(jstr(&document, "kind"), Some("Deployment"));
+    }
+
+    #[test]
+    fn registry_image_tags_stay_strings() {
+        let text = "kind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n        - image: registry.example:5000/team/app:v2.1\n";
+        let document = parse_manifest(text).expect("image tag parses");
+        let image = document["spec"]["template"]["spec"]["containers"][0]["image"].as_str();
+        assert_eq!(image, Some("registry.example:5000/team/app:v2.1"));
+    }
+
+    #[test]
+    fn broken_yaml_still_reports_an_error() {
+        assert!(parse_manifest("kind: Deployment\nmetadata: [unterminated\n").is_err());
+    }
+
+    #[test]
+    fn a_non_object_document_is_rejected() {
+        assert!(parse_manifest("- one\n- two\n").is_err());
     }
 }
