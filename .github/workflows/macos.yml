@@ -23,9 +23,10 @@ permissions:
 
 jobs:
   build:
-    # macos-15 is the arm64 image on GitHub-hosted runners; the macos-14 label
-    # resolves to an arm64 configuration this account cannot use.
-    runs-on: macos-15
+    # The arm64 macos-15 image is capacity-constrained and was cancelled after
+    # waiting in the queue. Build the arm64 target on the Intel image instead;
+    # Xcode cross-compiles it, and the bundle still ships an arm64 executable.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     # rust-toolchain.toml pins the Windows host; here the runner's own stable is
     # what should be used.
@@ -54,7 +55,9 @@ jobs:
           restore-keys: macos-cargo-
 
       - name: Build the app
-        run: cargo build --release -p cairn-app
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --release -p cairn-app --target aarch64-apple-darwin
 
       - name: Build the WASM example component
         run: |
@@ -102,11 +105,18 @@ jobs:
                  build/runtime/python/lib/python3.12/site-packages/pip-*.dist-info
           du -sh build/runtime
 
+      - name: Verify the executable architecture
+        run: |
+          file target/aarch64-apple-darwin/release/cairn-app
+          lipo -info target/aarch64-apple-darwin/release/cairn-app | grep -q arm64
+
       - name: Package Cairn.app
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "packaging $VERSION"
-          CAIRN_VERSION="$VERSION" bash scripts/package-macos.sh
+          CAIRN_VERSION="$VERSION" \
+          CAIRN_BIN="target/aarch64-apple-darwin/release/cairn-app" \
+          bash scripts/package-macos.sh
 
       - name: Verify the bundle
         run: |
