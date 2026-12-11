@@ -90,10 +90,18 @@ jobs:
           if [ ! -x build/runtime/python/bin/python ]; then
             ln -s python3 build/runtime/python/bin/python
           fi
-          build/runtime/python/bin/python -m pip install --no-cache-dir \
-            --disable-pip-version-check deepseek-harness-sdk==0.2.2rc2
-          build/runtime/python/bin/python -c \
-            "import sys, importlib.metadata as m, deepseek_harness; print(sys.version.split()[0], m.version('deepseek-harness-sdk'))"
+          SITE="build/runtime/python/lib/python3.12/site-packages"
+          mkdir -p "$SITE"
+          # The Intel runner cannot execute the arm64 interpreter. Install the
+          # arm64 wheels with the host pip instead; --platform selects the
+          # correct pydantic-core and DSH runtime wheels without running them.
+          python3 -m pip --version >/dev/null 2>&1 || python3 -m ensurepip --upgrade
+          python3 -m pip install --no-cache-dir --disable-pip-version-check \
+            --target "$SITE" --upgrade \
+            --platform macosx_14_0_arm64 --python-version 3.12 \
+            --only-binary=:all: deepseek-harness-sdk==0.2.2rc2
+          file build/runtime/python/bin/python3
+          test -f "$SITE/deepseek_harness/__init__.py"
 
       - name: Trim the runtime
         run: |
@@ -126,8 +134,8 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$APP/Contents/Info.plist"
           test -x "$APP/Contents/Resources/runtime/python/bin/python"
-          "$APP/Contents/Resources/runtime/python/bin/python" -c \
-            "import deepseek_harness; print('sdk import ok')"
+          file "$APP/Contents/Resources/runtime/python/bin/python3"
+          test -f "$APP/Contents/Resources/runtime/python/lib/python3.12/site-packages/deepseek_harness/__init__.py"
           test -f "$APP/Contents/Resources/extensions/trust.json"
           test -f "$APP/Contents/Resources/Cairn.icns"
           codesign -dv "$APP" 2>&1 | head -6
