@@ -26,6 +26,76 @@ use gpui_kit::assets::IconName;
 use crate::app::Cairn;
 use crate::state::TabKind;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    Delete,
+    Rollback,
+}
+
+fn resource_fingerprint(resource: &Resource) -> String {
+    serde_json::to_string(resource.raw.as_ref()).unwrap_or_default()
+}
+
+/// Keep the button busy until the store reflects the action. The store is the
+/// shared state the workbench and every pane read, so it is also the signal
+/// that a delete or rollout has actually landed.
+fn watch_pending_action(
+    weak: WeakEntity<DetailView>,
+    action: PendingAction,
+    uid: String,
+    before: String,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        for _ in 0..20 {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let complete = weak
+                .update(cx, |this, cx| {
+                    if this.uid != uid {
+                        this.clear_pending_action(action, cx);
+                        return true;
+                    }
+                    let Some(cluster) = this
+                        .workbench
+                        .upgrade()
+                        .and_then(|workbench| workbench.read(cx).cluster())
+                    else {
+                        return false;
+                    };
+                    let current = cluster.store().get(&uid);
+                    let complete = match action {
+                        PendingAction::Delete => current.is_none(),
+                        PendingAction::Rollback => current
+                            .map(|resource| resource_fingerprint(&resource) != before)
+                            .unwrap_or(false),
+                    };
+                    if complete {
+                        this.clear_pending_action(action, cx);
+                        if action == PendingAction::Delete {
+                            let _ = this.workbench.update(cx, |workbench, cx| {
+                                workbench.select(None, cx);
+                            });
+                        }
+                    }
+                    complete
+                })
+                .unwrap_or(false);
+            if complete {
+                return;
+            }
+        }
+        let _ = weak.update(cx, |this, cx| {
+            this.clear_pending_action(action, cx);
+            let _ = this.workbench.update(cx, |workbench, cx| {
+                workbench.toast("Action is still applying; check the resource list", 2, cx);
+            });
+        });
+    })
+    .detach();
+}
+
 pub struct DetailView {
     workbench: WeakEntity<Cairn>,
     #[allow(dead_code)]
@@ -34,6 +104,9 @@ pub struct DetailView {
     tab: usize,
     /// Armed by the first Delete click, spent by the second.
     confirm_delete: bool,
+    /// A destructive or rollout action is on screen until the store shows the
+    /// resulting object state (or the action fails).
+    pending_action: Option<PendingAction>,
     editing: bool,
     edit_state: Option<Entity<EditorState>>,
     edit_error: Option<String>,
@@ -87,6 +160,7 @@ impl DetailView {
             uid,
             tab: 0,
             confirm_delete: false,
+            pending_action: None,
             editing: false,
             edit_state: None,
             edit_error: None,
@@ -541,6 +615,18 @@ impl Render for DetailView {
 }
 
 impl DetailView {
+    fn set_pending_action(&mut self, action: PendingAction, cx: &mut gpui_kit::Context<Self>) {
+        self.pending_action = Some(action);
+        cx.notify();
+    }
+
+    fn clear_pending_action(&mut self, action: PendingAction, cx: &mut gpui_kit::Context<Self>) {
+        if self.pending_action == Some(action) {
+            self.pending_action = None;
+            cx.notify();
+        }
+    }
+
     fn actions(
         &self,
         resource: &Resource,
@@ -550,12 +636,17 @@ impl DetailView {
         let p = palette(cx);
         let weak_delete = self.workbench.clone();
         let detail_entity = cx.entity().downgrade();
+        let delete_entity = detail_entity.clone();
+        let rollback_entity = detail_entity.clone();
         let store_delete = cluster.store();
         let delete_client = cluster.client();
         let delete_uid = resource.uid.clone();
         let delete_path = live_path(resource);
         let delete_name = resource.name.clone();
         let confirm_pending = self.confirm_delete;
+        let delete_busy = self.pending_action == Some(PendingAction::Delete);
+        let rollback_busy = self.pending_action == Some(PendingAction::Rollback);
+        let rollback_before = resource_fingerprint(resource);
         let edit_yaml = resource.yaml();
         let detail_edit = detail_entity.clone();
 
@@ -664,12 +755,21 @@ impl DetailView {
             .child(action_button(
                 "delete",
                 IconName::Trash,
-                if confirm_pending { "Confirm" } else { "Delete" },
-                p.danger,
+                if delete_busy {
+                    "Deleting…"
+                } else if confirm_pending {
+                    "Confirm"
+                } else {
+                    "Delete"
+                },
+                if delete_busy { p.text_faint } else { p.danger },
                 move |_, window, cx| {
+                    if delete_busy {
+                        return;
+                    }
                     // Two clicks: a destructive action that reaches a real API
                     // server should not be one mis-click away.
-                    let armed = detail_entity
+                    let armed = delete_entity
                         .update(cx, |this, cx| {
                             let was = this.confirm_delete;
                             this.confirm_delete = !was;
@@ -680,10 +780,13 @@ impl DetailView {
                     if !armed {
                         return;
                     }
-                    let _ = detail_entity.update(cx, |this, cx| {
+                    let _ = delete_entity.update(cx, |this, cx| {
                         this.confirm_delete = false;
-                        cx.notify();
+                        this.set_pending_action(PendingAction::Delete, cx);
                     });
+                    let action_entity = delete_entity.clone();
+                    let remove_store = store_delete.clone();
+                    let remove_uid = delete_uid.clone();
                     if let (Some(client), Some(path)) = (delete_client.clone(), delete_path.clone()) {
                         let weak = weak_delete.clone();
                         let name = delete_name.clone();
@@ -696,10 +799,20 @@ impl DetailView {
                                 let _ = workbench.update(cx, |this, cx| {
                                     match result {
                                         Ok(()) => {
+                                            remove_store.remove(&remove_uid);
                                             this.toast(format!("deleted {name}"), 1, cx);
-                                            this.select(None, cx);
+                                            watch_pending_action(
+                                                action_entity.clone(),
+                                                PendingAction::Delete,
+                                                remove_uid.clone(),
+                                                String::new(),
+                                                cx,
+                                            );
                                         }
                                         Err(error) => {
+                                            let _ = action_entity.update(cx, |this, cx| {
+                                                this.clear_pending_action(PendingAction::Delete, cx)
+                                            });
                                             this.toast(format!("delete failed: {error}"), 2, cx)
                                         }
                                     }
@@ -711,7 +824,13 @@ impl DetailView {
                         store_delete.remove(&delete_uid);
                         let _ = weak_delete.update(cx, |this, cx| {
                             this.toast("Object deleted from the simulator", 1, cx);
-                            this.select(None, cx);
+                            watch_pending_action(
+                                delete_entity.clone(),
+                                PendingAction::Delete,
+                                delete_uid.clone(),
+                                String::new(),
+                                cx,
+                            );
                         });
                     }
                     let _ = window;
@@ -818,18 +937,33 @@ impl DetailView {
             })
             .when_some(rollback_plan, |el, plan| {
                 let (revision, body, simulated) = plan;
+                let watch_before = rollback_before.clone();
+                let watch_kind = resource.kind.to_string();
                 let weak = weak_rollback.clone();
                 let store = store_rollback.clone();
                 let client = rollback_client.clone();
                 let path = rollback_path.clone();
                 let uid = rollback_uid.clone();
+                let watch_store = store.clone();
+                let watch_uid = uid.clone();
                 el.child(action_button(
                     "rollback",
                     IconName::Undo2,
-                    "Rollback",
-                    p.warning,
+                    if rollback_busy { "Rolling back…" } else { "Rollback" },
+                    if rollback_busy { p.text_faint } else { p.warning },
                     move |_, _, cx| {
+                        if rollback_busy {
+                            return;
+                        }
+                        let _ = rollback_entity.update(cx, |this, cx| {
+                            this.set_pending_action(PendingAction::Rollback, cx);
+                        });
                         let body = body.clone();
+                        let task_entity = rollback_entity.clone();
+                        let task_store = watch_store.clone();
+                        let task_uid = watch_uid.clone();
+                        let task_before = watch_before.clone();
+                        let task_kind = watch_kind.clone();
                         if let (Some(client), Some(path)) = (client.clone(), path.clone()) {
                             let _ = weak.update(cx, |_, cx| {
                                 cx.spawn(async move |workbench, cx| {
@@ -841,13 +975,35 @@ impl DetailView {
                                         .spawn(async move { client.replace(&path, &body) })
                                         .await;
                                     let _ = workbench.update(cx, |this, cx| match result {
-                                        Ok(_) => this.toast(
-                                            format!("rolled back to revision {revision}"),
-                                            1,
-                                            cx,
-                                        ),
-                                        Err(error) => this
-                                            .toast(format!("rollback failed: {error}"), 2, cx),
+                                        Ok(value) => {
+                                            if let Some(parsed) =
+                                                Resource::parse("Deployment", value)
+                                            {
+                                                task_store.upsert(parsed);
+                                            }
+                                            this.toast(
+                                                format!("rolled back to revision {revision}"),
+                                                1,
+                                                cx,
+                                            );
+                                            watch_pending_action(
+                                                task_entity.clone(),
+                                                PendingAction::Rollback,
+                                                task_uid.clone(),
+                                                task_before.clone(),
+                                                cx,
+                                            );
+                                        }
+                                        Err(error) => {
+                                            let _ = task_entity.update(cx, |this, cx| {
+                                                this.clear_pending_action(PendingAction::Rollback, cx)
+                                            });
+                                            this.toast(
+                                                format!("rollback failed: {error}"),
+                                                2,
+                                                cx,
+                                            );
+                                        }
                                     });
                                 })
                                 .detach();
@@ -861,6 +1017,13 @@ impl DetailView {
                             let _ = weak.update(cx, |this, cx| {
                                 this.toast(format!("rolled back to revision {revision}"), 1, cx)
                             });
+                            watch_pending_action(
+                                rollback_entity.clone(),
+                                PendingAction::Rollback,
+                                watch_uid.clone(),
+                                watch_before.clone(),
+                                cx,
+                            );
                         }
                     },
                 ))

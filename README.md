@@ -149,7 +149,8 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 - The object drawer's title has a copy button for the resource name, next to the close control.
   Pod drawers also carry a newest-first list of related events with its own scrollbar. The YAML
   editor is a code editor with live highlighting, line numbers, `Ctrl+F` search and native
-  clipboard operations.
+  clipboard operations. Delete and rollback buttons show an in-progress state and wait for the
+  store to reflect the result; a completed delete closes the drawer.
 - Pod logs open on the newest line. The filter highlights every match in place, with the rest of the
   line left readable. The tab strip has left/right arrows that light up only when the open tabs
   overflow; they scroll the strip a page at a time.
