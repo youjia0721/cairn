@@ -1,7 +1,7 @@
 ## Cairn for macOS (Apple Silicon)
 
-The first macOS build: the same application as the Windows release, assembled as a `.app`
-bundle with the Python payload and the DSH runtime inside it.
+The macOS build: the same application as the Windows release, assembled as a `.app` bundle
+with the Python payload and the DSH runtime inside it.
 
 ### What this build is
 
@@ -12,7 +12,7 @@ bundle with the Python payload and the DSH runtime inside it.
   therefore blocks an ordinary double-click on first launch.
 - **Built by CI on a macOS 15 runner.** Compilation, packaging, ad-hoc signing, `codesign
   --verify --deep --strict`, the icon, the runtime import and the zip all happen in the
-  workflow. It has not been launched on a physical Mac yet: treat this as a build to test.
+  workflow. It has not been launched on a physical Mac yet; the Windows build is the one exercised here.
 
 ### Opening it
 
@@ -60,5 +60,5 @@ a broken download. Check the SHA-256 first, then use the command above.
 
 | file | what |
 |---|---|
-| `Cairn-0.1.4-macos-arm64.zip` | `Cairn.app`; unzip and move to `/Applications` |
+| `Cairn-0.1.5-macos-arm64.zip` | `Cairn.app`; unzip and move to `/Applications` |
 | `SHA256SUMS-macos.txt` | checksum |

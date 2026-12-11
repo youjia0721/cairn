@@ -58,8 +58,11 @@ the runner.
 - Windows: build, then attach `dist/release/Cairn-<version>-windows-x64-setup.exe`,
   `Cairn-<version>-windows-x64-portable.zip` and `SHA256SUMS.txt` to the GitHub
   release. `make_latest` only for a stable version.
-- macOS: push a `v<version>-macos.N` tag; `.github/workflows/macos.yml` builds,
-  ad-hoc signs, verifies and creates the prerelease with the zip and checksum.
+- macOS: push a `v<version>-macos.N` tag for a standalone prerelease, or run the
+  `macOS` workflow with `release_tag=v<version>` and `prerelease=false` to attach
+  the arm64 zip and its checksum to an existing stable release. The workflow
+  builds on `macos-15`, ad-hoc signs, verifies, and uploads the zip.
+  Notarisation still needs an Apple Developer account and is not part of this.
 - A build produced by CI alone is not verified: say so in the notes, as the
   macOS release notes do.
 - Never hand out an artifact that exists only on this machine. If it is worth

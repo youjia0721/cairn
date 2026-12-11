@@ -199,7 +199,7 @@ Key 不在这个文件里。
 
 ### macOS（Apple Silicon）
 
-下载 `Cairn-0.1.4-macos-arm64.zip`，解压后把 `Cairn.app` 放进 `/Applications`。
+下载 `Cairn-0.1.5-macos-arm64.zip`，解压后把 `Cairn.app` 放进 `/Applications`。
 要求 **macOS 14 或更新版本**、Apple Silicon（内置 DSH 运行时声明的平台是
 `macosx_14_0_arm64`）。
 

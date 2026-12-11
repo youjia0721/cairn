@@ -5,6 +5,16 @@ name: macOS
 # see .github/macos-release-notes.md.
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing tag to upload to (e.g. v0.1.5); empty uses the pushed tag"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark the release as a prerelease when it has to be created"
+        required: false
+        type: boolean
+        default: true
   push:
     tags: ["v*-macos*"]
 
@@ -125,17 +135,29 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish the prerelease
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish the macOS assets
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" \
+          RELEASE_TAG="${{ inputs.release_tag }}"
+          if [ -z "$RELEASE_TAG" ]; then
+            RELEASE_TAG="$GITHUB_REF_NAME"
+          fi
+          PRERELEASE="${{ inputs.prerelease }}"
+          if [ -z "$PRERELEASE" ]; then
+            PRERELEASE=true
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
               dist/macos/Cairn-*-macos-arm64.zip dist/macos/SHA256SUMS-macos.txt --clobber
           else
-            gh release create "$GITHUB_REF_NAME" \
+            ARGS=(--title "Cairn ${RELEASE_TAG#v} (macOS arm64, unsigned)"
+                  --notes-file .github/macos-release-notes.md)
+            if [ "$PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" \
               dist/macos/Cairn-*-macos-arm64.zip dist/macos/SHA256SUMS-macos.txt \
-              --title "Cairn ${GITHUB_REF_NAME#v} (macOS arm64, unsigned)" \
-              --prerelease --notes-file .github/macos-release-notes.md
+              "${ARGS[@]}"
           fi

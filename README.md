@@ -224,7 +224,7 @@ Download the **Windows x64 setup** asset from
 
 ### macOS (Apple Silicon)
 
-Download `Cairn-0.1.4-macos-arm64.zip`, unzip it, and move `Cairn.app` to `/Applications`.
+Download `Cairn-0.1.5-macos-arm64.zip`, unzip it, and move `Cairn.app` to `/Applications`.
 Requires **macOS 14 or newer** on Apple Silicon (the bundled DSH runtime declares
 `macosx_14_0_arm64`).
 
