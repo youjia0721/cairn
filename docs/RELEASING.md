@@ -103,9 +103,13 @@ and no assets), and their installers were deleted on 2026-12-06. Do not
 distribute them; build a new version instead.
 
 `v0.1.4-beta.9` is **published** as a prerelease (2026-12-07): Windows x64 setup,
-portable zip and `SHA256SUMS.txt`. `v0.1.5-beta.1` through `v0.1.5-beta.10` are
-published the same way, on the 0.1.5 line. Their tags and the published assets
-are the copies that matter.
+portable zip and `SHA256SUMS.txt`. `v0.1.5-beta.1` through `v0.1.5-beta.10` were
+published the same way, on the 0.1.5 line.
+
+`v0.1.5` is the stable release for that line and carries Windows x64 plus the
+macOS arm64 zip; the macOS workflow uploaded the arm64 asset to the existing
+release. `v0.1.6-beta.1` starts the next line. Their tags and the published
+assets are the copies that matter.
 
 ## Checklist
 
