@@ -1,7 +1,9 @@
 //! The cluster handle every view depends on.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 
@@ -66,6 +68,21 @@ pub struct MetricPoint {
     pub mem: f32,
 }
 
+/// One per-object sample kept for the expandable charts. Network fields use
+/// `-1` for "provider has no series", so a point stays a compact fixed record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetricHistoryPoint {
+    pub at: u64,
+    pub cpu_millis: i64,
+    pub memory_mib: i64,
+    pub rx_bps: i64,
+    pub tx_bps: i64,
+}
+
+/// Twelve hours at one sample per 30 seconds. The UI asks for at most 12h.
+const METRIC_HISTORY_SECONDS: u64 = 12 * 60 * 60;
+const METRIC_HISTORY_INTERVAL: u64 = 30;
+
 /// A short rolling window of usage, for the sparklines on the overview.
 #[derive(Clone, Debug, Default)]
 pub struct MetricsHistory {
@@ -91,6 +108,7 @@ pub struct HandleInner {
     /// Present for live clusters: the actions that write need a real endpoint.
     client: Mutex<Option<Arc<crate::client::KubeClient>>>,
     history: Mutex<MetricsHistory>,
+    metric_history: Mutex<HashMap<String, VecDeque<MetricHistoryPoint>>>,
     /// Which provider is answering, and whether it answered last round.
     metrics: Mutex<crate::metrics::ProviderState>,
     /// Why automatic discovery has not taken over, kept separately from the
@@ -132,6 +150,7 @@ impl ClusterHandle {
             status_rev: AtomicU64::new(0),
             client: Mutex::new(None),
             history: Mutex::new(MetricsHistory::default()),
+            metric_history: Mutex::new(HashMap::new()),
             metrics: Mutex::new(crate::metrics::ProviderState::default()),
             metrics_discovery: Mutex::new(None),
             external_metrics: AtomicBool::new(false),
@@ -182,6 +201,87 @@ impl ClusterHandle {
 
     pub fn metrics_history(&self) -> MetricsHistory {
         self.0.history.lock().clone()
+    }
+
+    /// Record the samples the current provider just returned. One point per
+    /// object every 30 seconds is enough for the chart ranges and keeps a
+    /// twelve-hour window bounded.
+    pub fn record_metric_samples(&self, samples: &[crate::metrics::MetricSample]) {
+        let now = unix_now();
+        let mut all = self.0.metric_history.lock();
+        all.retain(|_, points| {
+            points
+                .back()
+                .map(|point| now.saturating_sub(point.at) <= METRIC_HISTORY_SECONDS)
+                .unwrap_or(false)
+        });
+        for sample in samples {
+            let Some(resource) =
+                self.0
+                    .store
+                    .get_by(sample.kind, sample.namespace.as_deref(), &sample.name)
+            else {
+                continue;
+            };
+            let points = all.entry(resource.uid.clone()).or_default();
+            if points
+                .back()
+                .map(|point| now.saturating_sub(point.at) < METRIC_HISTORY_INTERVAL)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            points.push_back(MetricHistoryPoint {
+                at: now,
+                cpu_millis: sample.cpu_millis,
+                memory_mib: sample.memory_mib,
+                rx_bps: sample.rx_bps.unwrap_or(-1),
+                tx_bps: sample.tx_bps.unwrap_or(-1),
+            });
+            while points
+                .front()
+                .map(|point| now.saturating_sub(point.at) > METRIC_HISTORY_SECONDS)
+                .unwrap_or(false)
+            {
+                points.pop_front();
+            }
+        }
+    }
+
+    /// Read the retained history for one object, oldest first.
+    pub fn metric_history(&self, uid: &str) -> Vec<MetricHistoryPoint> {
+        self.0
+            .metric_history
+            .lock()
+            .get(uid)
+            .map(|points| points.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Demo mode mutates metrics inside the store rather than returning a
+    /// sample list; scan the two metric-bearing kinds for the same history.
+    pub fn record_store_metrics(&self) {
+        let mut samples = Vec::new();
+        for kind in ["Pod", "Node"] {
+            for resource in self.0.store.list(kind, None) {
+                let Some(cpu_millis) = crate::object::jint(&resource.raw, "metrics.cpu_millis")
+                else {
+                    continue;
+                };
+                samples.push(crate::metrics::MetricSample {
+                    kind: if kind == "Pod" { "Pod" } else { "Node" },
+                    namespace: resource.namespace.clone(),
+                    name: resource.name.clone(),
+                    cpu_millis,
+                    memory_mib: crate::object::jint(&resource.raw, "metrics.memory_mib")
+                        .unwrap_or(0),
+                    rx_bps: crate::object::jint(&resource.raw, "metrics.network_rx_bps"),
+                    tx_bps: crate::object::jint(&resource.raw, "metrics.network_tx_bps"),
+                    containers: Vec::new(),
+                });
+            }
+        }
+        self.record_metric_samples(&samples);
     }
 
     /// Record a usage sample for the sparklines, labelled with whatever the
@@ -328,5 +428,50 @@ impl ClusterHandle {
         if let Some(stop) = self.0.stop.lock().take() {
             stop();
         }
+    }
+}
+
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod metric_history_tests {
+    use super::{ClusterHandle, ClusterInfo};
+    use crate::metrics::MetricSample;
+    use crate::object::Resource;
+    use crate::store::Store;
+
+    #[test]
+    fn samples_are_recorded_per_uid_with_network_sentinel() {
+        let store = Store::new();
+        let value = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "api-0", "namespace": "demo", "uid": "uid-api-0"},
+            "spec": {},
+            "status": {}
+        });
+        store.upsert(Resource::parse("Pod", value).unwrap());
+        let handle = ClusterHandle::new(ClusterInfo::demo(), store, || {});
+        handle.record_metric_samples(&[MetricSample {
+            kind: "Pod",
+            namespace: Some("demo".into()),
+            name: "api-0".into(),
+            cpu_millis: 125,
+            memory_mib: 64,
+            rx_bps: None,
+            tx_bps: None,
+            containers: Vec::new(),
+        }]);
+        let points = handle.metric_history("uid-api-0");
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].cpu_millis, 125);
+        assert_eq!(points[0].memory_mib, 64);
+        assert_eq!(points[0].rx_bps, -1);
     }
 }

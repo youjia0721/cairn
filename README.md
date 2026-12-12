@@ -161,8 +161,10 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 - Pod and Node tables and drawers show CPU in millicores (always suffixed `m`, never an unlabelled
   core fraction), memory in MiB/GiB, and network receive/transmit rates from Prometheus. Drawer
   charts mark requests and limits for pods, and capacity, total requests and total limits for
-  nodes. Prometheus rate queries use a one-minute window. Missing measurements show `—` instead
-  of a fake zero.
+  nodes. Each CPU, memory and network row has an expand control that opens a line chart over the
+  last 30m, 1h, 3h, 8h or 12h (default 1h), refreshed every 30 seconds from a per-object history
+  retained for 12 hours. Prometheus rate queries use a one-minute window. Missing measurements show
+  `—` instead of a fake zero.
 - Detail drawer with metadata, labels, containers, conditions, rollout, routing, events and
   highlighted YAML. **Edit then Apply** issues a real `PUT` on LIVE. Values copy in one click,
   and the last configuration sent by `kubectl apply` appears as a separate section when present.

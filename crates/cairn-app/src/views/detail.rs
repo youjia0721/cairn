@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use cairn_core::Context as CoreContext;
 use cairn_kube::metrics::{parse_cpu_millis, parse_memory_mib};
+use cairn_kube::cluster::MetricHistoryPoint;
 use cairn_kube::object::{
-    Resource, format_cpu, format_mem, format_rate, jarr, jbool, jint, jstr, now_secs,
-    parse_rfc3339,
+    Resource, format_cpu, format_cpu_usage, format_mem, format_rate, jarr, jbool, jint, jstr,
+    now_secs, parse_rfc3339,
 };
 use cairn_ui::theme::{FONT_MONO, RADIUS, palette};
 use cairn_ui::widget::{
@@ -16,6 +17,7 @@ use cairn_ui::widget::{
 };
 use cairn_ui::widget::code::yaml_view;
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::chart::LineChart;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Entity, MouseButton, Render, ScrollHandle, SharedString,
@@ -96,6 +98,99 @@ fn watch_pending_action(
     .detach();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetricKind {
+    Cpu,
+    Mem,
+    Rx,
+    Tx,
+}
+
+impl MetricKind {
+    fn label(self) -> &'static str {
+        match self {
+            MetricKind::Cpu => "CPU",
+            MetricKind::Mem => "Memory",
+            MetricKind::Rx => "Net In",
+            MetricKind::Tx => "Net Out",
+        }
+    }
+
+    fn value(self, point: &MetricHistoryPoint) -> Option<f32> {
+        match self {
+            MetricKind::Cpu => Some(point.cpu_millis as f32),
+            MetricKind::Mem => Some(point.memory_mib as f32),
+            MetricKind::Rx => (point.rx_bps >= 0).then_some(point.rx_bps as f32),
+            MetricKind::Tx => (point.tx_bps >= 0).then_some(point.tx_bps as f32),
+        }
+    }
+
+    fn format(self, value: f64) -> String {
+        match self {
+            MetricKind::Cpu => format_cpu_usage(value as i64),
+            MetricKind::Mem => format_mem(value as i64),
+            MetricKind::Rx | MetricKind::Tx => format_rate(value as i64),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChartRange {
+    M30,
+    H1,
+    H3,
+    H8,
+    H12,
+}
+
+impl ChartRange {
+    const ALL: [ChartRange; 5] = [
+        ChartRange::M30,
+        ChartRange::H1,
+        ChartRange::H3,
+        ChartRange::H8,
+        ChartRange::H12,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ChartRange::M30 => "30m",
+            ChartRange::H1 => "1h",
+            ChartRange::H3 => "3h",
+            ChartRange::H8 => "8h",
+            ChartRange::H12 => "12h",
+        }
+    }
+
+    fn seconds(self) -> u64 {
+        match self {
+            ChartRange::M30 => 30 * 60,
+            ChartRange::H1 => 60 * 60,
+            ChartRange::H3 => 3 * 60 * 60,
+            ChartRange::H8 => 8 * 60 * 60,
+            ChartRange::H12 => 12 * 60 * 60,
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|range| *range == self).unwrap_or(1)
+    }
+}
+
+type ExpandHandler = std::rc::Rc<dyn Fn(MetricKind, &mut Window, &mut App)>;
+type RangeHandler = std::rc::Rc<dyn Fn(ChartRange, &mut App)>;
+
+struct MetricChartData<'a> {
+    kind: MetricKind,
+    id: String,
+    points: &'a [(u64, f32)],
+    ceiling: i64,
+    expanded: bool,
+    range: ChartRange,
+    on_expand: ExpandHandler,
+    on_range: RangeHandler,
+}
+
 pub struct DetailView {
     workbench: WeakEntity<Cairn>,
     #[allow(dead_code)]
@@ -107,6 +202,10 @@ pub struct DetailView {
     /// A destructive or rollout action is on screen until the store shows the
     /// resulting object state (or the action fails).
     pending_action: Option<PendingAction>,
+    /// Which metric's history chart is expanded in the drawer, if any.
+    expanded_metric: Option<MetricKind>,
+    chart_range: ChartRange,
+    chart_ticker_running: bool,
     editing: bool,
     edit_state: Option<Entity<EditorState>>,
     edit_error: Option<String>,
@@ -161,6 +260,9 @@ impl DetailView {
             tab: 0,
             confirm_delete: false,
             pending_action: None,
+            expanded_metric: None,
+            chart_range: ChartRange::H1,
+            chart_ticker_running: false,
             editing: false,
             edit_state: None,
             edit_error: None,
@@ -615,6 +717,53 @@ impl Render for DetailView {
 }
 
 impl DetailView {
+    fn toggle_metric_chart(&mut self, kind: MetricKind, cx: &mut gpui_kit::Context<Self>) {
+        self.expanded_metric = if self.expanded_metric == Some(kind) {
+            None
+        } else {
+            Some(kind)
+        };
+        if self.expanded_metric.is_some() {
+            self.ensure_chart_ticker(cx);
+        }
+        cx.notify();
+    }
+
+    fn set_chart_range(&mut self, range: ChartRange, cx: &mut gpui_kit::Context<Self>) {
+        if self.chart_range != range {
+            self.chart_range = range;
+            cx.notify();
+        }
+    }
+
+    fn ensure_chart_ticker(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.chart_ticker_running {
+            return;
+        }
+        self.chart_ticker_running = true;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        this.chart_ticker_running = this.expanded_metric.is_some();
+                        if this.chart_ticker_running {
+                            cx.notify();
+                        }
+                        this.chart_ticker_running
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn set_pending_action(&mut self, action: PendingAction, cx: &mut gpui_kit::Context<Self>) {
         self.pending_action = Some(action);
         cx.notify();
@@ -1301,6 +1450,58 @@ impl DetailView {
             );
         }
 
+        let history = self
+            .workbench
+            .upgrade()
+            .and_then(|workbench| workbench.read(cx).cluster())
+            .map(|cluster| cluster.metric_history(&self.uid))
+            .unwrap_or_default();
+        let cpu_points = metric_points(&history, MetricKind::Cpu);
+        let mem_points = metric_points(&history, MetricKind::Mem);
+        let rx_points = metric_points(&history, MetricKind::Rx);
+        let tx_points = metric_points(&history, MetricKind::Tx);
+        let (on_expand, on_range) = chart_handlers(cx);
+        let cpu_chart = MetricChartData {
+            kind: MetricKind::Cpu,
+            id: format!("pod-cpu-chart-{}", self.uid),
+            points: &cpu_points,
+            ceiling: limit_cpu.max(request_cpu),
+            expanded: self.expanded_metric == Some(MetricKind::Cpu),
+            range: self.chart_range,
+            on_expand: on_expand.clone(),
+            on_range: on_range.clone(),
+        };
+        let mem_chart = MetricChartData {
+            kind: MetricKind::Mem,
+            id: format!("pod-mem-chart-{}", self.uid),
+            points: &mem_points,
+            ceiling: limit_mem.max(request_mem),
+            expanded: self.expanded_metric == Some(MetricKind::Mem),
+            range: self.chart_range,
+            on_expand: on_expand.clone(),
+            on_range: on_range.clone(),
+        };
+        let rx_chart = MetricChartData {
+            kind: MetricKind::Rx,
+            id: format!("pod-rx-chart-{}", self.uid),
+            points: &rx_points,
+            ceiling: 0,
+            expanded: self.expanded_metric == Some(MetricKind::Rx),
+            range: self.chart_range,
+            on_expand: on_expand.clone(),
+            on_range: on_range.clone(),
+        };
+        let tx_chart = MetricChartData {
+            kind: MetricKind::Tx,
+            id: format!("pod-tx-chart-{}", self.uid),
+            points: &tx_points,
+            ceiling: 0,
+            expanded: self.expanded_metric == Some(MetricKind::Tx),
+            range: self.chart_range,
+            on_expand: on_expand.clone(),
+            on_range: on_range.clone(),
+        };
+
         let mut sections: Vec<AnyElement> = Vec::new();
         sections.push(section_title("Resource usage").into_any_element());
         if !metrics_available {
@@ -1324,6 +1525,8 @@ impl DetailView {
             (limit_cpu, limit_mem),
             &self.series(&pod_key, 0),
             &self.series(&pod_key, 1),
+            &cpu_chart,
+            &mem_chart,
         ));
 
         let net_rx = jint(raw, "metrics.network_rx_bps");
@@ -1342,6 +1545,8 @@ impl DetailView {
             net_tx,
             &self.series(&net_key, 0),
             &self.series(&net_key, 1),
+            &rx_chart,
+            &tx_chart,
         ));
 
         sections.push(
@@ -1700,6 +1905,58 @@ impl DetailView {
             })
             .collect();
 
+        let history = self
+            .workbench
+            .upgrade()
+            .and_then(|workbench| workbench.read(cx).cluster())
+            .map(|cluster| cluster.metric_history(&self.uid))
+            .unwrap_or_default();
+        let cpu_points = metric_points(&history, MetricKind::Cpu);
+        let mem_points = metric_points(&history, MetricKind::Mem);
+        let rx_points = metric_points(&history, MetricKind::Rx);
+        let tx_points = metric_points(&history, MetricKind::Tx);
+        let (on_expand, on_range) = chart_handlers(cx);
+        let cpu_chart = MetricChartData {
+            kind: MetricKind::Cpu,
+            id: format!("node-cpu-chart-{}", self.uid),
+            points: &cpu_points,
+            ceiling: capacity_cpu,
+            expanded: self.expanded_metric == Some(MetricKind::Cpu),
+            range: self.chart_range,
+            on_expand: on_expand.clone(),
+            on_range: on_range.clone(),
+        };
+        let mem_chart = MetricChartData {
+            kind: MetricKind::Mem,
+            id: format!("node-mem-chart-{}", self.uid),
+            points: &mem_points,
+            ceiling: capacity_mem,
+            expanded: self.expanded_metric == Some(MetricKind::Mem),
+            range: self.chart_range,
+            on_expand: on_expand.clone(),
+            on_range: on_range.clone(),
+        };
+        let rx_chart = MetricChartData {
+            kind: MetricKind::Rx,
+            id: format!("node-rx-chart-{}", self.uid),
+            points: &rx_points,
+            ceiling: 0,
+            expanded: self.expanded_metric == Some(MetricKind::Rx),
+            range: self.chart_range,
+            on_expand: on_expand.clone(),
+            on_range: on_range.clone(),
+        };
+        let tx_chart = MetricChartData {
+            kind: MetricKind::Tx,
+            id: format!("node-tx-chart-{}", self.uid),
+            points: &tx_points,
+            ceiling: 0,
+            expanded: self.expanded_metric == Some(MetricKind::Tx),
+            range: self.chart_range,
+            on_expand: on_expand.clone(),
+            on_range: on_range.clone(),
+        };
+
         let mut sections: Vec<AnyElement> = Vec::new();
         sections.push(section_title("Resource usage").into_any_element());
         sections.push(node_usage_card(
@@ -1712,6 +1969,8 @@ impl DetailView {
             &self.series(&node_key, 0),
             &self.series(&node_key, 1),
             &self.series(&pods_key, 0),
+            &cpu_chart,
+            &mem_chart,
         ));
 
         let net_rx = jint(raw, "metrics.network_rx_bps");
@@ -1730,6 +1989,8 @@ impl DetailView {
             net_tx,
             &self.series(&net_key, 0),
             &self.series(&net_key, 1),
+            &rx_chart,
+            &tx_chart,
         ));
 
         sections.push(section_title("System").into_any_element());
@@ -3006,6 +3267,8 @@ fn node_usage_card(
     cpu_series: &[f32],
     mem_series: &[f32],
     pod_series: &[f32],
+    cpu_chart: &MetricChartData<'_>,
+    mem_chart: &MetricChartData<'_>,
 ) -> AnyElement {
     div()
         .flex()
@@ -3048,6 +3311,7 @@ fn node_usage_card(
             cpu_series,
             p.accent,
             format_cpu,
+            Some(cpu_chart),
         ))
         .child(node_metric_line(
             p,
@@ -3060,6 +3324,7 @@ fn node_usage_card(
             mem_series,
             p.purple,
             format_mem,
+            Some(mem_chart),
         ))
         .child(node_metric_line(
             p,
@@ -3072,6 +3337,7 @@ fn node_usage_card(
             pod_series,
             p.success,
             format_count,
+            None,
         ))
         .into_any_element()
 }
@@ -3087,6 +3353,7 @@ fn node_metric_line(
     series: &[f32],
     color: gpui_kit::Rgba,
     format: fn(i64) -> String,
+    chart: Option<&MetricChartData<'_>>,
 ) -> AnyElement {
     let scale = capacity
         .max(allocatable)
@@ -3099,6 +3366,10 @@ fn node_metric_line(
     let limit_at = (limit > 0).then(|| limit as f32 / scale);
     let capacity_at = (capacity > 0).then(|| capacity as f32 / scale);
     let allocatable_at = (allocatable > 0).then(|| allocatable as f32 / scale);
+    let expand_button = chart.map(|chart| chart_toggle(p, chart));
+    let panel = chart
+        .filter(|chart| chart.expanded)
+        .map(|chart| metric_chart_panel(p, chart));
     div()
         .flex()
         .flex_col()
@@ -3138,7 +3409,8 @@ fn node_metric_line(
                             if limit > 0 { format(limit) } else { "—".into() },
                         )),
                 )
-                .child(mini_sparkline(series, color, p)),
+                .child(mini_sparkline(series, color, p))
+                .when_some(expand_button, |el, button| el.child(button)),
         )
         .child(
             div()
@@ -3200,6 +3472,7 @@ fn node_metric_line(
                     )
                 }),
         )
+        .when_some(panel, |el, panel| el.child(panel))
         .into_any_element()
 }
 
@@ -3360,6 +3633,8 @@ fn pod_usage_card(
     limits: (i64, i64),
     cpu_series: &[f32],
     mem_series: &[f32],
+    cpu_chart: &MetricChartData<'_>,
+    mem_chart: &MetricChartData<'_>,
 ) -> AnyElement {
     div()
         .flex()
@@ -3392,10 +3667,26 @@ fn pod_usage_card(
                 ),
         )
         .child(metric_line(
-            p, "CPU", usage.0, requests.0, limits.0, cpu_series, p.accent, format_cpu,
+            p,
+            "CPU",
+            usage.0,
+            requests.0,
+            limits.0,
+            cpu_series,
+            p.accent,
+            format_cpu,
+            Some(cpu_chart),
         ))
         .child(metric_line(
-            p, "MEM", usage.1, requests.1, limits.1, mem_series, p.purple, format_mem,
+            p,
+            "MEM",
+            usage.1,
+            requests.1,
+            limits.1,
+            mem_series,
+            p.purple,
+            format_mem,
+            Some(mem_chart),
         ))
         .into_any_element()
 }
@@ -3559,6 +3850,7 @@ fn container_card(
                     cpu_series,
                     p.accent,
                     format_cpu,
+                    None,
                 ))
                 .child(metric_line(
                     p,
@@ -3569,6 +3861,7 @@ fn container_card(
                     mem_series,
                     p.purple,
                     format_mem,
+                    None,
                 )),
         )
         .into_any_element()
@@ -3583,6 +3876,7 @@ fn metric_line(
     series: &[f32],
     color: gpui_kit::Rgba,
     format: fn(i64) -> String,
+    chart: Option<&MetricChartData<'_>>,
 ) -> AnyElement {
     let capacity = if limit > 0 {
         limit
@@ -3595,6 +3889,10 @@ fn metric_line(
     let fraction = (usage as f32 / scale).clamp(0.0, 1.0);
     let request_at = (request > 0).then(|| request as f32 / scale);
     let limit_at = (limit > 0).then(|| limit as f32 / scale);
+    let expand_button = chart.map(|chart| chart_toggle(p, chart));
+    let panel = chart
+        .filter(|chart| chart.expanded)
+        .map(|chart| metric_chart_panel(p, chart));
     let detail = if request > 0 || limit > 0 {
         format!(
             "req {} · lim {}",
@@ -3638,7 +3936,8 @@ fn metric_line(
                         .text_color(p.text_faint)
                         .child(detail),
                 )
-                .child(mini_sparkline(series, color, p)),
+                .child(mini_sparkline(series, color, p))
+                .when_some(expand_button, |el, button| el.child(button)),
         )
         .child(
             div()
@@ -3678,6 +3977,7 @@ fn metric_line(
                     )
                 }),
         )
+        .when_some(panel, |el, panel| el.child(panel))
         .into_any_element()
 }
 
@@ -3687,29 +3987,43 @@ fn network_card(
     tx: Option<i64>,
     rx_series: &[f32],
     tx_series: &[f32],
+    rx_chart: &MetricChartData<'_>,
+    tx_chart: &MetricChartData<'_>,
 ) -> AnyElement {
-    let line = |label: &'static str, value: Option<i64>, series: &[f32], color| {
+    let line = |label: &'static str,
+                value: Option<i64>,
+                series: &[f32],
+                color,
+                chart: &MetricChartData<'_>| {
+        let panel = chart.expanded.then(|| metric_chart_panel(p, chart));
         div()
             .flex()
-            .items_center()
-            .gap(px(5.0))
+            .flex_col()
             .child(
                 div()
-                    .w(px(28.0))
-                    .text_size(px(8.5))
-                    .text_color(p.text_faint)
-                    .child(label),
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .text_size(px(8.5))
+                            .text_color(p.text_faint)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .w(px(78.0))
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.0))
+                            .text_color(if value.is_some() { color } else { p.text_faint })
+                            .child(value.map(format_rate).unwrap_or_else(|| "—".into())),
+                    )
+                    .child(div().flex_1())
+                    .child(mini_sparkline(series, color, p))
+                    .child(chart_toggle(p, chart)),
             )
-            .child(
-                div()
-                    .w(px(78.0))
-                    .font_family(FONT_MONO)
-                    .text_size(px(10.0))
-                    .text_color(if value.is_some() { color } else { p.text_faint })
-                    .child(value.map(format_rate).unwrap_or_else(|| "—".into())),
-            )
-            .child(div().flex_1())
-            .child(mini_sparkline(series, color, p))
+            .when_some(panel, |el, panel| el.child(panel))
             .into_any_element()
     };
     div()
@@ -3744,9 +4058,160 @@ fn network_card(
                     )
                 }),
         )
-        .child(line("In", rx, rx_series, p.cyan))
-        .child(line("Out", tx, tx_series, p.purple))
+        .child(line("In", rx, rx_series, p.cyan, rx_chart))
+        .child(line("Out", tx, tx_series, p.purple, tx_chart))
         .into_any_element()
+}
+
+fn chart_handlers(
+    cx: &mut gpui_kit::Context<DetailView>,
+) -> (ExpandHandler, RangeHandler) {
+    let expand = cx.entity().downgrade();
+    let on_expand: ExpandHandler = std::rc::Rc::new(move |kind, _, cx| {
+        let _ = expand.update(cx, |this, cx| this.toggle_metric_chart(kind, cx));
+    });
+    let range = cx.entity().downgrade();
+    let on_range: RangeHandler = std::rc::Rc::new(move |next, cx| {
+        let _ = range.update(cx, |this, cx| this.set_chart_range(next, cx));
+    });
+    (on_expand, on_range)
+}
+
+fn metric_points(history: &[MetricHistoryPoint], kind: MetricKind) -> Vec<(u64, f32)> {
+    history
+        .iter()
+        .filter_map(|point| kind.value(point).map(|value| (point.at, value)))
+        .collect()
+}
+
+fn chart_toggle(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>) -> AnyElement {
+    let icon_name = if chart.expanded {
+        IconName::ChevronUp
+    } else {
+        IconName::ChartLine
+    };
+    let on_expand = chart.on_expand.clone();
+    let kind = chart.kind;
+    icon_button(
+        format!("{}-toggle", chart.id),
+        icon_name,
+        if chart.expanded { "Collapse chart" } else { "Expand chart" },
+        p.text_faint,
+        move |_, window, cx| on_expand(kind, window, cx),
+    )
+    .into_any_element()
+}
+
+fn metric_chart_panel(p: &cairn_ui::theme::Palette, chart: &MetricChartData<'_>) -> AnyElement {
+    let now = now_secs().max(0) as u64;
+    let cutoff = now.saturating_sub(chart.range.seconds());
+    let points: Vec<(String, f32)> = chart
+        .points
+        .iter()
+        .filter(|(at, _)| *at >= cutoff)
+        .map(|(at, value)| (chart_ago(now.saturating_sub(*at)), *value))
+        .collect();
+    let peak = points.iter().map(|(_, value)| *value).fold(0.0f32, f32::max);
+    let ceiling = if chart.ceiling > 0 {
+        (chart.ceiling as f32).max(peak * 1.05).max(1.0)
+    } else {
+        (peak * 1.15).max(1.0)
+    };
+    let on_range = chart.on_range.clone();
+    let chips: Vec<AnyElement> = ChartRange::ALL
+        .iter()
+        .map(|range| {
+            let active = *range == chart.range;
+            let on_range = on_range.clone();
+            let range = *range;
+            div()
+                .id(SharedString::from(format!("{}-range-{}", chart.id, range.label())))
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_size(px(8.5))
+                .text_color(if active { p.text } else { p.text_faint })
+                .bg(if active { p.accent_soft } else { p.elevated })
+                .hover(|el| el.bg(p.hover))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| on_range(range, cx))
+                .child(range.label())
+                .into_any_element()
+        })
+        .collect();
+    let kind = chart.kind;
+    let body = if points.is_empty() {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(130.0))
+            .text_size(px(9.0))
+            .text_color(p.text_faint)
+            .child("No samples in this range yet")
+            .into_any_element()
+    } else {
+        div()
+            .h(px(130.0))
+            .w_full()
+            .child(
+                LineChart::new(points)
+                    .id(chart.id.clone())
+                    .x(|point| point.0.clone())
+                    .y(|point| point.1)
+                    .stroke(kind_color(kind, p))
+                    .y_domain(0.0, ceiling)
+                    .y_axis(true)
+                    .y_tick_count(3)
+                    .y_tick_format(move |value| kind.format(value))
+                    .tooltip_value(move |_, value| kind.format(value).into())
+                    .name(kind.label())
+                    .tick_margin(4)
+                    .appear(false),
+            )
+            .into_any_element()
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .mt(px(2.0))
+        .pt(px(4.0))
+        .border_t_1()
+        .border_color(p.border.opacity(0.6))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(p.text_faint)
+                        .child(format!("{} · last {}", kind.label(), chart.range.label())),
+                )
+                .child(div().flex_1())
+                .children(chips),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+fn chart_ago(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("-{}h", seconds / 3600)
+    } else {
+        format!("-{}m", (seconds / 60).max(1))
+    }
+}
+
+fn kind_color(kind: MetricKind, p: &cairn_ui::theme::Palette) -> gpui_kit::Rgba {
+    match kind {
+        MetricKind::Cpu => p.accent,
+        MetricKind::Mem => p.purple,
+        MetricKind::Rx => p.cyan,
+        MetricKind::Tx => p.purple,
+    }
 }
 
 fn mini_sparkline(

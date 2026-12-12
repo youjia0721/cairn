@@ -60,12 +60,14 @@ fn sync_kind(client: &KubeClient, store: &Store, kind: &'static str) -> Result<u
 ///
 /// `None` means the metrics API is not installed (or not permitted): the UI uses
 /// that to say "no metrics" instead of drawing a flat line.
-fn sync_metrics(client: &KubeClient, store: &Store) -> Option<usize> {
+fn sync_metrics(client: &KubeClient, handle: &ClusterHandle, store: &Store) -> Option<usize> {
     let nodes = client.get("/apis/metrics.k8s.io/v1beta1/nodes").ok()?;
     let pods = client.get("/apis/metrics.k8s.io/v1beta1/pods").ok()?;
     let mut samples = crate::metrics::node_samples(&nodes);
     samples.extend(crate::metrics::pod_samples(&pods));
-    Some(store.apply_metrics(&samples))
+    let applied = store.apply_metrics(&samples);
+    handle.record_metric_samples(&samples);
+    Some(applied)
 }
 
 /// The built-in provider. It becomes one of two sources the UI can show; a
@@ -83,7 +85,7 @@ fn poll_builtin_metrics(handle: &ClusterHandle, client: &KubeClient, store: &Sto
     if handle.has_external_metrics() {
         return;
     }
-    let available = sync_metrics(client, store).is_some();
+    let available = sync_metrics(client, handle, store).is_some();
     handle.set_metrics_provider(metrics_server_info());
     handle.set_metrics_available(available);
     if available {

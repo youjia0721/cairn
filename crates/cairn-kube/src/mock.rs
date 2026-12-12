@@ -985,6 +985,7 @@ pub fn spawn() -> ClusterHandle {
 
     // Seed one sample immediately so the overview has a curve on the first frame.
     push_sample(&handle, &thread_store);
+    handle.record_store_metrics();
 
     let thread_handle = handle.clone();
     thread::Builder::new()
@@ -998,6 +999,7 @@ pub fn spawn() -> ClusterHandle {
                 }
                 tick(&thread_store, &mut rng);
                 push_sample(&thread_handle, &thread_store);
+                thread_handle.record_store_metrics();
             }
         })
         .expect("spawn demo cluster thread");

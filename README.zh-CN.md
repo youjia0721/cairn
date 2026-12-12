@@ -141,8 +141,10 @@ Key 不在这个文件里。
   命名空间筛选支持搜索与多选；顶栏的集群/命名空间菜单在列表很长时可滚动，不再截断。
 - Pod 与 Node 的列表和抽屉统一用毫核展示 CPU（始终带 `m`，不会出现没有单位的核心小数），
   内存用 MiB/GiB，并展示 Prometheus 的网络收发速率；抽屉图表标注 Pod 的 requests/limits 位置，
-  以及 Node 的 capacity、总 requests 和总 limits 位置。Prometheus 速率查询统一使用 1 分钟窗口。
-  没有采集到数据时显示 `—`，不伪造 0。
+  以及 Node 的 capacity、总 requests 和总 limits 位置。CPU、内存和网络每一行右侧都有展开按钮，
+  可查看最近 30 分钟、1 小时、3 小时、8 小时或 12 小时的折线图（默认 1 小时），每 30 秒刷新；
+  每个对象的历史保留 12 小时。Prometheus 速率查询统一使用 1 分钟窗口。没有采集到数据时显示 `—`，
+  不伪造 0。
 - 详情抽屉：元数据、标签、容器、conditions、rollout、routing、事件与高亮 YAML。
   **编辑后 Apply** 在 LIVE 上走真实 `PUT`。值可一键复制，`kubectl apply` 留下的
   last-applied 配置会单独展示。拖动左侧边缘可以改变宽度，宽度会跨重启保留。

@@ -707,6 +707,7 @@ fn run_poller(
                 let mut samples = pods;
                 samples.extend(nodes);
                 let applied = handle.store().apply_metrics(&samples);
+                handle.record_metric_samples(&samples);
                 handle.set_metrics_available(applied > 0);
                 handle.set_metrics_error(None);
                 last_error = None;
@@ -841,6 +842,7 @@ fn run_discovery(
                     let mut samples = pods;
                     samples.extend(nodes);
                     let applied = handle.store().apply_metrics(&samples);
+                    handle.record_metric_samples(&samples);
                     handle.set_metrics_available(applied > 0);
                     handle.set_metrics_error(None);
                     last_error = None;
