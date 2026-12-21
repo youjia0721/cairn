@@ -141,6 +141,11 @@ the next line. Their tags and the published assets are the copies that matter.
 setup, portable zip and `SHA256SUMS.txt`, plus the macOS arm64 DMG and
 `SHA256SUMS-macos.txt` uploaded by the macOS workflow.
 
+`v0.1.7-beta.1` is the first published prerelease on the 0.1.7 line
+(2026-12-22): Windows x64 setup, portable zip and `SHA256SUMS.txt`, plus the
+macOS arm64 DMG and `SHA256SUMS-macos.txt` from the macOS workflow. It is for
+verification, not a stable release.
+
 ## Checklist
 
 - [ ] version bumped, tests pass
