@@ -161,6 +161,10 @@ $size = [math]::Round((Get-Item $built).Length / 1MB, 1)
 Write-Host ''
 Write-Host "built in $([int]$elapsed.TotalMinutes)m $($elapsed.Seconds)s  ->  $built ($size MB)" -ForegroundColor Green
 
+Write-Host ''
+Write-Host 'verifying the built executable starts and carries its manifest...'
+& (Join-Path $PSScriptRoot 'verify-windows-exe.ps1') -Path $built
+
 if (-not $NoDist) {
     $dist = Join-Path $root 'dist'
     New-Item -ItemType Directory -Force -Path $dist | Out-Null

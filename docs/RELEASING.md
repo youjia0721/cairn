@@ -88,11 +88,16 @@ numbered release. To check a change before it is merged, dispatch the workflow
 on the branch; to test packaging without waiting for 03:00, dispatch it by
 hand.
 
-The build step ends with `Cairn.exe --version`; if it fails, the workflow prints
-the exit code and whether `icuuc.dll` and `icu.dll` exist in `System32`. A
-non-zero exit with no output usually means the Windows loader rejected an
-import before `main` ran, which is how the missing `icuuc.dll` forwarder on the
-hosted runner showed up (see `vendor/gpui-pre-windows/README.md`).
+The build step ends by running `scripts/verify-windows-exe.ps1` (also called by
+`scripts/build-release.ps1`). It checks the executable embeds the Common
+Controls v6 manifest required by `gpui-pre-windows`'s `TaskDialogIndirect`
+import, runs `Cairn.exe --version` with a timeout, and compares the version
+with `Cargo.toml`. On a loader failure it prints the exit code in hex and
+whether `icuuc.dll` and `icu.dll` exist in `System32`. Without the manifest the
+MSVC binary binds legacy `comctl32.dll` and exits `0xC0000139` before `main`;
+MinGW's CRT supplies its own default manifest, MSVC does not. Publishing the
+moving `nightly` release is restricted to `refs/heads/main`, so a branch
+dispatch verifies packaging without replacing the published assets.
 
 ## Pruning `dist/release`
 

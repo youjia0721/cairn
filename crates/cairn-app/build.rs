@@ -85,6 +85,7 @@ fn resource_compiler() -> Option<ResourceCompiler> {
 
 fn main() {
     println!("cargo:rerun-if-changed=../../installer/cairn.ico");
+    println!("cargo:rerun-if-changed=cairn.exe.manifest");
     println!("cargo:rerun-if-env-changed=CAIRN_WINDRES");
     println!("cargo:rerun-if-env-changed=WINDRES");
     println!("cargo:rerun-if-env-changed=CAIRN_RC");
@@ -99,13 +100,18 @@ fn main() {
         .expect("crate lives in <root>/crates/cairn-app")
         .to_path_buf();
     let icon = root.join("installer").join("cairn.ico");
-    if !icon.is_file() {
-        println!("cargo:warning=installer/cairn.ico is missing; building without an icon");
-        return;
+    // `gpui-pre-windows` calls `TaskDialogIndirect`, which comctl32.dll only
+    // exports in Common Controls v6. MSVC does not supply a default manifest
+    // (MinGW's CRT does), so without this resource the Windows loader binds
+    // the legacy comctl32 and exits 0xC0000139 before `main` runs. The
+    // manifest is mandatory for a runnable build, not cosmetic.
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("cairn.exe.manifest");
+    if !manifest.is_file() {
+        panic!("crates/cairn-app/cairn.exe.manifest is missing; the Windows exe cannot start without it");
     }
     let Some(compiler) = resource_compiler() else {
         println!(
-            "cargo:warning=no resource compiler found (windres or rc.exe); building without an icon"
+            "cargo:warning=no resource compiler found (windres or rc.exe); building without an icon or manifest"
         );
         return;
     };
@@ -119,15 +125,29 @@ fn main() {
             parts.next().unwrap_or(0),
         )
     };
-    let icon_literal = icon.display().to_string().replace('\\', "\\\\");
+    let manifest_literal = manifest.display().to_string().replace('\\', "\\\\");
+    let manifest_block = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        format!("1 24 \"{manifest_literal}\"\n\n")
+    } else {
+        // MinGW's CRT already links a default RT_MANIFEST with this same
+        // Common-Controls dependency; adding a second one makes ld report
+        // "multiple non-default manifests". Only MSVC needs the explicit
+        // resource.
+        String::new()
+    };
+    let icon_block = if icon.is_file() {
+        let icon_literal = icon.display().to_string().replace('\\', "\\\\");
+        format!("1 ICON \"{icon_literal}\"\n\n")
+    } else {
+        println!("cargo:warning=installer/cairn.ico is missing; building without an icon");
+        String::new()
+    };
     // The resource *name* must be 1: that is the id Windows looks up for
     // RT_VERSION (`VS_VERSION_INFO` is the id, not a name). Writing the literal
     // token here makes windres store a string-named resource, which leaves the
     // file's version properties empty even though the data block is valid.
     let rc = format!(
-        r#"1 ICON "{icon_literal}"
-
-1 VERSIONINFO
+        r#"{manifest_block}{icon_block}1 VERSIONINFO
  FILEVERSION {major},{minor},{patch},0
  PRODUCTVERSION {major},{minor},{patch},0
  FILEFLAGSMASK 0x3fL
