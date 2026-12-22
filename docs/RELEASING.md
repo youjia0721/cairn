@@ -151,6 +151,13 @@ setup, portable zip and `SHA256SUMS.txt`, plus the macOS arm64 DMG and
 macOS arm64 DMG and `SHA256SUMS-macos.txt` from the macOS workflow. It is for
 verification, not a stable release.
 
+`v0.1.7-beta.2` is the second published prerelease on the 0.1.7 line
+(2026-12-23): Windows x64 setup, portable zip and `SHA256SUMS.txt`, plus the
+macOS arm64 DMG and `SHA256SUMS-macos.txt` from the macOS workflow. It carries
+the AI drawer responsiveness and resize fix, slow exec credential plugin
+diagnostics, the MSVC Common Controls v6 manifest, and the `verify-windows-exe.ps1`
+startup gate. It is for verification, not a stable release.
+
 ## Checklist
 
 - [ ] version bumped, tests pass
