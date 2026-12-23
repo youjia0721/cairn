@@ -30,6 +30,41 @@ use gpui_kit::{AnyView, App};
 
 use crate::port_forward::{self, Forward};
 
+/// Where an interactive terminal attaches. Pod targets carry an optional
+/// container name so each container can own its own shell; the key includes it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TerminalTarget {
+    Pod {
+        namespace: String,
+        pod: String,
+        container: Option<String>,
+    },
+}
+
+impl TerminalTarget {
+    pub fn key(&self) -> String {
+        match self {
+            TerminalTarget::Pod {
+                namespace,
+                pod,
+                container,
+            } => format!(
+                "term:{namespace}:{pod}:{}",
+                container.as_deref().unwrap_or("")
+            ),
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match self {
+            TerminalTarget::Pod { pod, container, .. } => match container {
+                Some(container) => format!("Terminal · {} · {container}", short_pod(pod)),
+                None => format!("Terminal · {}", short_pod(pod)),
+            },
+        }
+    }
+}
+
 /// What a pane shows.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TabKind {
@@ -45,8 +80,7 @@ pub enum TabKind {
         container: Option<String>,
     },
     Terminal {
-        namespace: String,
-        pod: String,
+        target: TerminalTarget,
     },
     /// Create one object from a YAML manifest (LIVE: POST, DEMO: store).
     Create,
@@ -78,7 +112,7 @@ impl TabKind {
                 format!("res:{kind}:{}", namespace.clone().unwrap_or_default())
             }
             TabKind::Logs { namespace, pod, .. } => format!("logs:{namespace}:{pod}"),
-            TabKind::Terminal { namespace, pod } => format!("term:{namespace}:{pod}"),
+            TabKind::Terminal { target } => target.key(),
             TabKind::Create => "create".into(),
             TabKind::PortForwards => "port-forwards".into(),
             TabKind::Events => "events".into(),
@@ -140,10 +174,21 @@ impl TabKind {
             });
         }
         if let Some(rest) = spec.strip_prefix("term:") {
-            let (namespace, pod) = rest.split_once('/')?;
+            // `term:<namespace>/<pod>` opens the pod's default container;
+            // `term:<namespace>/<pod>/<container>` targets a specific one.
+            let mut parts = rest.splitn(3, '/');
+            let namespace = parts.next().filter(|part| !part.is_empty())?;
+            let pod = parts.next().filter(|part| !part.is_empty())?;
+            let container = parts
+                .next()
+                .filter(|part| !part.is_empty())
+                .map(str::to_string);
             return Some(TabKind::Terminal {
-                namespace: namespace.to_string(),
-                pod: pod.to_string(),
+                target: TerminalTarget::Pod {
+                    namespace: namespace.to_string(),
+                    pod: pod.to_string(),
+                    container,
+                },
             });
         }
         let (kind, namespace) = match spec.split_once(':') {
@@ -163,7 +208,7 @@ impl TabKind {
             TabKind::Catalog => "Catalog".into(),
             TabKind::Resources { kind, .. } => plural(kind),
             TabKind::Logs { pod, .. } => format!("Logs · {pod}"),
-            TabKind::Terminal { pod, .. } => format!("Terminal · {}", short_pod(pod)),
+            TabKind::Terminal { target } => target.title(),
             TabKind::Create => "Create resource".into(),
             TabKind::PortForwards => "Port forwards".into(),
             TabKind::Events => "Events".into(),
@@ -1108,3 +1153,34 @@ pub fn mount_pane(workspace: &Workspace, id: &str) -> Option<Fiber> {
 }
 
 pub fn app_context(_cx: &mut App) {}
+
+
+#[cfg(test)]
+mod terminal_target_tests {
+    use super::{TabKind, TerminalTarget};
+
+    #[test]
+    fn terminal_specs_keep_the_container_and_key_apart() {
+        let default = TabKind::parse("term:payments/ledger-0").expect("pod terminal spec");
+        assert_eq!(
+            default,
+            TabKind::Terminal {
+                target: TerminalTarget::Pod {
+                    namespace: "payments".into(),
+                    pod: "ledger-0".into(),
+                    container: None,
+                }
+            }
+        );
+        let container =
+            TabKind::parse("term:payments/ledger-0/sidecar").expect("container terminal spec");
+        assert_eq!(
+            container.key(),
+            "term:payments:ledger-0:sidecar"
+        );
+        assert_ne!(container.key(), default.key());
+        assert!(container.title().contains("sidecar"));
+        assert!(TabKind::parse("term:/pod").is_none());
+        assert!(TabKind::parse("term:ns/").is_none());
+    }
+}

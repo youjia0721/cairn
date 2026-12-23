@@ -183,18 +183,11 @@ pub fn create(
         TabKind::Settings => cx
             .new(|cx| settings::SettingsView::new(workbench, core, cx))
             .into(),
-        TabKind::Terminal { namespace, pod } => cx
-            .new(|cx| {
-                terminal::TerminalView::new(
-                    workbench,
-                    core,
-                    namespace.clone(),
-                    pod.clone(),
-                    seed,
-                    cx,
-                )
-            })
-            .into(),
+        TabKind::Terminal { target } => {
+            let target = target.clone();
+            cx.new(|cx| terminal::TerminalView::new(workbench, core, target, seed, cx))
+                .into()
+        }
     }
 }
 
