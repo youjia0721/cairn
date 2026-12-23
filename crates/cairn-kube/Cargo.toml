@@ -17,7 +17,9 @@ rustls-pemfile = "2"
 rustls-pki-types = "1"
 webpki-roots = "0.26"
 base64 = "0.22"
-flate2 = "1"
+# SPDY header compression needs the zlib preset-dictionary API; the default
+# miniz_oxide backend does not expose it, so use the pure-Rust zlib-rs backend.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # The exec channel protocol is a WebSocket; TLS is already handled by rustls
 # above, so no TLS feature is enabled here.
 tungstenite = "0.30"

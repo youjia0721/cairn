@@ -25,6 +25,7 @@
 //! one command queue in and one event queue out, so a blocked socket can never
 //! stall the window.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -37,6 +38,7 @@ use tungstenite::client::{ClientRequestBuilder, IntoClientRequest};
 use tungstenite::Message;
 
 use crate::client::{ClientError, KubeClient};
+use crate::spdy::{self, Frame, SpdyCodec};
 
 /// The multiplexing protocol every supported Kubernetes version understands.
 pub const PROTOCOL: &str = "v4.channel.k8s.io";
@@ -82,9 +84,15 @@ pub struct TerminalSession {
     input: Sender<TerminalInput>,
     output: Receiver<TerminalEvent>,
     thread: Option<JoinHandle<()>>,
+    transport: &'static str,
 }
 
 impl TerminalSession {
+    /// Which wire protocol carried this session: `websocket` or `spdy`.
+    pub fn transport(&self) -> &'static str {
+        self.transport
+    }
+
     pub fn send(&self, input: TerminalInput) {
         // A closed session is not an error the caller can act on: the event
         // queue already carries the reason.
@@ -107,9 +115,13 @@ impl Drop for TerminalSession {
 }
 
 impl KubeClient {
-    /// Open a pty-backed shell in a pod. Blocks for the TCP/TLS/WebSocket
-    /// handshake, so callers run it on a worker; the returned session is already
-    /// connected and its reader thread is running.
+    /// Open a pty-backed shell in a pod. Blocks for the TCP/TLS and
+    /// WebSocket (or SPDY) handshake, so callers run it on a worker; the
+    /// returned session is already connected and its reader thread is running.
+    ///
+    /// WebSocket streaming is tried first. API servers before Kubernetes 1.30
+    /// (and some proxies that strip `Upgrade`) only speak SPDY, so a refused
+    /// WebSocket handshake falls back to a minimal SPDY/3.1 client.
     pub fn open_terminal(
         &self,
         namespace: &str,
@@ -118,12 +130,32 @@ impl KubeClient {
         cols: u16,
         rows: u16,
     ) -> Result<TerminalSession, ClientError> {
-        let url = exec_url(self.base(), namespace, pod, container)?;
-        let stream = self.connect_stream(&url)?;
+        let target = exec_target(self.base(), namespace, pod, container)?;
+        let stream = self.connect_stream(&target.ws_url)?;
+        match self.open_websocket_session(stream, &target.ws_url, cols, rows) {
+            Ok(session) => Ok(session),
+            Err(websocket_error) => {
+                let stream = self.connect_stream(&target.ws_url)?;
+                match self.open_spdy_session(stream, &target, cols, rows) {
+                    Ok(session) => Ok(session),
+                    Err(spdy_error) => Err(ClientError::Transport(format!(
+                        "WebSocket exec failed: {websocket_error}; SPDY fallback failed: {spdy_error}"
+                    ))),
+                }
+            }
+        }
+    }
 
+    fn open_websocket_session(
+        &self,
+        stream: Stream,
+        url: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalSession, String> {
         let mut builder = ClientRequestBuilder::new(
             url.parse()
-                .map_err(|error| ClientError::Config(format!("bad exec URL: {error}")))?,
+                .map_err(|error| format!("bad exec URL: {error}"))?,
         )
         .with_sub_protocol(PROTOCOL);
         if let Some(authorization) = self.authorization() {
@@ -131,21 +163,20 @@ impl KubeClient {
         }
         let request = builder
             .into_client_request()
-            .map_err(|error| ClientError::Config(format!("bad exec request: {error}")))?;
+            .map_err(|error| format!("bad exec request: {error}"))?;
 
         let (mut socket, _response) =
             tungstenite::client::client(request, stream).map_err(|error| {
                 let text = error.to_string();
-                if text.contains("400") || text.contains("404") {
-                    ClientError::Transport(
-                        "the API server refused the WebSocket exec handshake. Either the pod or \
-                         namespace is gone, or the cluster predates Kubernetes 1.30, where exec is \
-                         only offered over SPDY. Cairn's terminal needs WebSocket; use `kubectl \
-                         exec -it` against this cluster."
-                            .into(),
-                    )
+                if text.contains("400")
+                    || text.contains("404")
+                    || text.contains("405")
+                    || text.contains("426")
+                    || text.contains("501")
+                {
+                    "the API server refused the WebSocket exec handshake".to_string()
                 } else {
-                    ClientError::Transport(format!("exec handshake failed: {error}"))
+                    format!("exec handshake failed: {error}")
                 }
             })?;
 
@@ -153,18 +184,18 @@ impl KubeClient {
         // default and learns the real one from the first resize frame.
         let initial = format!(r#"{{"Width":{cols},"Height":{rows}}}"#);
         send_channel(&mut socket, RESIZE, initial.as_bytes())
-            .map_err(|error| ClientError::Transport(format!("cannot size the exec pty: {error}")))?;
+            .map_err(|error| format!("cannot size the exec pty: {error}"))?;
 
         // From here on a read must return regularly even while the remote shell
         // is silent, or stdin would never be written.
         socket
             .get_ref()
             .set_read_timeout(Some(READ_POLL))
-            .map_err(|error| ClientError::Transport(format!("cannot poll exec socket: {error}")))?;
+            .map_err(|error| format!("cannot poll exec socket: {error}"))?;
         socket
             .get_ref()
             .set_write_timeout(Some(Duration::from_secs(2)))
-            .map_err(|error| ClientError::Transport(format!("cannot arm exec socket: {error}")))?;
+            .map_err(|error| format!("cannot arm exec socket: {error}"))?;
 
         let (input_tx, input_rx) = mpsc::channel();
         let (output_tx, output_rx) = mpsc::channel();
@@ -174,14 +205,110 @@ impl KubeClient {
                 pump(socket, input_rx, output_tx.clone());
                 let _ = output_tx.send(TerminalEvent::Closed);
             })
-            .map_err(|error| {
-                ClientError::Transport(format!("cannot start the terminal thread: {error}"))
-            })?;
+            .map_err(|error| format!("cannot start the terminal thread: {error}"))?;
 
         Ok(TerminalSession {
             input: input_tx,
             output: output_rx,
             thread: Some(thread),
+            transport: "websocket",
+        })
+    }
+
+    /// Upgrade to SPDY/3.1 and open the four streams `v4.channel.k8s.io`
+    /// needs: error, stdin, stdout and resize. TTY sessions merge stderr into
+    /// stdout, so there is no stderr stream.
+    fn open_spdy_session(
+        &self,
+        mut stream: Stream,
+        target: &ExecTarget,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalSession, String> {
+        let mut request = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: {}\r\nUser-Agent: cairn/0.1\r\n",
+            target.path_and_query, target.authority, PROTOCOL
+        );
+        if let Some(authorization) = self.authorization() {
+            request.push_str(&format!("Authorization: {authorization}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|error| format!("cannot send the SPDY upgrade request: {error}"))?;
+        stream
+            .flush()
+            .map_err(|error| format!("cannot send the SPDY upgrade request: {error}"))?;
+
+        let mut buffer = Vec::new();
+        let (status, headers) = read_http_head(&mut stream, &mut buffer)?;
+        if status != 101 {
+            let body = String::from_utf8_lossy(&buffer);
+            let snippet = body.trim();
+            return Err(if snippet.is_empty() {
+                format!("SPDY upgrade was rejected with HTTP {status}")
+            } else {
+                format!("SPDY upgrade was rejected with HTTP {status}: {}", &snippet[..snippet.len().min(200)])
+            });
+        }
+        let negotiated = headers
+            .get("x-stream-protocol-version")
+            .cloned()
+            .unwrap_or_default();
+        if negotiated != PROTOCOL {
+            return Err(format!(
+                "the server negotiated unexpected exec protocol `{negotiated}`"
+            ));
+        }
+
+        let mut codec = SpdyCodec::new()?;
+        let streams = SpdyStreams {
+            stdin: 3,
+            stdout: 5,
+            error: 1,
+            resize: 7,
+        };
+        for (stream_id, kind) in [
+            (streams.error, "error"),
+            (streams.stdin, "stdin"),
+            (streams.stdout, "stdout"),
+            (streams.resize, "resize"),
+        ] {
+            let frame = codec.syn_stream(stream_id, &[("streamtype", kind)])?;
+            stream
+                .write_all(&frame)
+                .map_err(|error| format!("cannot open the SPDY {kind} stream: {error}"))?;
+        }
+        let initial = format!("{{\"Width\":{cols},\"Height\":{rows}}}\n");
+        stream
+            .write_all(&spdy::data_frame(streams.resize, initial.as_bytes(), false))
+            .map_err(|error| format!("cannot size the exec pty: {error}"))?;
+        stream
+            .flush()
+            .map_err(|error| format!("cannot size the exec pty: {error}"))?;
+
+        stream
+            .set_read_timeout(Some(READ_POLL))
+            .map_err(|error| format!("cannot poll exec socket: {error}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .map_err(|error| format!("cannot arm exec socket: {error}"))?;
+
+        let (input_tx, input_rx) = mpsc::channel();
+        let (output_tx, output_rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("cairn-terminal".into())
+            .spawn(move || {
+                spdy_pump(stream, codec, buffer, streams, input_rx, output_tx.clone());
+                let _ = output_tx.send(TerminalEvent::Closed);
+            })
+            .map_err(|error| format!("cannot start the terminal thread: {error}"))?;
+
+        Ok(TerminalSession {
+            input: input_tx,
+            output: output_rx,
+            thread: Some(thread),
+            transport: "spdy",
         })
     }
 
@@ -258,6 +385,190 @@ impl Write for Stream {
         match self {
             Stream::Plain(tcp) => tcp.flush(),
             Stream::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+/// Stream ids of one SPDY exec session. Client-initiated streams use odd ids
+/// starting at 1; the order matches `kubectl` (error, stdin, stdout, resize).
+struct SpdyStreams {
+    stdin: u32,
+    stdout: u32,
+    error: u32,
+    resize: u32,
+}
+
+/// Read an HTTP response head, leaving any bytes after the blank line in
+/// `buffer` (SPDY frames can arrive in the same TCP segment).
+fn read_http_head(
+    stream: &mut Stream,
+    buffer: &mut Vec<u8>,
+) -> Result<(u16, HashMap<String, String>), String> {
+    let header_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+        if buffer.len() > 64 * 1024 {
+            return Err("the SPDY upgrade response headers are too large".into());
+        }
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err("the server closed the connection during the SPDY upgrade".into())
+            }
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err("the server did not answer the SPDY upgrade in time".into())
+            }
+            Err(error) => {
+                return Err(format!("cannot read the SPDY upgrade response: {error}"))
+            }
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let leftover = buffer[header_end + 4..].to_vec();
+    *buffer = leftover;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed SPDY upgrade response `{status_line}`"))?;
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    Ok((status, headers))
+}
+
+/// Pump stdin/resize to SPDY DATA frames and decode incoming frames back into
+/// terminal events. No flow-control frames are needed because the Kubernetes
+/// server uses spdystream, which does not enforce SPDY/3.1 windows.
+fn spdy_pump(
+    mut stream: Stream,
+    mut codec: SpdyCodec,
+    mut buffer: Vec<u8>,
+    streams: SpdyStreams,
+    input: Receiver<TerminalInput>,
+    output: Sender<TerminalEvent>,
+) {
+    let mut error_bytes: Vec<u8> = Vec::new();
+    loop {
+        loop {
+            match input.try_recv() {
+                Ok(TerminalInput::Stdin(bytes)) => {
+                    let mut failed = false;
+                    for chunk in bytes.chunks(16 * 1024) {
+                        if stream
+                            .write_all(&spdy::data_frame(streams.stdin, chunk, false))
+                            .is_err()
+                            || stream.flush().is_err()
+                        {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
+                        return;
+                    }
+                }
+                Ok(TerminalInput::Resize { cols, rows }) => {
+                    let body = format!("{{\"Width\":{cols},\"Height\":{rows}}}\n");
+                    if stream
+                        .write_all(&spdy::data_frame(streams.resize, body.as_bytes(), false))
+                        .is_err()
+                        || stream.flush().is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(TerminalInput::Close) => return,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+
+        let mut chunk = [0u8; 8192];
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if !error_bytes.is_empty() {
+                    let _ = output.send(TerminalEvent::Status(status_text(&error_bytes)));
+                }
+                return;
+            }
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => {
+                let _ = output.send(TerminalEvent::Status(format!(
+                    "connection lost: {error}"
+                )));
+                return;
+            }
+        }
+
+        loop {
+            match codec.read_frame(&mut buffer) {
+                Ok(Some(Frame::Data {
+                    stream_id,
+                    flags,
+                    data,
+                })) => {
+                    let fin = flags & spdy::FLAG_FIN != 0;
+                    if stream_id == streams.stdout || stream_id == streams.error {
+                        if stream_id == streams.stdout {
+                            if !data.is_empty() {
+                                let _ = output.send(TerminalEvent::Output(data));
+                            }
+                        } else {
+                            if !data.is_empty() {
+                                error_bytes.extend_from_slice(&data);
+                            }
+                            if fin {
+                                let _ = output.send(TerminalEvent::Status(status_text(
+                                    &error_bytes,
+                                )));
+                                return;
+                            }
+                        }
+                    }
+                }
+                Ok(Some(Frame::RstStream { stream_id, status })) => {
+                    if stream_id == streams.error || stream_id == streams.stdout {
+                        let _ = output.send(TerminalEvent::Status(format!(
+                            "session ended: stream reset ({status})"
+                        )));
+                        return;
+                    }
+                }
+                Ok(Some(Frame::GoAway)) => {
+                    if !error_bytes.is_empty() {
+                        let _ = output.send(TerminalEvent::Status(status_text(&error_bytes)));
+                    }
+                    return;
+                }
+                Ok(Some(Frame::SynStream { .. }))
+                | Ok(Some(Frame::SynReply { .. }))
+                | Ok(Some(Frame::Other)) => {}
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = output.send(TerminalEvent::Status(format!(
+                        "SPDY protocol error: {error}"
+                    )));
+                    return;
+                }
+            }
         }
     }
 }
@@ -369,13 +680,23 @@ fn status_text(payload: &[u8]) -> String {
     }
 }
 
-/// `scheme://authority/prefix/api/v1/namespaces/.../exec?command=…`
-fn exec_url(
+struct ExecTarget {
+    /// Full WebSocket URL (`ws://` or `wss://`).
+    ws_url: String,
+    /// `Host` header value for the SPDY upgrade.
+    authority: String,
+    /// Path plus query for the exec request.
+    path_and_query: String,
+}
+
+/// Build the exec request. Both transports hit the same endpoint; only the
+/// scheme and upgrade mechanism differ.
+fn exec_target(
     base: &str,
     namespace: &str,
     pod: &str,
     container: Option<&str>,
-) -> Result<String, ClientError> {
+) -> Result<ExecTarget, ClientError> {
     if namespace.is_empty() || pod.is_empty() {
         return Err(ClientError::Config(
             "an exec session needs a namespace and a pod".into(),
@@ -407,11 +728,27 @@ fn exec_url(
     }
     query.push_str("stdin=true&stdout=true&stderr=true&tty=true");
 
-    Ok(format!(
-        "{scheme}://{authority}{prefix}/api/v1/namespaces/{}/pods/{}/exec?{query}",
+    let path_and_query = format!(
+        "{prefix}/api/v1/namespaces/{}/pods/{}/exec?{query}",
         encode(namespace),
         encode(pod)
-    ))
+    );
+    Ok(ExecTarget {
+        ws_url: format!("{scheme}://{authority}{path_and_query}"),
+        authority,
+        path_and_query,
+    })
+}
+
+/// `scheme://authority/prefix/api/v1/namespaces/.../exec?command=…`
+#[cfg(test)]
+fn exec_url(
+    base: &str,
+    namespace: &str,
+    pod: &str,
+    container: Option<&str>,
+) -> Result<String, ClientError> {
+    Ok(exec_target(base, namespace, pod, container)?.ws_url)
 }
 
 /// Where `connect_stream` has to dial, and whether TLS is required.
