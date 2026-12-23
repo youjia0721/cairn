@@ -515,6 +515,22 @@ impl KubeClient {
     /// Merge-patch an object. This is what `kubectl scale` and `kubectl annotate`
     /// do under the hood, and what the UI's actions use.
     pub fn merge_patch(&self, path: &str, patch: &Value) -> Result<Value, ClientError> {
+        self.patch_with_type(path, patch, "application/merge-patch+json")
+    }
+
+    /// Strategic-merge-patch an object. Built-in resources merge arrays by
+    /// their patch merge key, so adding one ephemeral container does not
+    /// replace the containers that are already there.
+    pub fn strategic_merge_patch(&self, path: &str, patch: &Value) -> Result<Value, ClientError> {
+        self.patch_with_type(path, patch, "application/strategic-merge-patch+json")
+    }
+
+    fn patch_with_type(
+        &self,
+        path: &str,
+        patch: &Value,
+        content_type: &str,
+    ) -> Result<Value, ClientError> {
         let body = serde_json::to_string(patch)
             .map_err(|e| ClientError::Api(format!("cannot encode patch: {e}")))?;
         let url = self.url(path);
@@ -522,7 +538,7 @@ impl KubeClient {
             self.authorize(
                 self.agent
                     .patch(&url)
-                    .set("Content-Type", "application/merge-patch+json")
+                    .set("Content-Type", content_type)
                     .set("Accept", "application/json"),
             )
             .send_string(&body)
@@ -536,6 +552,44 @@ impl KubeClient {
             }
             Err(error) => Err(ClientError::Transport(format!("PATCH {path}: {error}"))),
         }
+    }
+
+    /// Read one pod.
+    pub fn pod(&self, namespace: &str, pod: &str) -> Result<Value, ClientError> {
+        self.get(&format!(
+            "/api/v1/namespaces/{}/pods/{}",
+            encode_segment(namespace),
+            encode_segment(pod)
+        ))
+    }
+
+    /// Append an ephemeral debug container to a pod through the
+    /// `ephemeralcontainers` subresource.
+    ///
+    /// The pod spec is immutable except for this subresource, and containers
+    /// cannot be removed again while the pod lives. The request uses a
+    /// strategic merge patch carrying only the new container so previously
+    /// added debug containers survive.
+    pub fn add_ephemeral_container(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: &Value,
+    ) -> Result<Value, ClientError> {
+        let name = container
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ClientError::Config("ephemeral container has no name".into()))?;
+        let current = self.pod(namespace, pod)?;
+        crate::debug::check_new_container_name(&current, name).map_err(ClientError::Config)?;
+        let path = format!(
+            "/api/v1/namespaces/{}/pods/{}/ephemeralcontainers",
+            encode_segment(namespace),
+            encode_segment(pod)
+        );
+        let patch = serde_json::json!({"spec": {"ephemeralContainers": [container]}});
+        self.strategic_merge_patch(&path, &patch)
+            .map_err(explain_ephemeral_error)
     }
 
     /// Create an object (POST) from a full manifest.
@@ -938,6 +992,23 @@ fn identity_from_exec(
         ))),
         (None, _) => Ok(None),
     }
+}
+
+/// Turn the raw API error from `pods/ephemeralcontainers` into something an
+/// operator can act on: the two common failures are an old cluster and RBAC.
+fn explain_ephemeral_error(error: ClientError) -> ClientError {
+    let text = error.to_string();
+    if text.contains("HTTP 404") || text.contains("HTTP 405") {
+        return ClientError::Api(format!(
+            "{text} · this cluster does not offer ephemeral debug containers (Kubernetes 1.25+ is required)"
+        ));
+    }
+    if text.contains("HTTP 403") {
+        return ClientError::Api(format!(
+            "{text} · adding a debug container needs update on the pods/ephemeralcontainers subresource"
+        ));
+    }
+    error
 }
 
 fn snippet(response: ureq::Response) -> String {
