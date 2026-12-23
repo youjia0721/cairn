@@ -171,6 +171,13 @@ fn decode(text: &str) -> Prefs {
         .filter(|image| !image.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| DEFAULT_DEBUG_IMAGE.to_string());
+    prefs.node_shell_image = value
+        .get("node_shell_image")
+        .and_then(|image| image.as_str())
+        .map(str::trim)
+        .filter(|image| !image.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| DEFAULT_NODE_SHELL_IMAGE.to_string());
     if let Some(aliases) = value.get("cluster_aliases").and_then(|a| a.as_object()) {
         for (context, alias) in aliases {
             if let Some(alias) = alias.as_str().map(str::trim).filter(|a| !a.is_empty()) {
