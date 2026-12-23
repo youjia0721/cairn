@@ -702,8 +702,11 @@ impl Cairn {
                 if let Some(pod) = cluster.store().list("Pod", None).into_iter().next() {
                     view.open(
                         TabKind::Terminal {
-                            namespace: pod.namespace.clone().unwrap_or_default(),
-                            pod: pod.name.clone(),
+                            target: crate::state::TerminalTarget::Pod {
+                                namespace: pod.namespace.clone().unwrap_or_default(),
+                                pod: pod.name.clone(),
+                                container: None,
+                            },
                         },
                         window,
                         cx,

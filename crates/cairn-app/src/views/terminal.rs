@@ -30,6 +30,7 @@ use gpui_kit::{
 use vt100::{Color, Parser};
 
 use crate::app::Cairn;
+use crate::state::TerminalTarget;
 use crate::views::PaneSeed;
 
 const FONT_SIZE: f32 = 12.0;
@@ -60,6 +61,11 @@ pub struct TerminalView {
     namespace: String,
     pod: String,
     container: Option<String>,
+    /// Every container the pod currently declares, for the header switch.
+    containers: Vec<String>,
+    /// Bumped whenever the target container changes, so a late connection for
+    /// the previous container cannot take over the pane.
+    generation: u64,
     live: bool,
     client: Option<Arc<cairn_kube::client::KubeClient>>,
     focus: FocusHandle,
@@ -81,12 +87,21 @@ impl TerminalView {
     pub fn new(
         workbench: WeakEntity<Cairn>,
         core: CoreContext,
-        namespace: String,
-        pod: String,
+        target: TerminalTarget,
         seed: PaneSeed,
         cx: &mut gpui_kit::Context<Self>,
     ) -> TerminalView {
-        let container = seed.pod_containers(&namespace, &pod).into_iter().next();
+        let (namespace, pod, requested) = match target {
+            TerminalTarget::Pod {
+                namespace,
+                pod,
+                container,
+            } => (namespace, pod, container),
+        };
+        let containers = seed.pod_containers(&namespace, &pod);
+        // An explicit container wins; otherwise default to the pod's first
+        // declared container, as `kubectl exec` does.
+        let container = requested.or_else(|| containers.first().cloned());
         let client = seed
             .cluster
             .as_ref()
@@ -99,6 +114,8 @@ impl TerminalView {
             namespace,
             pod,
             container,
+            containers,
+            generation: 0,
             live,
             client,
             focus: cx.focus_handle(),
@@ -143,6 +160,7 @@ impl TerminalView {
         let cols = self.cols;
         let rows = self.rows;
         self.state = State::Connecting;
+        let generation = self.generation;
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let result = cx
@@ -152,6 +170,11 @@ impl TerminalView {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if this.generation != generation {
+                    // The operator picked another container while this
+                    // handshake was in flight; drop the stale session.
+                    return;
+                }
                 match result {
                     Ok(session) => {
                         this.session = Some(session);
@@ -166,6 +189,24 @@ impl TerminalView {
             });
         })
         .detach();
+    }
+
+    /// Reconnect to another container of the same pod. Dropping the old
+    /// session closes its socket and joins the reader thread.
+    fn select_container(&mut self, name: String, cx: &mut gpui_kit::Context<Self>) {
+        if self.container.as_deref() == Some(name.as_str()) {
+            return;
+        }
+        self.container = Some(name);
+        self.session = None;
+        self.parser = Parser::new(self.rows, self.cols, SCROLLBACK);
+        self.scrolled = 0;
+        self.cursor_on = true;
+        self.note = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.state = State::Connecting;
+        self.start(cx);
+        cx.notify();
     }
 
     /// Drain the session once per frame. A closed session is dropped here,
@@ -483,6 +524,54 @@ impl Render for TerminalView {
                                     }),
                             ),
                     )
+                    .when(self.containers.len() > 1, |el| {
+                        let active = self.container.clone();
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(self.containers.iter().enumerate().map(
+                                    |(index, name)| {
+                                        let selected = active.as_deref() == Some(name.as_str());
+                                        let target = name.clone();
+                                        div()
+                                            .id(format!("term-container-{index}"))
+                                            .occlude()
+                                            .flex()
+                                            .items_center()
+                                            .h(px(20.0))
+                                            .px(px(6.0))
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(if selected {
+                                                p.accent
+                                            } else {
+                                                p.border
+                                            })
+                                            .when(selected, |el| el.bg(p.elevated))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(p.hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.select_container(target.clone(), cx);
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(if selected {
+                                                        p.text
+                                                    } else {
+                                                        p.text_muted
+                                                    })
+                                                    .child(name.clone()),
+                                            )
+                                    },
+                                )),
+                        )
+                    })
                     .child(div().flex_1())
                     .child({
                         let (label, color) = self.state_label(&p);

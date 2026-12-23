@@ -1065,6 +1065,7 @@ impl DetailView {
         container: &ContainerInfo,
         on_expand: &ExpandHandler,
         on_range: &RangeHandler,
+        exec: Option<AnyElement>,
     ) -> AnyElement {
         let key = format!("{}/{}", self.uid, container.name);
         let cpu_series = self.series(&key, 0);
@@ -1134,6 +1135,7 @@ impl DetailView {
             &mem_series,
             &cpu_chart,
             &mem_chart,
+            exec,
         )
     }
 
@@ -1719,8 +1721,11 @@ impl DetailView {
                         let _ = weak.update(cx, |this, cx| {
                             this.open(
                                 TabKind::Terminal {
-                                    namespace,
-                                    pod,
+                                    target: crate::state::TerminalTarget::Pod {
+                                        namespace,
+                                        pod,
+                                        container: None,
+                                    },
                                 },
                                 window,
                                 cx,
@@ -2474,12 +2479,47 @@ impl DetailView {
             ))
             .into_any_element(),
         );
+        let pod_namespace = jstr(raw, "metadata.namespace")
+            .unwrap_or("default")
+            .to_string();
+        let pod_name = jstr(raw, "metadata.name").unwrap_or("").to_string();
+        let exec_button = |container_name: &str| -> AnyElement {
+            let namespace = pod_namespace.clone();
+            let pod = pod_name.clone();
+            let container = container_name.to_string();
+            let weak = self.workbench.clone();
+            action_button(
+                "term-exec",
+                IconName::SquareTerminal,
+                "Exec",
+                p.success,
+                move |_, window, cx| {
+                    let namespace = namespace.clone();
+                    let pod = pod.clone();
+                    let container = container.clone();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.open(
+                            TabKind::Terminal {
+                                target: crate::state::TerminalTarget::Pod {
+                                    namespace,
+                                    pod,
+                                    container: Some(container),
+                                },
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            )
+        };
         for container in containers.iter().filter(|container| !container.init) {
             sections.push(self.container_chart_card(
                 &p,
                 container,
                 &on_expand,
                 &on_range,
+                Some(exec_button(&container.name)),
             ));
         }
         if containers.iter().any(|container| container.init) {
@@ -2490,6 +2530,7 @@ impl DetailView {
                     container,
                     &on_expand,
                     &on_range,
+                    Some(exec_button(&container.name)),
                 ));
             }
         }
@@ -4654,6 +4695,7 @@ fn container_card(
     mem_series: &[f32],
     cpu_chart: &MetricChartData<'_>,
     mem_chart: &MetricChartData<'_>,
+    exec: Option<AnyElement>,
 ) -> AnyElement {
     let state_color = match container.state.as_str() {
         "running" if container.ready => p.success,
@@ -4714,6 +4756,7 @@ fn container_card(
                 .when(container.default, |el| el.child(badge("default", p.accent, None)))
                 .when(container.init, |el| el.child(badge("init", p.info, None)))
                 .child(div().flex_1())
+                .when_some(exec, |el, button| el.child(button))
                 .child(badge(
                     if container.ready { "ready" } else { "not ready" },
                     if container.ready { p.success } else { p.warning },
