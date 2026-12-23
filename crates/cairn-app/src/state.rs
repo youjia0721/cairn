@@ -39,6 +39,11 @@ pub enum TerminalTarget {
         pod: String,
         container: Option<String>,
     },
+    /// A privileged shell pod created on one node; the terminal pane owns the
+    /// pod's lifecycle and deletes it when the pane closes.
+    Node {
+        node: String,
+    },
 }
 
 impl TerminalTarget {
@@ -52,6 +57,7 @@ impl TerminalTarget {
                 "term:{namespace}:{pod}:{}",
                 container.as_deref().unwrap_or("")
             ),
+            TerminalTarget::Node { node } => format!("term-node:{node}"),
         }
     }
 
@@ -61,6 +67,7 @@ impl TerminalTarget {
                 Some(container) => format!("Terminal · {} · {container}", short_pod(pod)),
                 None => format!("Terminal · {}", short_pod(pod)),
             },
+            TerminalTarget::Node { node } => format!("Node shell · {node}"),
         }
     }
 }
@@ -171,6 +178,17 @@ impl TabKind {
                 namespace: namespace.to_string(),
                 pod: pod.to_string(),
                 container: None,
+            });
+        }
+        if let Some(rest) = spec.strip_prefix("term-node:") {
+            let node = rest.trim();
+            if node.is_empty() {
+                return None;
+            }
+            return Some(TabKind::Terminal {
+                target: TerminalTarget::Node {
+                    node: node.to_string(),
+                },
             });
         }
         if let Some(rest) = spec.strip_prefix("term:") {
@@ -1182,5 +1200,21 @@ mod terminal_target_tests {
         assert!(container.title().contains("sidecar"));
         assert!(TabKind::parse("term:/pod").is_none());
         assert!(TabKind::parse("term:ns/").is_none());
+    }
+
+    #[test]
+    fn node_shell_specs_parse_and_keep_their_own_key() {
+        let node = TabKind::parse("term-node:worker-1").expect("node shell spec");
+        assert_eq!(
+            node,
+            TabKind::Terminal {
+                target: TerminalTarget::Node {
+                    node: "worker-1".into()
+                }
+            }
+        );
+        assert_eq!(node.key(), "term-node:worker-1");
+        assert!(node.title().contains("worker-1"));
+        assert!(TabKind::parse("term-node:").is_none());
     }
 }

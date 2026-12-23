@@ -554,6 +554,23 @@ impl KubeClient {
         }
     }
 
+    /// Create a pod in `namespace`.
+    pub fn create_pod(&self, namespace: &str, body: &Value) -> Result<Value, ClientError> {
+        self.create(
+            &format!("/api/v1/namespaces/{}/pods", encode_segment(namespace)),
+            body,
+        )
+    }
+
+    /// Delete a pod by name.
+    pub fn delete_pod(&self, namespace: &str, pod: &str) -> Result<(), ClientError> {
+        self.delete(&format!(
+            "/api/v1/namespaces/{}/pods/{}",
+            encode_segment(namespace),
+            encode_segment(pod)
+        ))
+    }
+
     /// Read one pod.
     pub fn pod(&self, namespace: &str, pod: &str) -> Result<Value, ClientError> {
         self.get(&format!(

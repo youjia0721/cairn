@@ -12,6 +12,16 @@ use serde_json::{Value, json};
 /// and overridable in Settings.
 pub const DEFAULT_DEBUG_IMAGE: &str = "busybox:1.36";
 
+/// Default image for a node shell. netshoot carries the networking and
+/// filesystem tools node troubleshooting usually needs; overridable in Settings.
+pub const DEFAULT_NODE_SHELL_IMAGE: &str = "nicolaka/netshoot:latest";
+
+/// Namespace where node-shell pods are created.
+pub const NODE_SHELL_NAMESPACE: &str = "default";
+
+/// Container name inside a node-shell pod.
+pub const NODE_SHELL_CONTAINER: &str = "node-shell";
+
 /// Build the container entry that goes into `spec.ephemeralContainers`.
 ///
 /// Ephemeral containers cannot carry ports, resources or probes; they only
@@ -93,6 +103,148 @@ pub fn next_debug_name(pod: &Value) -> String {
         }
     }
     "debug".into()
+}
+
+
+/// A short-lived privileged pod pinned to one node. It shares the host's PID,
+/// network and IPC namespaces and mounts the host root at `/host`, which is
+/// what lets `crictl`, `journalctl`, `df` and `iptables` see the node itself.
+pub fn node_shell_pod(
+    node: &str,
+    namespace: &str,
+    name: &str,
+    image: &str,
+) -> Result<Value, String> {
+    let node = node.trim();
+    let namespace = namespace.trim();
+    let name = name.trim();
+    let image = image.trim();
+    if node.is_empty() {
+        return Err("node name is required".into());
+    }
+    if namespace.is_empty() {
+        return Err("namespace is required".into());
+    }
+    if name.is_empty() || name.len() > 63 {
+        return Err("node shell pod name must be 1-63 characters".into());
+    }
+    if image.is_empty() {
+        return Err("image is required".into());
+    }
+    Ok(json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {
+                "app.kubernetes.io/managed-by": "cairn",
+                "cairn.dev/component": "node-shell"
+            },
+            "annotations": {
+                "cairn.dev/node": node
+            }
+        },
+        "spec": {
+            "nodeName": node,
+            "hostPID": true,
+            "hostNetwork": true,
+            "hostIPC": true,
+            "dnsPolicy": "ClusterFirstWithHostNet",
+            "restartPolicy": "Never",
+            "terminationGracePeriodSeconds": 0,
+            "tolerations": [{"operator": "Exists"}],
+            "containers": [{
+                "name": NODE_SHELL_CONTAINER,
+                "image": image,
+                "command": ["/bin/sh", "-c", "sleep infinity"],
+                "stdin": true,
+                "tty": true,
+                "securityContext": {"privileged": true},
+                "volumeMounts": [{"name": "host-root", "mountPath": "/host"}]
+            }],
+            "volumes": [{"name": "host-root", "hostPath": {"path": "/"}}]
+        }
+    }))
+}
+
+/// A unique pod name for a node shell, derived from the node name plus a
+/// time/pid suffix. Node names may contain dots and capitals, so the node part
+/// is sanitised into a DNS label first.
+pub fn node_shell_name(node: &str) -> String {
+    let mut clean: String = node
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while clean.starts_with('-') {
+        clean.remove(0);
+    }
+    while clean.ends_with('-') {
+        clean.pop();
+    }
+    if clean.is_empty() {
+        clean.push_str("node");
+    }
+    clean.truncate(36);
+    while clean.ends_with('-') {
+        clean.pop();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let suffix = ((now & 0xffff_ffff) as u32) ^ (std::process::id().wrapping_mul(2_654_435_761));
+    format!("cairn-node-shell-{clean}-{suffix:08x}")
+}
+
+/// Whether the node-shell pod is running, still starting, or has failed.
+pub fn node_shell_ready(pod: &Value) -> Result<bool, String> {
+    let phase = pod
+        .pointer("/status/phase")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match phase {
+        "Running" => Ok(true),
+        "Failed" | "Succeeded" => Err(format!("node shell pod {phase}: {}", pod_problem(pod))),
+        _ => Ok(false),
+    }
+}
+
+/// A short human-readable reason a pod has not started (image pull error,
+/// scheduling message, ...), for timeout and failure messages.
+pub fn pod_problem(pod: &Value) -> String {
+    for path in [
+        "/status/containerStatuses/0/state/waiting/reason",
+        "/status/initContainerStatuses/0/state/waiting/reason",
+    ] {
+        if let Some(reason) = pod.pointer(path).and_then(Value::as_str) {
+            let message = pod
+                .pointer(&path.replace("/reason", "/message"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return if message.is_empty() {
+                reason.to_string()
+            } else {
+                format!("{reason}: {message}")
+            };
+        }
+    }
+    if let Some(message) = pod.pointer("/status/message").and_then(Value::as_str) {
+        if !message.is_empty() {
+            return message.to_string();
+        }
+    }
+    if let Some(reason) = pod.pointer("/status/reason").and_then(Value::as_str) {
+        return reason.to_string();
+    }
+    "still pending".to_string()
 }
 
 /// A small snapshot of where an ephemeral container is in its lifecycle.
@@ -218,5 +370,65 @@ mod tests {
             EphemeralState::Terminated("Completed (exit 0)".into())
         );
         assert_eq!(ephemeral_state(&pod, "other"), EphemeralState::Missing);
+    }
+}
+
+
+#[cfg(test)]
+mod node_shell_tests {
+    use super::*;
+
+    #[test]
+    fn node_shell_pod_is_privileged_on_the_host_namespaces() {
+        let pod = node_shell_pod("worker-1", "default", "shell-1", "netshoot:1").unwrap();
+        assert_eq!(pod["spec"]["nodeName"], "worker-1");
+        assert_eq!(pod["spec"]["hostPID"], true);
+        assert_eq!(pod["spec"]["hostNetwork"], true);
+        assert_eq!(pod["spec"]["hostIPC"], true);
+        assert_eq!(pod["spec"]["dnsPolicy"], "ClusterFirstWithHostNet");
+        assert_eq!(pod["spec"]["tolerations"][0]["operator"], "Exists");
+        assert_eq!(pod["spec"]["containers"][0]["securityContext"]["privileged"], true);
+        assert_eq!(pod["spec"]["containers"][0]["name"], NODE_SHELL_CONTAINER);
+        assert_eq!(pod["spec"]["volumes"][0]["hostPath"]["path"], "/");
+        assert_eq!(pod["spec"]["containers"][0]["volumeMounts"][0]["mountPath"], "/host");
+        assert_eq!(pod["metadata"]["labels"]["cairn.dev/component"], "node-shell");
+        assert_eq!(pod["metadata"]["annotations"]["cairn.dev/node"], "worker-1");
+    }
+
+    #[test]
+    fn node_shell_name_is_a_valid_unique_dns_label() {
+        let name = node_shell_name("ip-10-0-1-23.eu-west-1.compute.internal");
+        assert!(name.starts_with("cairn-node-shell-ip-10-0-1-23"), "{name}");
+        assert!(name.len() <= 63, "{} chars: {name}", name.len());
+        assert!(name.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'));
+        assert!(!name.starts_with('-') && !name.ends_with('-'));
+        let first = node_shell_name("worker-1");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = node_shell_name("worker-1");
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn node_shell_pod_validation_rejects_missing_fields() {
+        assert!(node_shell_pod("", "default", "pod", "image").is_err());
+        assert!(node_shell_pod("node", "", "pod", "image").is_err());
+        assert!(node_shell_pod("node", "default", "", "image").is_err());
+        assert!(node_shell_pod("node", "default", "pod", " ").is_err());
+    }
+
+    #[test]
+    fn readiness_distinguishes_pending_running_and_failed() {
+        let mut pod = node_shell_pod("worker-1", "default", "shell-1", "netshoot:1").unwrap();
+        assert_eq!(node_shell_ready(&pod), Ok(false));
+        pod["status"] = json!({"phase": "Running"});
+        assert_eq!(node_shell_ready(&pod), Ok(true));
+        pod["status"] = json!({
+            "phase": "Failed",
+            "reason": "Evicted",
+            "containerStatuses": [{"state": {"waiting": {"reason": "ErrImagePull", "message": "image not found"}}}]
+        });
+        assert_eq!(node_shell_ready(&pod), Err("node shell pod Failed: ErrImagePull: image not found".into()));
+        pod["status"] = json!({"phase": "Pending", "message": "0/1 nodes available"});
+        assert_eq!(pod_problem(&pod), "0/1 nodes available");
     }
 }

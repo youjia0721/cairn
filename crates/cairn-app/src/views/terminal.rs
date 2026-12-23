@@ -16,6 +16,7 @@ use cairn_ui::theme::px;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cairn_core::Context as CoreContext;
@@ -53,6 +54,25 @@ enum State {
     Failed(String),
 }
 
+/// Owns a short-lived node-shell pod. Dropping it deletes the pod on a worker
+/// thread, so closing the terminal pane is the inverse of opening it.
+struct NodeShellCleanup {
+    client: Arc<cairn_kube::client::KubeClient>,
+    namespace: String,
+    pod: String,
+}
+
+impl Drop for NodeShellCleanup {
+    fn drop(&mut self) {
+        let client = self.client.clone();
+        let namespace = self.namespace.clone();
+        let pod = self.pod.clone();
+        std::thread::spawn(move || {
+            let _ = client.delete_pod(&namespace, &pod);
+        });
+    }
+}
+
 pub struct TerminalView {
     #[allow(dead_code)]
     workbench: WeakEntity<Cairn>,
@@ -61,6 +81,12 @@ pub struct TerminalView {
     namespace: String,
     pod: String,
     container: Option<String>,
+    /// Set for a node shell: the node whose pod this pane created and owns.
+    node: Option<String>,
+    /// Deletes the node-shell pod when the pane goes away.
+    cleanup: Option<NodeShellCleanup>,
+    /// Signals a background node-shell startup to stop waiting.
+    cancelled: Arc<AtomicBool>,
     /// Every container the pod currently declares, for the header switch.
     containers: Vec<String>,
     /// Bumped whenever the target container changes, so a late connection for
@@ -91,21 +117,31 @@ impl TerminalView {
         seed: PaneSeed,
         cx: &mut gpui_kit::Context<Self>,
     ) -> TerminalView {
-        let (namespace, pod, requested) = match target {
+        let (namespace, pod, container, node, containers) = match target {
             TerminalTarget::Pod {
                 namespace,
                 pod,
                 container,
-            } => (namespace, pod, container),
+            } => {
+                let containers = seed.pod_containers(&namespace, &pod);
+                // An explicit container wins; otherwise default to the pod's
+                // first declared container, as `kubectl exec` does.
+                let container = container.or_else(|| containers.first().cloned());
+                (namespace, pod, container, None, containers)
+            }
+            TerminalTarget::Node { node } => (
+                cairn_kube::debug::NODE_SHELL_NAMESPACE.to_string(),
+                cairn_kube::debug::node_shell_name(&node),
+                Some(cairn_kube::debug::NODE_SHELL_CONTAINER.to_string()),
+                Some(node),
+                Vec::new(),
+            ),
         };
-        let containers = seed.pod_containers(&namespace, &pod);
-        // An explicit container wins; otherwise default to the pod's first
-        // declared container, as `kubectl exec` does.
-        let container = requested.or_else(|| containers.first().cloned());
         let client = seed
             .cluster
             .as_ref()
             .and_then(|cluster| cluster.client());
+        let has_node = node.is_some();
         let live = seed.is_live() && client.is_some();
         let parser = Parser::new(24, 80, SCROLLBACK);
         let view = TerminalView {
@@ -114,6 +150,9 @@ impl TerminalView {
             namespace,
             pod,
             container,
+            node,
+            cleanup: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
             containers,
             generation: 0,
             live,
@@ -123,6 +162,11 @@ impl TerminalView {
             parser,
             state: if live {
                 State::Connecting
+            } else if has_node {
+                State::Failed(
+                    "A node shell needs a real cluster: the simulator has no nodes to schedule onto."
+                        .into(),
+                )
             } else {
                 State::Failed(
                     "An interactive shell needs a real cluster: the simulated one has no exec endpoint."
@@ -161,12 +205,29 @@ impl TerminalView {
         let rows = self.rows;
         self.state = State::Connecting;
         let generation = self.generation;
+        let node = self.node.clone();
+        let cancelled = self.cancelled.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    client.open_terminal(&namespace, &pod, container.as_deref(), cols, rows)
+                    if let Some(node) = node {
+                        open_node_shell(
+                            client,
+                            &namespace,
+                            &pod,
+                            &node,
+                            cols,
+                            rows,
+                            &cancelled,
+                        )
+                    } else {
+                        client
+                            .open_terminal(&namespace, &pod, container.as_deref(), cols, rows)
+                            .map(|session| (session, None))
+                            .map_err(|error| format!("cannot open a shell: {error}"))
+                    }
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
@@ -176,13 +237,14 @@ impl TerminalView {
                     return;
                 }
                 match result {
-                    Ok(session) => {
+                    Ok((session, cleanup)) => {
                         this.session = Some(session);
+                        this.cleanup = cleanup;
                         this.state = State::Ready;
                         this.start_poll(cx);
                     }
                     Err(error) => {
-                        this.state = State::Failed(format!("cannot open a shell: {error}"));
+                        this.state = State::Failed(error);
                     }
                 }
                 cx.notify();
@@ -248,6 +310,11 @@ impl TerminalView {
         }
         if closed {
             self.session = None;
+            // A node shell exists only for this pane: once the session ends,
+            // drop the cleanup guard so the pod is deleted.
+            if self.node.is_some() {
+                self.cleanup = None;
+            }
             self.state = State::Closed;
         }
         cx.notify();
@@ -482,7 +549,13 @@ impl Render for TerminalView {
             (State::Failed(reason), _) => reason.clone(),
             (_, Some(note)) => note.clone(),
             (State::Closed, None) => "session closed".to_string(),
+            (State::Connecting, None) if self.node.is_some() => {
+                "creating the node-shell pod…".to_string()
+            }
             (State::Connecting, None) => "opening the shell…".to_string(),
+            _ if self.node.is_some() => {
+                "Ctrl+Shift+V paste · closing the tab deletes the node-shell pod".to_string()
+            }
             _ => "Ctrl+Shift+V paste · Shift+PgUp/PgDn scrollback".to_string(),
         };
 
@@ -511,16 +584,24 @@ impl Render for TerminalView {
                                 div()
                                     .text_size(px(12.0))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .child(format!("{} / {}", self.namespace, self.pod)),
+                                    .child(match &self.node {
+                                        Some(node) => format!("node / {node}"),
+                                        None => format!("{} / {}", self.namespace, self.pod),
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_size(px(9.5))
                                     .font_family(FONT_MONO)
                                     .text_color(p.text_faint)
-                                    .child(match &self.container {
-                                        Some(container) => format!("{container} · pty · websocket"),
-                                        None => "pty · websocket".to_string(),
+                                    .child(match (&self.node, &self.container) {
+                                        (Some(_), _) => {
+                                            format!("node shell · {} · pty · websocket", self.pod)
+                                        }
+                                        (None, Some(container)) => {
+                                            format!("{container} · pty · websocket")
+                                        }
+                                        (None, None) => "pty · websocket".to_string(),
                                     }),
                             ),
                     )
@@ -632,6 +713,70 @@ impl Render for TerminalView {
             )
             .into_any_element()
     }
+}
+
+impl Drop for TerminalView {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        // `cleanup` (when present) deletes the node-shell pod as it drops.
+    }
+}
+
+/// Create a privileged node-shell pod, wait for it to run, then exec into it.
+/// The returned cleanup guard deletes the pod when dropped; any failure after
+/// creation drops the guard, so a failed attempt does not leak a pod.
+fn open_node_shell(
+    client: Arc<cairn_kube::client::KubeClient>,
+    namespace: &str,
+    pod: &str,
+    node: &str,
+    cols: u16,
+    rows: u16,
+    cancelled: &AtomicBool,
+) -> Result<(TerminalSession, Option<NodeShellCleanup>), String> {
+    use cairn_kube::debug;
+    let cleanup = NodeShellCleanup {
+        client: client.clone(),
+        namespace: namespace.to_string(),
+        pod: pod.to_string(),
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("node shell cancelled".into());
+    }
+    let image = crate::prefs::node_shell_image();
+    let body = debug::node_shell_pod(node, namespace, pod, &image)?;
+    client
+        .create_pod(namespace, &body)
+        .map_err(|error| format!("cannot create the node shell pod: {error}"))?;
+
+    let mut problem = String::from("still pending");
+    let mut running = false;
+    for _ in 0..90 {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("node shell cancelled".into());
+        }
+        match client.pod(namespace, pod) {
+            Ok(current) => match debug::node_shell_ready(&current) {
+                Ok(true) => {
+                    running = true;
+                    break;
+                }
+                Ok(false) => problem = debug::pod_problem(&current),
+                Err(error) => return Err(error),
+            },
+            Err(error) => problem = error.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if !running {
+        return Err(format!(
+            "the node shell pod did not start within 45 s ({problem})"
+        ));
+    }
+    let session = client
+        .open_terminal(namespace, pod, Some(debug::NODE_SHELL_CONTAINER), cols, rows)
+        .map_err(|error| format!("node shell pod is running but exec failed: {error}"))?;
+    Ok((session, Some(cleanup)))
 }
 
 /// The subset of ANSI that a terminal user actually produces. Returning `None`
