@@ -16,6 +16,7 @@ pub mod mock;
 pub mod object;
 pub mod ports;
 pub mod rollout;
+pub mod spdy;
 pub mod store;
 pub mod terminal;
 

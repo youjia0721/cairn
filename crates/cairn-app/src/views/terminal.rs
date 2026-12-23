@@ -92,6 +92,8 @@ pub struct TerminalView {
     /// Bumped whenever the target container changes, so a late connection for
     /// the previous container cannot take over the pane.
     generation: u64,
+    /// Transport of the live session (`websocket` or `spdy`), shown in the header.
+    transport: &'static str,
     live: bool,
     client: Option<Arc<cairn_kube::client::KubeClient>>,
     focus: FocusHandle,
@@ -155,6 +157,7 @@ impl TerminalView {
             cancelled: Arc::new(AtomicBool::new(false)),
             containers,
             generation: 0,
+            transport: "websocket",
             live,
             client,
             focus: cx.focus_handle(),
@@ -238,6 +241,7 @@ impl TerminalView {
                 }
                 match result {
                     Ok((session, cleanup)) => {
+                        this.transport = session.transport();
                         this.session = Some(session);
                         this.cleanup = cleanup;
                         this.state = State::Ready;
@@ -596,12 +600,15 @@ impl Render for TerminalView {
                                     .text_color(p.text_faint)
                                     .child(match (&self.node, &self.container) {
                                         (Some(_), _) => {
-                                            format!("node shell · {} · pty · websocket", self.pod)
+                                            format!(
+                                                "node shell · {} · pty · {}",
+                                                self.pod, self.transport
+                                            )
                                         }
                                         (None, Some(container)) => {
-                                            format!("{container} · pty · websocket")
+                                            format!("{container} · pty · {}", self.transport)
                                         }
-                                        (None, None) => "pty · websocket".to_string(),
+                                        (None, None) => format!("pty · {}", self.transport),
                                     }),
                             ),
                     )
