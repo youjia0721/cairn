@@ -178,9 +178,16 @@ Key 不在这个文件里。
 **排障**
 
 - **日志**：走 `pods/log`，支持容器选择、Previous、级别着色、文本过滤、跟随/暂停、行数统计。
-- **终端**：在 Pod 内运行真正的 pty，走 Kubernetes WebSocket 通道协议
-  （`v4.channel.k8s.io`），带 VT 模拟器、真彩色、滚动历史与实时窗口尺寸协商，
-  `vim`、`top`、`less` 都能正常使用；会话结束会说明原因。
+- **终端**：可进入 Pod 内任意容器，走 Kubernetes `v4.channel.k8s.io` 协议——优先 WebSocket，
+  对较旧的 API server 或拒绝升级的代理自动退回原生 SPDY/3.1——带 VT 模拟器、真彩色、滚动
+  历史与实时窗口尺寸协商，`vim`、`top`、`less` 都能正常使用。每张容器卡片都有 `Exec` 按钮，
+  多容器终端可在标题栏切换容器；会话结束会说明原因。
+- **Node shell**：Node 详情里的 `Shell` 会创建一个只存活于该节点的临时特权 Pod
+  （host PID/网络/IPC、宿主根目录挂到 `/host`、容忍所有 taint），等待运行后进入，并在会话
+  结束或关闭面板时删除它。
+- **Debug 容器**：Pod 详情里的 `Debug…` 通过 `pods/<pod>/ephemeralcontainers` 追加一个
+  临时调试容器（名称、来自设置页的镜像、目标容器），等它启动后打开终端。抽屉会列出
+  Ephemeral containers 并提供 `Exec`；该写入需要二次确认，因为 Pod 被替换前无法移除。
 ![终端：真正的 pty、ANSI 颜色与已协商的窗口尺寸](docs/screens/terminal.png)
 
 - **端口转发**：每条转发都是一个组件 fiber，卸载时结束自己的子进程——
@@ -277,10 +284,13 @@ Cairn.exe --diagnose
 
 Cairn 宁愿说「未实现」，也不伪造结果：
 
-- **终端要求 Kubernetes 1.30 或更新版本。** Exec 直接使用 WebSocket 通道协议，而不是调用
-  `kubectl`，这正是它能拿到真 pty 的原因；但 1.30 之前的 API server 只提供 SPDY。
-  Cairn 会如实报告这次拒绝，而不会悄悄退回逐条命令的模式。从 1.35 起，WebSocket 升级还需要
-  在 `pods/exec` 上具备 `create` 权限（除 `get` 之外）。
+- **终端优先 WebSocket，失败时退回 SPDY。** Exec 直接使用通道协议，而不是调用 `kubectl`，
+  这正是它能拿到真 pty 的原因。在 Kubernetes 1.30+ 上走 WebSocket 升级；API server 早于
+  1.30 或代理拒绝升级时，会重新连接并走 SPDY/3.1，标题栏显示 `pty · spdy`。两种方式都需要
+  `pods/exec` 的 `get` 与 `create` 权限。Node shell 额外需要 Pod 的 `create`/`delete`；
+  ephemeral 调试容器需要 `pods/ephemeralcontainers` 的 `update`（且 Pod 被替换前无法移除）。
+  Attach 到运行中进程、复制 Pod 调试以及按集群配置 shell/镜像尚未实现；debug 与 node-shell
+  镜像是应用级设置。
 - **Watch，失败时如实降级轮询。** 每种资源通过带 `resourceVersion` 的 watch 流式接收事件并
   逐条应用；服务器或代理在连续失败后无法保持 watch 时，先做一次最终 relist，再把该资源切换到
   每 3 秒轮询，状态栏会标明当前实际使用哪条路径。
@@ -290,8 +300,8 @@ Cairn 宁愿说「未实现」，也不伪造结果：
   需要 PATH 上的 `kubectl` 以及 `services/portforward` 的 `create` 权限；缺少任一项时设置页
   会说明原因，metrics-server 继续负责指标。
 - **传输层是委托的。** 端口转发与 Helm 写操作调用本机 `kubectl` / `helm`；
-  Cairn 自己既不实现 SPDY 多路复用，也不实现 Helm 的 chart 渲染。两者在 DEMO 上直接禁用，
-  而不是模拟。
+  Cairn 不实现原生端口转发协议，也不实现 Helm 的 chart 渲染。两者在 DEMO 上直接禁用，
+  而不是模拟。（Exec 是原生的：WebSocket 加最小 SPDY/3.1 回退。）
 - **原生组件没有沙箱，且目前仅限 Windows。** `.dll` 组件以宿主信任运行——只有进程边界
   才能改变这一点——而原生加载器在 macOS 上还没有实现。`.wasm` 组件在两个平台都能加载，
   使用同一套 SHA-256 固定策略；随包发行的组件里没有任何一个依赖原生模块。
@@ -306,7 +316,7 @@ Cairn 宁愿说「未实现」，也不伪造结果：
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-工作区共 255 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
+工作区共 273 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
 reconciliation 不动点、hot swap 回滚）、Kubernetes 客户端对本地 HTTP 服务器的行为
 （list 解析、CRD discovery、指标折算、凭据与 401 路径）、组件边界（key 命名、schema 校验、
 能力拒绝、原生与 WASM 加载器、信任策略）、AI sidecar 协议，以及 UI 的纯函数。
