@@ -170,3 +170,53 @@ fn a_name_already_used_by_a_regular_container_is_rejected_before_patching() {
     assert!(error.to_string().contains("already exists"), "{error}");
     server.join().expect("server");
 }
+
+#[test]
+fn a_node_shell_pod_is_created_in_the_pod_collection_and_deleted_by_name() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let seen = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let server_seen = seen.clone();
+    let server = thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.expect("accept");
+            let request = read_request(&mut stream);
+            let (method, path, _) = request.clone();
+            server_seen.lock().unwrap().push(request);
+            let (status, body) = match (method.as_str(), path.as_str()) {
+                ("POST", "/api/v1/namespaces/default/pods") => (
+                    "201 Created",
+                    json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "shell-1"}})
+                        .to_string(),
+                ),
+                ("DELETE", "/api/v1/namespaces/default/pods/shell-1") => {
+                    ("200 OK", json!({"status": "Success"}).to_string())
+                }
+                other => panic!("unexpected request {other:?}"),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let client =
+        KubeClient::from_context(&context_for(format!("http://{address}"))).expect("client");
+    let body =
+        cairn_kube::debug::node_shell_pod("worker-1", "default", "shell-1", "netshoot:1").unwrap();
+    let created = client.create_pod("default", &body).expect("create pod");
+    assert_eq!(
+        created.pointer("/metadata/name").and_then(|value| value.as_str()),
+        Some("shell-1")
+    );
+    client.delete_pod("default", "shell-1").expect("delete pod");
+    server.join().expect("server");
+
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests[0].0, "POST");
+    assert!(requests[0].2.contains("\"hostPID\":true"), "{}", requests[0].2);
+    assert_eq!(requests[1].0, "DELETE");
+    assert_eq!(requests[1].1, "/api/v1/namespaces/default/pods/shell-1");
+}

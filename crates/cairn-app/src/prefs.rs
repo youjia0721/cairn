@@ -40,6 +40,8 @@ struct Prefs {
     rail_expanded: bool,
     /// Default image for ephemeral debug containers.
     debug_image: String,
+    /// Default image for node-shell pods.
+    node_shell_image: String,
 }
 
 impl Default for Prefs {
@@ -59,12 +61,16 @@ impl Default for Prefs {
             cluster_aliases: BTreeMap::new(),
             rail_expanded: true,
             debug_image: crate::prefs::DEFAULT_DEBUG_IMAGE.to_string(),
+            node_shell_image: crate::prefs::DEFAULT_NODE_SHELL_IMAGE.to_string(),
         }
     }
 }
 
 /// Default image prefilled in the ephemeral debug prompt.
 pub const DEFAULT_DEBUG_IMAGE: &str = "busybox:1.36";
+
+/// Default image for node-shell pods.
+pub const DEFAULT_NODE_SHELL_IMAGE: &str = "nicolaka/netshoot:latest";
 
 /// Zero means "use half of the content area"; the drawer can then be dragged
 /// from half to the full width of its parent.
@@ -288,6 +294,10 @@ fn encode(prefs: &Prefs) -> String {
     document.insert(
         "debug_image".into(),
         serde_json::Value::String(prefs.debug_image.clone()),
+    );
+    document.insert(
+        "node_shell_image".into(),
+        serde_json::Value::String(prefs.node_shell_image.clone()),
     );
     if !prefs.cluster_aliases.is_empty() {
         let aliases: serde_json::Map<String, serde_json::Value> = prefs
@@ -571,6 +581,27 @@ pub fn set_debug_image(image: &str) {
     save(&prefs);
 }
 
+pub fn node_shell_image() -> String {
+    store()
+        .lock()
+        .map(|prefs| prefs.node_shell_image.clone())
+        .unwrap_or_else(|_| DEFAULT_NODE_SHELL_IMAGE.to_string())
+}
+
+pub fn set_node_shell_image(image: &str) {
+    let image = image.trim();
+    let image = if image.is_empty() {
+        DEFAULT_NODE_SHELL_IMAGE.to_string()
+    } else {
+        image.to_string()
+    };
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    prefs.node_shell_image = image;
+    save(&prefs);
+}
+
 pub fn reset_columns(kind: &str) {
     let Ok(mut prefs) = store().lock() else {
         return;
@@ -622,10 +653,12 @@ mod tests {
     fn debug_image_defaults_and_round_trips() {
         let prefs = decode("{}");
         assert_eq!(prefs.debug_image, super::DEFAULT_DEBUG_IMAGE);
-        let prefs = decode(r#"{"debug_image":"nicolaka/netshoot:latest"}"#);
+        let prefs = decode(r#"{"debug_image":"nicolaka/netshoot:latest","node_shell_image":"busybox:1"}"#);
         assert_eq!(prefs.debug_image, "nicolaka/netshoot:latest");
+        assert_eq!(prefs.node_shell_image, "busybox:1");
         let again = decode(&encode(&prefs));
         assert_eq!(again.debug_image, "nicolaka/netshoot:latest");
+        assert_eq!(again.node_shell_image, "busybox:1");
     }
 
     #[test]

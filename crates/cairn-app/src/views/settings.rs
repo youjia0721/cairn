@@ -25,6 +25,8 @@ pub struct SettingsView {
     metrics_url: Entity<TextBox>,
     /// Image prefilled in the ephemeral debug container prompt.
     debug_image: Entity<TextBox>,
+    /// Image used for node-shell pods.
+    node_shell_image: Entity<TextBox>,
     /// Extra kubeconfig files, mirrored from the preferences store.
     files: Vec<String>,
     file_input: Entity<TextBox>,
@@ -52,6 +54,11 @@ impl SettingsView {
             input.set_text(crate::prefs::debug_image(), cx);
             input
         });
+        let node_shell_image = cx.new(|cx| {
+            let mut input = TextBox::new("nicolaka/netshoot:latest", cx).monospace(true);
+            input.set_text(crate::prefs::node_shell_image(), cx);
+            input
+        });
         let alias_inputs = discovery
             .contexts
             .iter()
@@ -70,6 +77,7 @@ impl SettingsView {
             errors: discovery.errors,
             metrics_url,
             debug_image,
+            node_shell_image,
             files: docs,
             file_input,
             alias_inputs,
@@ -917,6 +925,7 @@ impl Render for SettingsView {
             );
 
         let weak_debug = cx.entity().downgrade();
+        let weak_node_shell = cx.entity().downgrade();
         let debugging = div()
             .flex()
             .flex_col()
@@ -926,17 +935,24 @@ impl Render for SettingsView {
                 div()
                     .text_size(px(11.0))
                     .text_color(p.text_muted)
-                    .child("Image used for ephemeral debug containers added to a running pod. Nodes use the node-shell image."),
+                    .child("Images for ephemeral debug containers and for the privileged node-shell pod."),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(86.0))
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .child("Debug image"),
+                    )
                     .child(div().flex_1().child(self.debug_image.clone()))
                     .child(button(
                         "debug-image-save",
-                        "Save image",
+                        "Save",
                         false,
                         move |_, _, cx| {
                             let _ = weak_debug.update(cx, |this, cx| {
@@ -944,6 +960,41 @@ impl Render for SettingsView {
                                 crate::prefs::set_debug_image(&image);
                                 let saved = crate::prefs::debug_image();
                                 this.debug_image.update(cx, |input, cx| {
+                                    input.set_text(saved, cx);
+                                });
+                                cx.notify();
+                            });
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(86.0))
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .child("Node shell"),
+                    )
+                    .child(div().flex_1().child(self.node_shell_image.clone()))
+                    .child(button(
+                        "node-shell-image-save",
+                        "Save",
+                        false,
+                        move |_, _, cx| {
+                            let _ = weak_node_shell.update(cx, |this, cx| {
+                                let image = this
+                                    .node_shell_image
+                                    .read(cx)
+                                    .text()
+                                    .trim()
+                                    .to_string();
+                                crate::prefs::set_node_shell_image(&image);
+                                let saved = crate::prefs::node_shell_image();
+                                this.node_shell_image.update(cx, |input, cx| {
                                     input.set_text(saved, cx);
                                 });
                                 cx.notify();

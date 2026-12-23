@@ -1494,6 +1494,8 @@ impl DetailView {
         let pod_name = resource.name.clone();
         let is_pod = resource.kind == "Pod";
         let is_service = resource.kind == "Service";
+        let is_node = resource.kind == "Node";
+        let node_name = resource.name.clone();
 
         div()
             .flex()
@@ -1964,6 +1966,28 @@ impl DetailView {
                                 pod,
                                 containers,
                                 default_name,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+            })
+            .when(is_node, |el| {
+                let node = node_name.clone();
+                let weak = self.workbench.clone();
+                el.child(action_button(
+                    "open-node-shell",
+                    IconName::SquareTerminal,
+                    "Shell",
+                    p.purple,
+                    move |_, window, cx| {
+                        let node = node.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open(
+                                TabKind::Terminal {
+                                    target: TerminalTarget::Node { node },
+                                },
+                                window,
                                 cx,
                             );
                         });
