@@ -25,7 +25,7 @@ use cairn_ui::widget::{
     TabItem, dot, icon, icon_button, text_box::TextBox, vdivider,
 };
 
-use crate::state::{Tab, TabKind, Workspace, mount_pane};
+use crate::state::{Tab, TabKind, TerminalTarget, Workspace, mount_pane};
 use crate::views;
 
 actions!(
@@ -747,6 +747,37 @@ impl Cairn {
 
     pub fn open(&mut self, kind: TabKind, window: &mut Window, cx: &mut Context<Self>) {
         self.open_with_seed(kind, None, None, false, window, cx);
+    }
+
+    /// Open (or focus) a terminal pane without a window. Background work that
+    /// finishes after a click — an ephemeral debug container becoming ready, a
+    /// node shell pod starting — has no window, and the terminal view does not
+    /// need one.
+    pub fn open_terminal(&mut self, target: TerminalTarget, cx: &mut Context<Self>) {
+        let kind = TabKind::Terminal {
+            target: target.clone(),
+        };
+        let key = kind.key();
+        if let Some(index) = self.workspace.has_tab(&key) {
+            self.workspace.active = Some(self.workspace.tabs[index].id.clone());
+            cx.notify();
+            return;
+        }
+        crate::startup::note(format!("open pane {key}"));
+        let seed = views::PaneSeed {
+            cluster: self.workspace.cluster(),
+            namespace: self.workspace.namespace.clone(),
+            target: None,
+            forward_local: None,
+            forward_remote: None,
+            forward_auto_start: false,
+        };
+        let weak = cx.entity().downgrade();
+        let core = self.workspace.ctx.clone();
+        let view: AnyView = cx
+            .new(|cx| views::terminal::TerminalView::new(weak, core, target, seed, cx))
+            .into();
+        self.push_tab(kind, view, cx);
     }
 
     fn open_with_seed(

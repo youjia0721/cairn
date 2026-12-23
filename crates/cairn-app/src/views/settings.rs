@@ -23,6 +23,8 @@ pub struct SettingsView {
     /// Prometheus endpoint for the metrics provider, or empty for discovery
     /// and then the built-in metrics-server source.
     metrics_url: Entity<TextBox>,
+    /// Image prefilled in the ephemeral debug container prompt.
+    debug_image: Entity<TextBox>,
     /// Extra kubeconfig files, mirrored from the preferences store.
     files: Vec<String>,
     file_input: Entity<TextBox>,
@@ -45,6 +47,11 @@ impl SettingsView {
             }
             input
         });
+        let debug_image = cx.new(|cx| {
+            let mut input = TextBox::new("busybox:1.36", cx).monospace(true);
+            input.set_text(crate::prefs::debug_image(), cx);
+            input
+        });
         let alias_inputs = discovery
             .contexts
             .iter()
@@ -62,6 +69,7 @@ impl SettingsView {
             contexts: discovery.contexts,
             errors: discovery.errors,
             metrics_url,
+            debug_image,
             files: docs,
             file_input,
             alias_inputs,
@@ -908,6 +916,42 @@ impl Render for SettingsView {
                     ),
             );
 
+        let weak_debug = cx.entity().downgrade();
+        let debugging = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_title("Debugging"))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child("Image used for ephemeral debug containers added to a running pod. Nodes use the node-shell image."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_1().child(self.debug_image.clone()))
+                    .child(button(
+                        "debug-image-save",
+                        "Save image",
+                        false,
+                        move |_, _, cx| {
+                            let _ = weak_debug.update(cx, |this, cx| {
+                                let image = this.debug_image.read(cx).text().trim().to_string();
+                                crate::prefs::set_debug_image(&image);
+                                let saved = crate::prefs::debug_image();
+                                this.debug_image.update(cx, |input, cx| {
+                                    input.set_text(saved, cx);
+                                });
+                                cx.notify();
+                            });
+                        },
+                    )),
+            );
+
         div()
             .id("settings-scroll")
             .occlude()
@@ -949,6 +993,8 @@ impl Render for SettingsView {
                     .child(files_section)
                     .child(divider())
                     .child(metrics)
+                    .child(divider())
+                    .child(debugging)
                     .child(divider())
                     .child(shortcuts)
                     .child(divider())

@@ -28,7 +28,7 @@ use gpui_kit::{
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
-use crate::state::TabKind;
+use crate::state::{TabKind, TerminalTarget};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingAction {
@@ -269,6 +269,9 @@ pub struct DetailView {
     forward_prompt: Option<ForwardPrompt>,
     forward_error: Option<String>,
     forward_ticker_running: bool,
+    debug_prompt: Option<DebugPrompt>,
+    debug_error: Option<String>,
+    debug_busy: bool,
 }
 
 struct ForwardPrompt {
@@ -279,9 +282,23 @@ struct ForwardPrompt {
     open_after: bool,
 }
 
+/// Inline prompt for adding an ephemeral debug container to a pod.
+struct DebugPrompt {
+    namespace: String,
+    pod: String,
+    /// Existing containers the debug container may share namespaces with.
+    containers: Vec<String>,
+    name: Entity<TextBox>,
+    image: Entity<TextBox>,
+    target: Option<String>,
+    /// First click arms the irreversible write; second click sends it.
+    armed: bool,
+}
+
 struct ContainerInfo {
     name: String,
     init: bool,
+    ephemeral: bool,
     default: bool,
     image: String,
     image_pull: String,
@@ -344,6 +361,9 @@ impl DetailView {
             forward_prompt: None,
             forward_error: None,
             forward_ticker_running: false,
+            debug_prompt: None,
+            debug_error: None,
+            debug_busy: false,
         }
     }
 
@@ -424,6 +444,189 @@ impl DetailView {
         self.forward_prompt = None;
         self.forward_error = None;
         cx.notify();
+    }
+
+    fn open_debug_prompt(
+        &mut self,
+        namespace: String,
+        pod: String,
+        containers: Vec<String>,
+        default_name: String,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let image = crate::prefs::debug_image();
+        let name_input = cx.new(|cx| {
+            let mut input = TextBox::new("container name", cx);
+            input.set_text(default_name, cx);
+            input
+        });
+        let image_input = cx.new(|cx| {
+            let mut input = TextBox::new("image", cx).monospace(true);
+            input.set_text(image, cx);
+            input
+        });
+        let target = containers.first().cloned();
+        self.debug_prompt = Some(DebugPrompt {
+            namespace,
+            pod,
+            containers,
+            name: name_input,
+            image: image_input,
+            target,
+            armed: false,
+        });
+        self.debug_error = None;
+        self.debug_busy = false;
+        cx.notify();
+    }
+
+    fn cancel_debug_prompt(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.debug_busy {
+            return;
+        }
+        self.debug_prompt = None;
+        self.debug_error = None;
+        cx.notify();
+    }
+
+    fn confirm_debug(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.debug_busy {
+            return;
+        }
+        let Some(prompt) = self.debug_prompt.as_ref() else {
+            return;
+        };
+        let name = prompt.name.read(cx).text().trim().to_string();
+        let image = prompt.image.read(cx).text().trim().to_string();
+        let target = prompt.target.clone();
+        let namespace = prompt.namespace.clone();
+        let pod = prompt.pod.clone();
+        let armed = prompt.armed;
+        let container = match cairn_kube::debug::ephemeral_container(&name, &image, target.as_deref()) {
+            Ok(container) => container,
+            Err(error) => {
+                self.debug_error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        // First click arms; the write is irreversible until the pod is replaced.
+        if !armed {
+            if let Some(prompt) = self.debug_prompt.as_mut() {
+                prompt.armed = true;
+            }
+            self.debug_error = None;
+            cx.notify();
+            return;
+        }
+        let Some(cluster) = self.workbench.upgrade().and_then(|wb| wb.read(cx).cluster()) else {
+            self.debug_error = Some("the workbench is gone".into());
+            cx.notify();
+            return;
+        };
+        let Some(client) = cluster.client() else {
+            self.debug_error =
+                Some("Debug containers need a live cluster; the simulator cannot add them.".into());
+            cx.notify();
+            return;
+        };
+        let store = cluster.store();
+        let detail = cx.entity().downgrade();
+        let workbench = self.workbench.clone();
+        self.debug_busy = true;
+        self.debug_error = None;
+        if let Some(prompt) = self.debug_prompt.as_mut() {
+            prompt.armed = false;
+        }
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let task_namespace = namespace.clone();
+            let task_pod = pod.clone();
+            let task_name = name.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let updated = match client.add_ephemeral_container(
+                        &task_namespace,
+                        &task_pod,
+                        &container,
+                    ) {
+                        Ok(updated) => updated,
+                        Err(error) => return Err((None, error.to_string())),
+                    };
+                    let mut last = updated;
+                    for _ in 0..30 {
+                        match cairn_kube::debug::ephemeral_state(&last, &task_name) {
+                            cairn_kube::debug::EphemeralState::Running => return Ok(last),
+                            cairn_kube::debug::EphemeralState::Terminated(reason) => {
+                                return Err((
+                                    Some(last),
+                                    format!("debug container exited: {reason}"),
+                                ))
+                            }
+                            cairn_kube::debug::EphemeralState::Pending
+                            | cairn_kube::debug::EphemeralState::Missing => {}
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                        match client.pod(&task_namespace, &task_pod) {
+                            Ok(value) => last = value,
+                            Err(error) => {
+                                return Err((
+                                    Some(last),
+                                    format!(
+                                        "lost the pod while waiting for the debug container: {error}"
+                                    ),
+                                ))
+                            }
+                        }
+                    }
+                    Err((
+                        Some(last),
+                        format!(
+                            "debug container `{task_name}` did not start within 15 s; check the pod's Events, then open Terminal on that container once it is running"
+                        ),
+                    ))
+                })
+                .await;
+            match outcome {
+                Ok(updated) => {
+                    if let Some(parsed) = Resource::parse("Pod", updated) {
+                        store.upsert(parsed);
+                    }
+                    let _ = detail.update(cx, |this, cx| {
+                        this.debug_prompt = None;
+                        this.debug_busy = false;
+                        this.debug_error = None;
+                        cx.notify();
+                    });
+                    let _ = workbench.update(cx, |cairn, cx| {
+                        cairn.open_terminal(
+                            TerminalTarget::Pod {
+                                namespace,
+                                pod,
+                                container: Some(name.clone()),
+                            },
+                            cx,
+                        );
+                        cairn.toast(format!("debug container `{name}` is running"), 1, cx);
+                    });
+                }
+                Err((maybe_pod, message)) => {
+                    if let Some(updated) = maybe_pod {
+                        if let Some(parsed) = Resource::parse("Pod", updated) {
+                            store.upsert(parsed);
+                        }
+                    }
+                    let _ = detail.update(cx, |this, cx| {
+                        this.debug_busy = false;
+                        this.debug_error = Some(message);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn confirm_forward(&mut self, cx: &mut gpui_kit::Context<Self>) {
@@ -906,6 +1109,7 @@ impl Render for DetailView {
         };
 
         let forward_panel = self.forward_panel(cx);
+        let debug_panel = self.debug_panel(cx);
         let tabs = segmented(
             cx,
             &[("Details", "details"), ("YAML", "yaml"), ("Events", "events")],
@@ -923,6 +1127,7 @@ impl Render for DetailView {
             .size_full()
             .child(header)
             .when_some(forward_panel, |el, panel| el.child(panel))
+            .when_some(debug_panel, |el, panel| el.child(panel))
             .child(div().px(px(12.0)).py(px(8.0)).child(tabs))
             .child(body)
             .into_any_element()
@@ -1721,13 +1926,44 @@ impl DetailView {
                         let _ = weak.update(cx, |this, cx| {
                             this.open(
                                 TabKind::Terminal {
-                                    target: crate::state::TerminalTarget::Pod {
+                                    target: TerminalTarget::Pod {
                                         namespace,
                                         pod,
                                         container: None,
                                     },
                                 },
                                 window,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+            })
+            .when(is_pod, |el| {
+                let namespace = pod_namespace.clone();
+                let pod = pod_name.clone();
+                let containers: Vec<String> = jarr(&resource.raw, "spec.containers")
+                    .iter()
+                    .filter_map(|container| jstr(container, "name").map(str::to_string))
+                    .collect();
+                let default_name = cairn_kube::debug::next_debug_name(&resource.raw);
+                let detail_debug = detail_forward.clone();
+                el.child(action_button(
+                    "open-debug",
+                    IconName::SquareTerminal,
+                    "Debug…",
+                    p.purple,
+                    move |_, _, cx| {
+                        let namespace = namespace.clone();
+                        let pod = pod.clone();
+                        let containers = containers.clone();
+                        let default_name = default_name.clone();
+                        let _ = detail_debug.update(cx, |this, cx| {
+                            this.open_debug_prompt(
+                                namespace,
+                                pod,
+                                containers,
+                                default_name,
                                 cx,
                             );
                         });
@@ -1980,6 +2216,202 @@ impl DetailView {
                 .children(rows)
                 .into_any_element(),
         )
+    }
+
+    /// The inline prompt for adding an ephemeral debug container. It stays open
+    /// across the first (arming) click so the operator sees exactly what will
+    /// be written to the pod spec.
+    fn debug_panel(&mut self, cx: &mut gpui_kit::Context<Self>) -> Option<AnyElement> {
+        let prompt = self.debug_prompt.as_ref()?;
+        let p = palette(cx);
+        let namespace = prompt.namespace.clone();
+        let pod = prompt.pod.clone();
+        let containers = prompt.containers.clone();
+        let target = prompt.target.clone();
+        let armed = prompt.armed;
+        let busy = self.debug_busy;
+        let name_input = prompt.name.clone();
+        let image_input = prompt.image.clone();
+        let error = self.debug_error.clone();
+        let mut targets: Vec<Option<String>> = vec![None];
+        targets.extend(containers.iter().cloned().map(Some));
+
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .mx(px(12.0))
+            .mb(px(8.0))
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.purple)
+            .bg(p.panel)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(IconName::SquareTerminal, 12.0, p.purple))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Debug container"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_family(FONT_MONO)
+                            .text_color(p.text_faint)
+                            .child(format!("{namespace}/{pod}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child("Name"),
+                    )
+                    .child(div().w(px(120.0)).child(name_input))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child("Image"),
+                    )
+                    .child(div().flex_1().child(image_input)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child("Target"),
+                    )
+                    .children(targets.into_iter().enumerate().map(|(index, option)| {
+                        let selected = target == option;
+                        let label = option
+                            .clone()
+                            .unwrap_or_else(|| "pod namespaces".to_string());
+                        let next = option.clone();
+                        div()
+                            .id(format!("debug-target-{index}"))
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if selected { p.purple } else { p.border })
+                            .when(selected, |el| el.bg(p.elevated))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(prompt) = this.debug_prompt.as_mut() {
+                                    prompt.target = next.clone();
+                                    prompt.armed = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(if selected { p.text } else { p.text_muted })
+                                    .child(label),
+                            )
+                    })),
+            );
+        if let Some(error) = error {
+            panel = panel.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(p.danger)
+                    .child(error),
+            );
+        }
+        panel = panel
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(p.warning)
+                    .child("Adds an ephemeral container to the pod spec. It cannot be removed until the pod is replaced."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("debug-confirm")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if armed { p.danger } else { p.purple })
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .when(busy, |el| el.opacity(0.6))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.confirm_debug(cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if armed { p.danger } else { p.text })
+                                    .child(if busy {
+                                        "Adding…"
+                                    } else if armed {
+                                        "Confirm add debug container"
+                                    } else {
+                                        "Add debug container"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("debug-cancel")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.cancel_debug_prompt(cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child("Cancel"),
+                            ),
+                    ),
+            );
+        Some(panel.into_any_element())
     }
 
     /// The inline port-forward prompt: choose a local port, optionally open the
@@ -2475,7 +2907,10 @@ impl DetailView {
         sections.push(
             section_title(format!(
                 "Containers · {}",
-                containers.iter().filter(|container| !container.init).count()
+                containers
+                    .iter()
+                    .filter(|container| !container.init && !container.ephemeral)
+                    .count()
             ))
             .into_any_element(),
         );
@@ -2513,7 +2948,10 @@ impl DetailView {
                 },
             )
         };
-        for container in containers.iter().filter(|container| !container.init) {
+        for container in containers
+            .iter()
+            .filter(|container| !container.init && !container.ephemeral)
+        {
             sections.push(self.container_chart_card(
                 &p,
                 container,
@@ -2525,6 +2963,18 @@ impl DetailView {
         if containers.iter().any(|container| container.init) {
             sections.push(section_title("Init containers").into_any_element());
             for container in containers.iter().filter(|container| container.init) {
+                sections.push(self.container_chart_card(
+                    &p,
+                    container,
+                    &on_expand,
+                    &on_range,
+                    Some(exec_button(&container.name)),
+                ));
+            }
+        }
+        if containers.iter().any(|container| container.ephemeral) {
+            sections.push(section_title("Ephemeral containers").into_any_element());
+            for container in containers.iter().filter(|container| container.ephemeral) {
                 sections.push(self.container_chart_card(
                     &p,
                     container,
@@ -4492,9 +4942,14 @@ fn short_age(timestamp: &str) -> String {
 fn parse_containers(raw: &serde_json::Value) -> Vec<ContainerInfo> {
     let mut statuses: Vec<&serde_json::Value> = jarr(raw, "status.containerStatuses").iter().collect();
     statuses.extend(jarr(raw, "status.initContainerStatuses").iter());
+    statuses.extend(jarr(raw, "status.ephemeralContainerStatuses").iter());
     let mut containers = Vec::new();
 
-    for (init, path) in [(false, "spec.containers"), (true, "spec.initContainers")] {
+    for (init, ephemeral, path) in [
+        (false, false, "spec.containers"),
+        (true, false, "spec.initContainers"),
+        (false, true, "spec.ephemeralContainers"),
+    ] {
         for (index, spec) in jarr(raw, path).iter().enumerate() {
             let name = jstr(spec, "name").unwrap_or("container").to_string();
             let status = statuses
@@ -4573,7 +5028,8 @@ fn parse_containers(raw: &serde_json::Value) -> Vec<ContainerInfo> {
             containers.push(ContainerInfo {
                 name,
                 init,
-                default: !init && index == 0,
+                ephemeral,
+                default: !init && !ephemeral && index == 0,
                 image: jstr(spec, "image")
                     .or_else(|| status.and_then(|status| jstr(status, "image")))
                     .unwrap_or("—")
@@ -4755,6 +5211,7 @@ fn container_card(
                 )
                 .when(container.default, |el| el.child(badge("default", p.accent, None)))
                 .when(container.init, |el| el.child(badge("init", p.info, None)))
+                .when(container.ephemeral, |el| el.child(badge("debug", p.purple, None)))
                 .child(div().flex_1())
                 .when_some(exec, |el, button| el.child(button))
                 .child(badge(
@@ -5715,5 +6172,38 @@ mod chart_tests {
         let label = chart_time(1_767_000_000);
         assert!(label.contains(':'), "expected HH:MM, got {label}");
         assert!(!label.starts_with('-'), "expected a clock time, got {label}");
+    }
+}
+
+
+#[cfg(test)]
+mod container_tests {
+    use super::parse_containers;
+    use serde_json::json;
+
+    #[test]
+    fn ephemeral_containers_are_parsed_with_status_and_not_default() {
+        let raw = json!({
+            "spec": {
+                "containers": [{"name": "app", "image": "app:1"}],
+                "initContainers": [{"name": "init", "image": "app:1"}],
+                "ephemeralContainers": [{"name": "debug", "image": "busybox:1.36"}]
+            },
+            "status": {
+                "containerStatuses": [{"name": "app", "state": {"running": {}}}],
+                "ephemeralContainerStatuses": [{
+                    "name": "debug",
+                    "state": {"running": {"startedAt": "2026-01-01T00:00:00Z"}}
+                }]
+            }
+        });
+        let containers = parse_containers(&raw);
+        let debug = containers.iter().find(|c| c.name == "debug").expect("debug container");
+        assert!(debug.ephemeral);
+        assert!(!debug.init);
+        assert!(!debug.default);
+        assert_eq!(debug.state, "running");
+        assert_eq!(debug.image, "busybox:1.36");
+        assert!(containers.iter().find(|c| c.name == "app").unwrap().default);
     }
 }

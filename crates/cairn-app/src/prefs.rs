@@ -38,6 +38,8 @@ struct Prefs {
     cluster_aliases: BTreeMap<String, String>,
     /// Whether the resource rail shows labels next to icons.
     rail_expanded: bool,
+    /// Default image for ephemeral debug containers.
+    debug_image: String,
 }
 
 impl Default for Prefs {
@@ -56,9 +58,13 @@ impl Default for Prefs {
             ui_scale: 0.0,
             cluster_aliases: BTreeMap::new(),
             rail_expanded: true,
+            debug_image: crate::prefs::DEFAULT_DEBUG_IMAGE.to_string(),
         }
     }
 }
+
+/// Default image prefilled in the ephemeral debug prompt.
+pub const DEFAULT_DEBUG_IMAGE: &str = "busybox:1.36";
 
 /// Zero means "use half of the content area"; the drawer can then be dragged
 /// from half to the full width of its parent.
@@ -152,6 +158,13 @@ fn decode(text: &str) -> Prefs {
         .get("rail_expanded")
         .and_then(|expanded| expanded.as_bool())
         .unwrap_or(true);
+    prefs.debug_image = value
+        .get("debug_image")
+        .and_then(|image| image.as_str())
+        .map(str::trim)
+        .filter(|image| !image.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| DEFAULT_DEBUG_IMAGE.to_string());
     if let Some(aliases) = value.get("cluster_aliases").and_then(|a| a.as_object()) {
         for (context, alias) in aliases {
             if let Some(alias) = alias.as_str().map(str::trim).filter(|a| !a.is_empty()) {
@@ -271,6 +284,10 @@ fn encode(prefs: &Prefs) -> String {
     document.insert(
         "rail_expanded".into(),
         serde_json::Value::Bool(prefs.rail_expanded),
+    );
+    document.insert(
+        "debug_image".into(),
+        serde_json::Value::String(prefs.debug_image.clone()),
     );
     if !prefs.cluster_aliases.is_empty() {
         let aliases: serde_json::Map<String, serde_json::Value> = prefs
@@ -533,6 +550,27 @@ pub fn set_column_width(kind: &str, title: &str, width: f32) {
     save(&prefs);
 }
 
+pub fn debug_image() -> String {
+    store()
+        .lock()
+        .map(|prefs| prefs.debug_image.clone())
+        .unwrap_or_else(|_| DEFAULT_DEBUG_IMAGE.to_string())
+}
+
+pub fn set_debug_image(image: &str) {
+    let image = image.trim();
+    let image = if image.is_empty() {
+        DEFAULT_DEBUG_IMAGE.to_string()
+    } else {
+        image.to_string()
+    };
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    prefs.debug_image = image;
+    save(&prefs);
+}
+
 pub fn reset_columns(kind: &str) {
     let Ok(mut prefs) = store().lock() else {
         return;
@@ -578,6 +616,16 @@ mod tests {
         assert_eq!(again.detail_width, 580.0);
         assert_eq!(again.ai_width, 520.0);
         assert_eq!(again.column_widths["Pod"]["Name"], 280.0);
+    }
+
+    #[test]
+    fn debug_image_defaults_and_round_trips() {
+        let prefs = decode("{}");
+        assert_eq!(prefs.debug_image, super::DEFAULT_DEBUG_IMAGE);
+        let prefs = decode(r#"{"debug_image":"nicolaka/netshoot:latest"}"#);
+        assert_eq!(prefs.debug_image, "nicolaka/netshoot:latest");
+        let again = decode(&encode(&prefs));
+        assert_eq!(again.debug_image, "nicolaka/netshoot:latest");
     }
 
     #[test]

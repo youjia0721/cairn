@@ -6,6 +6,7 @@ pub mod certificate;
 pub mod client;
 pub mod cluster;
 pub mod component;
+pub mod debug;
 pub mod exec;
 pub mod helm;
 pub mod kubeconfig;
