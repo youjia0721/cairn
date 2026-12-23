@@ -39,12 +39,12 @@ Legend: ✅ first-class · 🟡 partial / delegated · ❌ absent · — not app
 | Create from YAML | ✅ | ✅ form or YAML | Cairn is YAML-only by design. |
 | Delete / scale / restart / rollback | ✅ | ✅ | Cairn also has CronJob suspend and run-now. |
 | Logs | 🟡 single pod, follow/pause/previous/filter/container | ✅ + combined workload logs + default-container annotation | Freelens 2.1 opens one tab for all pods of a Deployment/StatefulSet/DaemonSet/Job/ReplicaSet, interleaved by time. |
-| Exec / terminal | 🟡 real PTY over WebSocket (Kubernetes 1.30+); no SPDY fallback, no node shell or ephemeral debug | ✅ interactive PTY, shell/attach, node shell, ephemeral debug | Was the largest gap; the stream exists now, the variants do not. |
+| Exec / terminal | ✅ real PTY over WebSocket with a native SPDY/3.1 fallback; per-container targets and shell, node shell and ephemeral debug; no attach | ✅ interactive PTY, shell/attach, node shell, ephemeral debug | The investigation loop is closed for pods, nodes and distroless images; attach-to-process is still absent. |
 | Port forwarding | 🟡 local `kubectl port-forward` child process | ✅ native proxy/UI | Cairn manages it as a fiber with a real inverse, which is the right lifecycle. |
 | Helm | 🟡 releases from Secrets; install/upgrade/rollback/uninstall via local `helm` | ✅ releases read from the API; bundled `helm` writes | Cairn fails honestly when `helm` is missing. |
 | Metrics | 🟡 metrics-server, a configured endpoint, or service-convention discovery | ✅ Prometheus Operator, GKE Managed Prometheus, auto-detect | Cairn now finds an in-cluster Prometheus service and forwards it with kubectl; CR-based discovery and GKE managed endpoints are still absent. |
 | Events | ✅ cluster and per object | ✅ | Equivalent. |
-| Pod debug / node shell | ❌ | ✅ | `kubectl debug` ephemeral containers, configurable default image. |
+| Pod debug / node shell | 🟡 ephemeral debug + privileged node shell from the drawer; no copy-pod debug; images are global Settings preferences | ✅ | `kubectl debug` ephemeral containers, configurable default image; Freelens settings are per cluster. |
 | Secret certificate details | ✅ PEM subject, issuer, SANs, serial, validity | ✅ 2.1 | Expired and not-yet-valid certificates are flagged. |
 | Copy values / last applied / managed fields | 🟡 copy + last applied | ✅ 2.1 | Managed fields are not shown; that needs a different annotation path. |
 | Object relationship map | ❌ | 🟡 extension | Cairn's Composition inspector shows runtime fibers, not Kubernetes ownership. |
@@ -69,11 +69,13 @@ node shell through a privileged pod, and `Debug…` which adds an ephemeral cont
 opens a terminal on it. It also lets the shell be configured (PowerShell, WSL, `/bin/sh`)
 and keeps tabs alive while navigating.
 
-Cairn now has the byte stream: the terminal upgrades `/pods/<pod>/exec` to WebSocket
-(`v4.channel.k8s.io`) and runs a VT emulator with resize on channel 4, so `top`, `vim` and an
-interactive shell work on Kubernetes 1.30+. Still missing from the list below: a reader-side
-SPDY fallback for older API servers, a real xterm-class emulator with selection/copy, and the
-node-shell / `Debug…` variants that reuse this surface with another target.
+Cairn now covers the whole path: the terminal tries WebSocket (`v4.channel.k8s.io`) and falls
+back to a minimal SPDY/3.1 client when the upgrade is refused, runs a VT emulator with resize,
+lets each container card open its own shell (and switch containers in the header), creates a
+disposable privileged pod for `Node → Shell`, and appends ephemeral debug containers from
+`Pod → Debug…`, reusing the same terminal surface. Still missing from the list below:
+attach-to-process, a real xterm-class emulator with selection/copy, and per-cluster
+shell/image settings.
 
 What to borrow:
 
@@ -265,8 +267,8 @@ No dates; this is an order of value per unit of risk.
 
 **P0 — close the investigation loop**
 
-1. Interactive terminal over WebSocket/SPDY, with node shell and `Debug…`; keep
-   `kubectl` as fallback.
+1. ~~Interactive terminal over WebSocket/SPDY, with node shell and `Debug…`~~ **Done**, minus
+   attach and per-cluster shell/image settings.
 2. Workload-level combined logs, default container, download/copy.
 3. Per-cluster settings: label/colour, default namespace, shell, node-shell image.
 4. ~~Metrics provider abstraction + a Prometheus component.~~ **Done**, minus discovery.

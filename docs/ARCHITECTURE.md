@@ -223,17 +223,34 @@ work on the caller's thread — which is the UI thread when the chip is clicked 
 for as long as the API server took, and for the full read timeout of every request when it never
 answered at all.
 
-The terminal does not delegate. `cairn-kube::terminal` upgrades `/pods/<pod>/exec` to a
+The terminal does not delegate. `cairn-kube::terminal` first upgrades `/pods/<pod>/exec` to a
 WebSocket and speaks the `v4.channel.k8s.io` framing itself — stdin on 0, stdout on 1, stderr
 on 2, a JSON status on 3, resize on 4 — over the same rustls configuration the HTTP client
-uses, so the client certificate and the cluster CA apply unchanged. The remote side is a pty,
-which is why full-screen programs work. The socket lives on its own thread behind two
-channels; `Drop` closes it and joins, so closing the pane is the inverse of opening it. This
-requires an API server that offers WebSocket exec (Kubernetes 1.30 and later); older clusters
-answer the upgrade with an error, and the pane reports it rather than pretending. Port
-forwarding and Helm writes still delegate to the local `kubectl` / `helm`, and DEMO refuses
-outright rather than passing synthetic data off as success — its terminal is an explicitly
-labelled simulated shell, since there is no pty to allocate.
+uses, so the client certificate and the cluster CA apply unchanged. When the WebSocket
+upgrade is refused (API servers before 1.30, or proxies that strip `Upgrade`), it reconnects
+with `Upgrade: SPDY/3.1` and a minimal, purpose-built SPDY client (`cairn-kube::spdy`):
+client-initiated streams carrying `streamtype` headers for error/stdin/stdout/resize, zlib
+header compression with the SPDY preset dictionary, and `DATA` frames mapped onto the same
+terminal events. `TerminalSession::transport()` tells the pane which wire protocol is live.
+The remote side is a pty either way, which is why full-screen programs work, and the socket
+lives on its own thread behind two channels; `Drop` closes it and joins, so closing the pane
+is the inverse of opening it.
+
+Node shells and debug containers reuse that surface. `TabKind::Terminal` carries a
+`TerminalTarget`: a pod plus optional container (each container card has `Exec`, and the pane
+header switches containers), or a node. A node target creates a short-lived privileged pod
+pinned to the node (`hostPID`/`hostNetwork`/`hostIPC`, host root at `/host`, tolerations for
+every taint), waits for `Running`, execs in, and owns a cleanup guard that deletes the pod when
+the session ends, the pane closes, or startup fails. Ephemeral debug containers are appended
+through the `pods/<pod>/ephemeralcontainers` subresource with a strategic merge patch carrying
+only the new container (the pod spec is otherwise immutable, and the container cannot be
+removed until the pod is replaced, hence the two-click confirmation); the flow waits for
+`status.ephemeralContainerStatuses` to report running before opening the terminal, and the
+drawer parses and lists ephemeral containers beside regular and init containers.
+
+Port forwarding and Helm writes still delegate to the local `kubectl` / `helm`, and DEMO
+refuses outright rather than passing synthetic data off as success — its terminal is an
+explicitly labelled simulated shell, since there is no pty to allocate.
 
 A port forward is not a bare process lying around: each one is loaded as the
 `cairn.net/port-forward@1` component through `use_component`, declares its dependency with

@@ -221,9 +221,19 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 
 - **Logs** through `pods/log` with container selection, Previous, severity colouring, filtering,
   follow/pause and line counts.
-- **Terminal** inside a pod: a real pty over the Kubernetes WebSocket channel protocol
-  (`v4.channel.k8s.io`), with a VT emulator, true-colour output, scrollback and live window-size
-  negotiation, so `vim`, `top` and `less` behave. A failed turn or a closed shell reports why.
+- **Terminal** inside any container of a pod: a real pty over the Kubernetes `v4.channel.k8s.io`
+  protocol — WebSocket first, with a native SPDY/3.1 fallback for older API servers or proxies
+  that refuse the upgrade — plus a VT emulator, true-colour output, scrollback and live
+  window-size negotiation, so `vim`, `top` and `less` behave. Each container card has an `Exec`
+  action, and a multi-container terminal switches containers from its header; a failed turn or
+  closed shell reports why.
+- **Node shell**: a `Shell` action on Nodes creates a short-lived privileged pod on that node
+  (host PID/network/IPC, host root at `/host`, all taints tolerated), waits for it to run, execs
+  in, and deletes it when the shell session ends or the pane closes.
+- **Debug containers**: `Debug…` on a Pod appends an ephemeral container through
+  `pods/<pod>/ephemeralcontainers` (name, image from Settings, target container), waits for it to
+  start and opens its terminal. Ephemeral containers appear in the drawer with an `Exec` action;
+  the write asks for a second confirmation because it cannot be removed until the pod is replaced.
 ![Terminal: a real pty, ANSI colours and a resized grid](docs/screens/terminal.png)
 
 - **Port forwarding**, each forward mounted as a component fiber that kills its child process on
@@ -326,11 +336,15 @@ same report and the full error chain go to `%APPDATA%\cairn\startup.log`.
 
 Cairn would rather say "not implemented" than fake a result:
 
-- **The terminal needs Kubernetes 1.30 or newer.** Exec speaks the WebSocket channel protocol
-  directly instead of shelling out to `kubectl`, which is what makes a real pty possible — but
-  API servers before 1.30 expose exec only over SPDY. Cairn reports that refusal rather than
-  quietly falling back to a line-oriented command runner. Since 1.35 the upgrade also needs
-  `create` on `pods/exec`, in addition to `get`.
+- **The terminal prefers WebSocket and falls back to SPDY.** Exec speaks the channel protocol
+  directly instead of shelling out to `kubectl`, which is what makes a real pty possible. On
+  Kubernetes 1.30+ it upgrades over WebSocket; when the API server predates 1.30 or a proxy
+  refuses the upgrade, it reconnects over SPDY/3.1 and shows `pty · spdy` in the header. Both
+  need `get` and `create` on `pods/exec`. A node shell additionally needs `create` and `delete`
+  on pods, and an ephemeral debug container needs `update` on `pods/ephemeralcontainers` (and
+  stays in the pod spec until the pod is replaced). Attach-to-running-process, copy-pod debug and
+  per-cluster shell/image settings are not implemented; debug and node-shell images are
+  application preferences.
 - **Watch, with an honest polling fallback.** Each kind streams a `resourceVersion` watch and
   applies frames as they arrive; a server or proxy that cannot sustain the watch after repeated
   failures triggers a final relist and switches that kind to 3-second polling, and the status
@@ -342,8 +356,9 @@ Cairn would rather say "not implemented" than fake a result:
   and `create` on `services/portforward`; without either, the failure is shown in Settings and
   metrics-server stays in charge.
 - **Delegated transports.** Port forwarding and Helm writes call the local `kubectl` / `helm`;
-  Cairn implements neither SPDY multiplexing nor Helm's chart rendering. Both are disabled on
-  DEMO rather than simulated.
+  Cairn implements neither a native port-forward protocol nor Helm's chart rendering. Both are
+  disabled on DEMO rather than simulated. (Exec is native: WebSocket with a minimal SPDY/3.1
+  fallback.)
 - **Native components are not sandboxed, and are Windows-only.** `.dll` components run with
   the host's trust — only a process boundary would change that — and the native loader does not
   exist on macOS yet. `.wasm` components load on both platforms with the same SHA-256 pinning,
@@ -360,7 +375,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-255 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+273 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and
