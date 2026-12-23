@@ -103,8 +103,25 @@ rm -f "$DMG"
 # UDZO is a compressed, read-only image — the standard format for downloadable
 # macOS apps. hdiutil ships with macOS, so this adds no runner dependency;
 # create-dmg would only buy a custom background, not a different install flow.
-/usr/bin/hdiutil create -volname Cairn -srcfolder "$STAGE" \
-  -ov -format UDZO "$DMG"
+# hdiutil occasionally reports "Resource busy" on hosted runners (a lingering
+# mount or Spotlight touching the volume). Retry a few times after detaching a
+# stale volume, and leave the stage directory intact on failure for diagnosis.
+created=0
+for attempt in 1 2 3 4; do
+  if /usr/bin/hdiutil create -volname Cairn -srcfolder "$STAGE" \
+    -ov -format UDZO "$DMG"; then
+    created=1
+    break
+  fi
+  echo "package-macos: hdiutil create failed (attempt $attempt); retrying" >&2
+  /usr/bin/hdiutil detach "/Volumes/Cairn" -force >/dev/null 2>&1 || true
+  rm -f "$DMG"
+  sleep $((attempt * 2))
+done
+if [ "$created" -ne 1 ]; then
+  echo "package-macos: hdiutil could not create $DMG after retries" >&2
+  exit 1
+fi
 rm -rf "$STAGE"
 
 echo "package-macos: wrote $APP"
