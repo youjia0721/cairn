@@ -174,6 +174,16 @@ copy for terminals and the AI transcript, replays reasoning with its recorded
 cadence while the assistant thinks, and bundles `deepseek-harness-sdk`
 `0.3.0rc2`. It is for verification, not a stable release.
 
+`v0.1.7` is the stable release for the 0.1.7 line (2026-12-25): Windows x64
+setup, portable zip and `SHA256SUMS.txt`, plus the macOS arm64 DMG and
+`SHA256SUMS-macos.txt`. It promotes the 0.1.7-beta.1 through 0.1.7-beta.4 work:
+the Pod debug scope choice (ephemeral container vs disposable namespace debug
+pod) and cleanup action, mouse text selection and copy in terminals and the AI
+transcript, paced reasoning replay while the assistant thinks, the
+DeepSeek Harness SDK `0.3.0rc2` upgrade, SPDY/3.1 exec fallback, node shell,
+per-container terminals, AI drawer resize, slow exec credential diagnostics and
+the Windows Common Controls v6 manifest.
+
 ## Checklist
 
 - [ ] version bumped, tests pass
