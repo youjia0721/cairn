@@ -385,6 +385,10 @@ mod tests {
             Some(BridgeEvent::Delta { id: 7, ref text }) if text == "tok"
         ));
         assert!(matches!(
+            BridgeEvent::parse(r#"{"event":"reasoning","id":7,"text":"thinking"}"#),
+            Some(BridgeEvent::Reasoning { id: 7, ref text }) if text == "thinking"
+        ));
+        assert!(matches!(
             BridgeEvent::parse(r#"{"event":"final","id":7,"text":"ok","finish_reason":"completed"}"#),
             Some(BridgeEvent::Final { .. })
         ));
@@ -452,13 +456,21 @@ mod tests {
             .send(&json!({"op": "prompt", "id": 1, "text": "hello"}))
             .unwrap();
         let mut saw_delta = false;
+        let mut saw_reasoning = false;
         let final_event = wait_for(&rx, Duration::from_secs(15), |event| {
             if matches!(event, BridgeEvent::Delta { .. }) {
                 saw_delta = true;
             }
+            if matches!(event, BridgeEvent::Reasoning { .. }) {
+                saw_reasoning = true;
+            }
             matches!(event, BridgeEvent::Final { .. })
         });
         assert!(saw_delta, "echo mode must exercise the delta path");
+        assert!(
+            saw_reasoning,
+            "echo mode must exercise the streamed reasoning path"
+        );
         match final_event {
             BridgeEvent::Final { text, .. } => assert!(text.contains("Offline echo")),
             _ => unreachable!(),
