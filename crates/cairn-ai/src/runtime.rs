@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const SDK_VERSION: &str = "0.2.2rc2";
+pub const SDK_VERSION: &str = "0.3.0rc2";
 /// Upper bound for the bundled-runtime version probe. A hung interpreter must
 /// not leave the assistant in "Starting" forever; past this deadline the
 /// runtime is reported as not ready.
@@ -157,6 +157,15 @@ fn output_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_version_pin_is_a_release_identifier() {
+        let parts: Vec<&str> = SDK_VERSION.split('.').collect();
+        assert_eq!(parts.len(), 3, "SDK_VERSION must be major.minor.patch: {SDK_VERSION}");
+        assert!(parts[0].parse::<u32>().is_ok());
+        assert!(parts[1].parse::<u32>().is_ok());
+        assert!(!parts[2].is_empty());
+    }
 
     #[test]
     fn bundled_runtime_is_found_in_a_packaged_tree() {
