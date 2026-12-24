@@ -241,12 +241,16 @@ Node shells and debug containers reuse that surface. `TabKind::Terminal` carries
 header switches containers), or a node. A node target creates a short-lived privileged pod
 pinned to the node (`hostPID`/`hostNetwork`/`hostIPC`, host root at `/host`, tolerations for
 every taint), waits for `Running`, execs in, and owns a cleanup guard that deletes the pod when
-the session ends, the pane closes, or startup fails. Ephemeral debug containers are appended
-through the `pods/<pod>/ephemeralcontainers` subresource with a strategic merge patch carrying
-only the new container (the pod spec is otherwise immutable, and the container cannot be
-removed until the pod is replaced, hence the two-click confirmation); the flow waits for
-`status.ephemeralContainerStatuses` to report running before opening the terminal, and the
-drawer parses and lists ephemeral containers beside regular and init containers.
+the session ends, the pane closes, or startup fails. `Debug…` has two scopes: `DebugScope::Pod`
+appends an ephemeral container through the `pods/<pod>/ephemeralcontainers` subresource with a
+strategic merge patch carrying only the new container (optionally with `targetContainerName` to
+share another container's PID namespace), waits for `status.ephemeralContainerStatuses` to report
+running, and opens a terminal; `DebugScope::Namespace` creates an independent disposable debug
+pod in the namespace pinned to the source pod's node and inheriting its `imagePullSecrets`, so
+the workload pod is never modified. The drawer's cleanup action deletes a disposable debug pod
+directly, or requires a two-click confirmation to delete a pod carrying ephemeral containers
+(since Kubernetes cannot remove an ephemeral container in place), and closes terminal panes
+attached to that pod.
 
 Port forwarding and Helm writes still delegate to the local `kubectl` / `helm`, and DEMO
 refuses outright rather than passing synthetic data off as success — its terminal is an

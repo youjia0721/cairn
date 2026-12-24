@@ -930,6 +930,32 @@ impl Cairn {
         cx.notify();
     }
 
+    /// Close every terminal pane attached to one pod. Called when a debug pod
+    /// is cleaned up so no pane keeps an exec session to a deleted pod.
+    pub fn close_terminal_targets(&mut self, namespace: &str, pod: &str, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter(|tab| {
+                matches!(
+                    &tab.kind,
+                    TabKind::Terminal {
+                        target: TerminalTarget::Pod {
+                            namespace: ns,
+                            pod: name,
+                            ..
+                        }
+                    } if ns == namespace && name == pod
+                )
+            })
+            .map(|tab| tab.id.clone())
+            .collect();
+        for id in ids {
+            self.close(&id, cx);
+        }
+    }
+
     pub fn select(&mut self, uid: Option<String>, cx: &mut Context<Self>) {
         match uid {
             Some(uid) => {

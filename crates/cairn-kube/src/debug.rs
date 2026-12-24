@@ -22,6 +22,20 @@ pub const NODE_SHELL_NAMESPACE: &str = "default";
 /// Container name inside a node-shell pod.
 pub const NODE_SHELL_CONTAINER: &str = "node-shell";
 
+/// Label value on disposable debug pods created by Cairn.
+pub const DEBUG_POD_COMPONENT: &str = "namespace-debug";
+
+/// Which of the two debug scopes the operator chose in the pod drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugScope {
+    /// Append an ephemeral container to the pod being debugged. Kubernetes
+    /// cannot remove it without deleting that pod.
+    Pod,
+    /// Create a separate disposable debug pod in the namespace, pinned to the
+    /// same node. It can be deleted cleanly when the session ends.
+    Namespace,
+}
+
 /// Build the container entry that goes into `spec.ephemeralContainers`.
 ///
 /// Ephemeral containers cannot carry ports, resources or probes; they only
@@ -105,6 +119,122 @@ pub fn next_debug_name(pod: &Value) -> String {
     "debug".into()
 }
 
+/// A unique DNS label for a disposable namespace debug pod. The source pod
+/// name is sanitised so labels and dots from StatefulSets cannot break the
+/// generated pod name.
+pub fn namespace_debug_name(source_pod: &str) -> String {
+    let mut clean: String = source_pod
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while clean.starts_with('-') {
+        clean.remove(0);
+    }
+    while clean.ends_with('-') {
+        clean.pop();
+    }
+    if clean.is_empty() {
+        clean.push_str("pod");
+    }
+    clean.truncate(26);
+    while clean.ends_with('-') {
+        clean.pop();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let suffix = ((now & 0xffff_ffff) as u32) ^ (std::process::id().wrapping_mul(2_654_435_761));
+    format!("cairn-debug-{clean}-{suffix:08x}")
+}
+
+/// Build a disposable debug pod in `namespace`, pinned to the source pod's node
+/// when the source declares one. Unlike an ephemeral container, this pod is an
+/// independent object: deleting it leaves the workload pod untouched.
+///
+/// `source` is the full Pod JSON used only to read `spec.nodeName` and
+/// `spec.imagePullSecrets`, so a private debug image can still be pulled on a
+/// cluster that needs registry credentials.
+pub fn namespace_debug_pod(
+    source: &Value,
+    namespace: &str,
+    name: &str,
+    image: &str,
+    container_name: &str,
+) -> Result<Value, String> {
+    let namespace = namespace.trim();
+    let name = name.trim();
+    let image = image.trim();
+    let container = ephemeral_container(container_name, image, None)?;
+    if namespace.is_empty() {
+        return Err("namespace is required".into());
+    }
+    if name.is_empty() || name.len() > 63 {
+        return Err("debug pod name must be 1-63 characters".into());
+    }
+    let source_pod = source
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut spec = json!({
+        "restartPolicy": "Never",
+        "terminationGracePeriodSeconds": 0,
+        "tolerations": [{"operator": "Exists"}],
+        "containers": [{
+            "name": container["name"],
+            "image": container["image"],
+            "command": ["/bin/sh", "-c", "sleep infinity"],
+            "stdin": true,
+            "tty": true,
+        }],
+    });
+    if let Some(node) = source.pointer("/spec/nodeName").and_then(Value::as_str) {
+        if !node.is_empty() {
+            spec["nodeName"] = Value::String(node.to_string());
+        }
+    }
+    if let Some(secrets) = source.pointer("/spec/imagePullSecrets") {
+        if secrets.is_array() {
+            spec["imagePullSecrets"] = secrets.clone();
+        }
+    }
+    Ok(json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {
+                "app.kubernetes.io/managed-by": "cairn",
+                "cairn.dev/component": DEBUG_POD_COMPONENT
+            },
+            "annotations": {
+                "cairn.dev/debug-source": source_pod
+            }
+        },
+        "spec": spec
+    }))
+}
+
+/// Whether a Pod resource is a disposable debug pod created by Cairn. Used by
+/// the drawer to offer a safe one-click cleanup without deleting a workload.
+pub fn is_disposable_debug_pod(resource: &Value) -> bool {
+    let component = resource
+        .pointer("/metadata/labels/cairn.dev~1component")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    resource.pointer("/metadata/labels/app.kubernetes.io~1managed-by")
+        .and_then(Value::as_str)
+        == Some("cairn")
+        && (component == DEBUG_POD_COMPONENT || component == "node-shell")
+}
 
 /// A short-lived privileged pod pinned to one node. It shares the host's PID,
 /// network and IPC namespaces and mounts the host root at `/host`, which is
@@ -351,6 +481,54 @@ mod tests {
         pod["spec"]["ephemeralContainers"] = json!([{"name": "debug"}]);
         assert!(check_new_container_name(&pod, "debug").is_err());
         assert_eq!(next_debug_name(&pod), "debug-1");
+    }
+
+    #[test]
+    fn namespace_debug_pod_is_independent_and_inherits_node_and_pull_secrets() {
+        let mut source = sample_pod();
+        source["spec"]["nodeName"] = json!("worker-2");
+        source["spec"]["imagePullSecrets"] = json!([{"name": "registry-cred"}]);
+        let pod = namespace_debug_pod(
+            &source,
+            "payments",
+            "cairn-debug-ledger-0-1",
+            "busybox:1.36",
+            "debug",
+        )
+        .unwrap();
+        assert_eq!(pod["metadata"]["name"], "cairn-debug-ledger-0-1");
+        assert_eq!(pod["metadata"]["namespace"], "payments");
+        assert_eq!(pod["metadata"]["annotations"]["cairn.dev/debug-source"], "ledger-0");
+        assert_eq!(pod["metadata"]["labels"]["cairn.dev/component"], DEBUG_POD_COMPONENT);
+        assert_eq!(pod["spec"]["nodeName"], "worker-2");
+        assert_eq!(pod["spec"]["imagePullSecrets"], source["spec"]["imagePullSecrets"]);
+        assert_eq!(pod["spec"]["containers"][0]["name"], "debug");
+        assert_eq!(pod["spec"]["containers"][0]["image"], "busybox:1.36");
+        assert_eq!(pod["spec"]["containers"][0]["stdin"], true);
+        assert_eq!(pod["spec"]["containers"][0]["tty"], true);
+        assert!(pod["spec"]["ephemeralContainers"].is_null());
+        assert!(is_disposable_debug_pod(&pod));
+        assert!(!is_disposable_debug_pod(&source));
+    }
+
+    #[test]
+    fn namespace_debug_name_is_a_valid_unique_dns_label() {
+        let name = namespace_debug_name("ledger-0.apps.svc");
+        assert!(name.starts_with("cairn-debug-ledger-0"), "{name}");
+        assert!(name.len() <= 63, "{} chars: {name}", name.len());
+        assert!(name.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'));
+        assert!(!name.starts_with('-') && !name.ends_with('-'));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_ne!(name, namespace_debug_name("ledger-0.apps.svc"));
+    }
+
+    #[test]
+    fn namespace_debug_pod_rejects_empty_fields() {
+        let source = sample_pod();
+        assert!(namespace_debug_pod(&source, "", "pod", "busybox", "debug").is_err());
+        assert!(namespace_debug_pod(&source, "default", "", "busybox", "debug").is_err());
+        assert!(namespace_debug_pod(&source, "default", "pod", " ", "debug").is_err());
+        assert!(namespace_debug_pod(&source, "default", "pod", "busybox", "Bad").is_err());
     }
 
     #[test]
