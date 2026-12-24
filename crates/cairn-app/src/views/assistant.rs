@@ -56,6 +56,9 @@ pub struct AssistantView {
     scroll: ScrollHandle,
     text_selection: TextSelectionHandle,
     poll: Option<gpui_kit::Task<()>>,
+    /// Last AI state revision observed by the stream follower, so it only
+    /// scrolls when new reasoning or answer text actually arrives.
+    last_revision: u64,
     pending: Option<String>,
     local_notice: Option<String>,
     /// Cluster identity attached to the most recent prompt. A proposal that
@@ -198,6 +201,7 @@ impl AssistantView {
             scroll: ScrollHandle::new(),
             text_selection: TextSelectionHandle::new("", cx),
             poll: None,
+            last_revision: 0,
             pending: std::env::var("CAIRN_AI_PROMPT").ok(),
             local_notice: None,
             action_cluster: None,
@@ -762,6 +766,14 @@ impl AssistantView {
                     if let Some(handle) = this.handle() {
                         let phase = handle.state().phase;
                         busy = phase.is_working();
+                        let revision = handle.revision();
+                        if revision != this.last_revision {
+                            this.last_revision = revision;
+                            // Follow the paced reasoning and answer chunks as
+                            // they arrive, without fighting manual scrolling
+                            // between updates.
+                            this.last_scroll_to_bottom();
+                        }
                     }
                     cx.notify();
                     if !busy {
@@ -1047,8 +1059,13 @@ impl AssistantView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .when(!message.reasoning.is_empty(), |el| {
-                                el.child(reasoning_block(&message.reasoning, p, text_order))
+                            .when(!message.reasoning.is_empty() || streaming, |el| {
+                                el.child(reasoning_block(
+                                    &message.reasoning,
+                                    p,
+                                    text_order,
+                                    streaming,
+                                ))
                             })
                             .child(markdown::render(
                                 &message.text,
@@ -2042,15 +2059,16 @@ fn remove_mention_token(text: &str) -> String {
     }
 }
 
-/// A small, dependency-free Markdown surface: paragraphs and fenced code.
-/// The model's working notes, kept visually separate from the answer. It is
-/// shown while streaming and after the turn: an operator deciding whether to
-/// trust a proposal needs to see what the assistant looked at.
+/// The model's working notes, kept visually separate from the answer. The
+/// bridge replays the settled stream's recorded cadence, so this block refreshes
+/// progressively rather than appearing all at once after the turn finishes.
 fn reasoning_block(
     text: &str,
     p: cairn_ui::theme::Palette,
-    text_order: &mut u64,
+    _text_order: &mut u64,
+    streaming: bool,
 ) -> AnyElement {
+    let body = text.trim();
     div()
         .w_full()
         .min_w_0()
@@ -2063,7 +2081,11 @@ fn reasoning_block(
                 .text_size(px(9.0))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(p.purple)
-                .child("REASONING"),
+                .child(if streaming && body.is_empty() {
+                    "THINKING…"
+                } else {
+                    "REASONING"
+                }),
         )
         .child(
             div()
@@ -2075,7 +2097,11 @@ fn reasoning_block(
                 .text_color(p.text_muted)
                 .child(selectable_text(
                     "ai-reasoning",
-                    text.trim().to_string(),
+                    if body.is_empty() {
+                        "Collecting the model's working notes…".to_string()
+                    } else {
+                        format!("{body}{}", if streaming { "▌" } else { "" })
+                    },
                     10.5,
                     p.text_muted,
                     false,

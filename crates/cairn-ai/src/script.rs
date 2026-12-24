@@ -43,10 +43,14 @@ def close_harness():
 
 def sdk_version():
     try:
-        import deepseek_harness
-        return getattr(deepseek_harness, "__version__", "deepseek-harness-sdk")
+        from importlib.metadata import version
+        return version("deepseek-harness-sdk")
     except Exception:
-        return "deepseek-harness-sdk"
+        try:
+            import deepseek_harness
+            return getattr(deepseek_harness, "__version__", "deepseek-harness-sdk")
+        except Exception:
+            return "deepseek-harness-sdk"
 
 
 def ensure_harness():
@@ -171,6 +175,22 @@ def failure_detail(events):
     return None
 
 
+# DSH's SDK wire only emits a settled `assistant/message` (or `assistant/attempt`)
+# with a timed `stream` after the model step completes. Replaying that recorded
+# cadence gives the operator progressive, live-updating reasoning instead of a
+# single dump at the end of the turn. The caps keep a slow or huge stream from
+# holding the bridge hostage.
+MAX_STREAM_REPLAY_MS = 6000.0
+MAX_CHUNK_PAUSE_MS = 250.0
+
+
+def pause_chunk(delay_ms, budget):
+    ms = min(max(float(delay_ms or 0), 0.0), MAX_CHUNK_PAUSE_MS, budget[0])
+    if ms > 0:
+        time.sleep(ms / 1000.0)
+        budget[0] -= ms
+
+
 def collect_reasoning(value, out, depth=0):
     """Pull reasoning text from a final assistant message when the provider did
     not expose streamed reasoning chunks. Bounded, so a huge tool result cannot
@@ -277,10 +297,20 @@ def run_prompt(message):
     pid = message.get("id")
     text = message.get("text") or ""
     saw_reasoning = [False]
+    replay_budget = [MAX_STREAM_REPLAY_MS]
     emit(event="started", id=pid)
+
+    def emit_stream(stream):
+        """Expand a settled `assistant/message` stream in its recorded cadence."""
+        if not isinstance(stream, list):
+            return
+        for entry in stream:
+            emit_record(entry)
+
     def emit_record(record):
-        """Accept both raw StreamChunks and the packed records in
-        `assistant/attempt` (`text-chunks` / `reasoning-chunks`)."""
+        """Accept raw StreamChunks and the timed compact records in
+        `assistant/message` / `assistant/attempt` (`text-chunks` /
+        `reasoning-chunks` with `dt` gaps in milliseconds)."""
         if not isinstance(record, dict):
             return
         rtype = str(record.get("type") or "")
@@ -291,8 +321,11 @@ def run_prompt(message):
             texts = record.get("texts")
             if not isinstance(texts, list):
                 texts = [record.get("text") or ""]
+            dt = record.get("dt") if isinstance(record.get("dt"), list) else []
             reasoning = "reasoning" in rtype or "thinking" in rtype
-            for piece in texts:
+            for index, piece in enumerate(texts):
+                if index > 0 and index - 1 < len(dt):
+                    pause_chunk(dt[index - 1], replay_budget)
                 if isinstance(piece, str) and piece:
                     if reasoning:
                         saw_reasoning[0] = True
@@ -333,6 +366,7 @@ def run_prompt(message):
         emit_record(
             {
                 "type": "reasoning-chunks",
+                "dt": [120],
                 "texts": [
                     "Reading the cluster context. Checking the target namespace and whether ",
                     "the write is reversible before proposing anything.\n",
@@ -369,6 +403,11 @@ def run_prompt(message):
 
     def on_stream(notification):
         payload = getattr(notification, "payload", None) or {}
+        method = getattr(notification, "method", "") or ""
+        if method == "agent/assistant-stream":
+            # Live process-local frames when a runtime profile exposes them.
+            emit_record(payload.get("chunk") or payload.get("event") or payload)
+            return
         if payload.get("sessionId") != session_id:
             return
         event = payload.get("event") or {}
@@ -376,21 +415,22 @@ def run_prompt(message):
             return
         etype = event.get("type")
         data = event.get("data") or {}
-        # The runtime wraps a step's stream under `assistant/attempt`; each
-        # entry is either a chunk envelope or the chunk itself. Older builds
-        # publish a single `assistant/chunk`. Accept both: a streaming panel
-        # that silently drops every event is indistinguishable from a hang.
-        if etype == "assistant/attempt":
-            for entry in data.get("stream") or []:
-                emit_record(entry)
+        # DSH commits a step's timed stream inside `assistant/message` on
+        # success and `assistant/attempt` on failure/abort. Older builds emit
+        # `assistant/chunk` per delta. Replay the recorded `dt` cadence so the
+        # panel refreshes reasoning and answer text progressively instead of
+        # dumping the whole block when the turn settles.
+        if etype in ("assistant/message", "assistant/attempt"):
+            emit_stream(data.get("stream") if isinstance(data, dict) else None)
         elif etype == "assistant/chunk":
             emit_record(data.get("chunk") if isinstance(data, dict) else None)
 
     try:
         result = run_turn(ensure_harness(), text, on_stream)
         if not saw_reasoning[0]:
-            # Some providers commit reasoning only in `assistant/message`; show
-            # it after the turn rather than pretending there was none.
+            # Some providers commit reasoning only in `assistant/message`
+            # content blocks with no timed stream; show it after the turn
+            # rather than pretending there was none.
             fallback = []
             for event in getattr(result, "events", None) or []:
                 if isinstance(event, dict) and event.get("type") == "assistant/message":
