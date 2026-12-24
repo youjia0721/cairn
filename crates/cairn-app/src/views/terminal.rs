@@ -518,76 +518,15 @@ impl Render for TerminalView {
         let cursor_visible =
             self.cursor_on && !screen.hide_cursor() && self.scrolled == 0 && self.session.is_some();
 
-        let mut lines: Vec<AnyElement> = Vec::with_capacity(usize::from(rows));
         let mut order = 0u64;
-        for row in 0..rows {
-            let mut runs: Vec<(String, Rgba, Rgba, bool)> = Vec::new();
-            for col in 0..cols {
-                let Some(cell) = screen.cell(row, col) else {
-                    continue;
-                };
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                let mut fg = cell_color(cell.fgcolor(), &p, true);
-                let mut bg = cell_color(cell.bgcolor(), &p, false);
-                if cell.inverse() {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if cursor_visible && cursor == (row, col) {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                let contents = cell.contents();
-                let text = if contents.is_empty() {
-                    " ".to_string()
-                } else {
-                    contents
-                };
-                match runs.last_mut() {
-                    Some(last) if last.1 == fg && last.2 == bg && last.3 == cell.bold() => {
-                        last.0.push_str(&text);
-                    }
-                    _ => runs.push((text, fg, bg, cell.bold())),
-                }
-            }
-            lines.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(px(ROW_HEIGHT))
-                    .w_full()
-                    .flex_shrink_0()
-                    .children(runs.into_iter().map(|(text, fg, bg, bold)| {
-                        order += 1;
-                        let style = TextStyleRefinement {
-                            color: Some(fg.into()),
-                            font_family: Some(FONT_MONO.into()),
-                            font_size: Some(px(FONT_SIZE).into()),
-                            font_weight: if bold {
-                                Some(gpui_kit::FontWeight::SEMIBOLD)
-                            } else {
-                                None
-                            },
-                            ..Default::default()
-                        };
-                        div()
-                            .flex_shrink_0()
-                            .when(bg != p.bg, |el| el.bg(bg))
-                            .child(
-                                SelectableText::with_handle(
-                                    format!("term-run-{order}"),
-                                    self.text_selection.clone(),
-                                    SharedString::from(text),
-                                )
-                                .document_order(order)
-                                .text_style(style)
-                                .selection_color(p.accent.opacity(0.35).into()),
-                            )
-                    }))
-                    .into_any_element(),
-            );
-        }
+        let lines = render_terminal_lines(
+            &self.parser,
+            &p,
+            &self.text_selection,
+            &mut order,
+            cursor_visible,
+            cursor,
+        );
 
         let bounds = self.bounds.clone();
         // The canvas writes its bounds here; a small timer applied them in
@@ -728,8 +667,9 @@ impl Render for TerminalView {
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        // Focus without a re-render: a notify here would
+                        // invalidate hitboxes mid-drag and break selection.
                         this.focus.focus(window, cx);
-                        cx.notify();
                     }))
                     .child(div().flex().flex_col().flex_1().children(lines))
                     .child(
@@ -830,6 +770,90 @@ fn open_node_shell(
         .open_terminal(namespace, pod, Some(debug::NODE_SHELL_CONTAINER), cols, rows)
         .map_err(|error| format!("node shell pod is running but exec failed: {error}"))?;
     Ok((session, Some(cleanup)))
+}
+
+/// Paint the VT screen as selectable runs in reading order. Kept as a free
+/// function so the selection contract can be tested in a headless GPUI window.
+fn render_terminal_lines(
+    parser: &Parser,
+    p: &cairn_ui::theme::Palette,
+    selection: &TextSelectionHandle,
+    order: &mut u64,
+    cursor_visible: bool,
+    cursor: (u16, u16),
+) -> Vec<AnyElement> {
+    let screen = parser.screen();
+    let (rows, cols) = screen.size();
+    let mut lines: Vec<AnyElement> = Vec::with_capacity(usize::from(rows));
+    for row in 0..rows {
+        let mut runs: Vec<(String, Rgba, Rgba, bool)> = Vec::new();
+        for col in 0..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let mut fg = cell_color(cell.fgcolor(), p, true);
+            let mut bg = cell_color(cell.bgcolor(), p, false);
+            if cell.inverse() {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if cursor_visible && cursor == (row, col) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            let contents = cell.contents();
+            let text = if contents.is_empty() {
+                " ".to_string()
+            } else {
+                contents
+            };
+            match runs.last_mut() {
+                Some(last) if last.1 == fg && last.2 == bg && last.3 == cell.bold() => {
+                    last.0.push_str(&text);
+                }
+                _ => runs.push((text, fg, bg, cell.bold())),
+            }
+        }
+        lines.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(ROW_HEIGHT))
+                .w_full()
+                .flex_shrink_0()
+                .children(runs.into_iter().map(|(text, fg, bg, bold)| {
+                    *order += 1;
+                    let style = TextStyleRefinement {
+                        color: Some(fg.into()),
+                        font_family: Some(FONT_MONO.into()),
+                        font_size: Some(px(FONT_SIZE).into()),
+                        font_weight: if bold {
+                            Some(gpui_kit::FontWeight::SEMIBOLD)
+                        } else {
+                            None
+                        },
+                        ..Default::default()
+                    };
+                    div()
+                        .flex_shrink_0()
+                        .when(bg != p.bg, |el| el.bg(bg))
+                        .child(
+                            SelectableText::with_handle(
+                                format!("term-run-{order}"),
+                                selection.clone(),
+                                SharedString::from(text),
+                            )
+                            .document_order(*order)
+                            .text_style(style)
+                            .selection_color(p.accent.opacity(0.35).into()),
+                        )
+                }))
+                .into_any_element(),
+        );
+    }
+    lines
 }
 
 /// Drop the terminal's trailing cell padding without collapsing blank lines.
