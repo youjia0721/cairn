@@ -185,9 +185,12 @@ Key 不在这个文件里。
 - **Node shell**：Node 详情里的 `Shell` 会创建一个只存活于该节点的临时特权 Pod
   （host PID/网络/IPC、宿主根目录挂到 `/host`、容忍所有 taint），等待运行后进入，并在会话
   结束或关闭面板时删除它。
-- **Debug 容器**：Pod 详情里的 `Debug…` 通过 `pods/<pod>/ephemeralcontainers` 追加一个
-  临时调试容器（名称、来自设置页的镜像、目标容器），等它启动后打开终端。抽屉会列出
-  Ephemeral containers 并提供 `Exec`；该写入需要二次确认，因为 Pod 被替换前无法移除。
+- **Debug 调试会话**：Pod 详情里的 `Debug…` 可选择 `Pod · ephemeral container`（通过
+  `pods/<pod>/ephemeralcontainers` 追加临时容器，可选共享某个容器的 PID 命名空间）或
+  `Namespace · disposable pod`（在同一节点、同一 namespace 下创建独立的一次性调试 Pod，
+  不改动原 Pod）。两者等待运行后打开终端。抽屉提供 `Exit debug` / `Clean up debug pod`
+  清理按钮并关闭对应终端面板；由于 Kubernetes 无法单独移除临时容器，删除含临时容器的 Pod
+  需要二次确认。抽屉会列出 Ephemeral containers 并提供 `Exec`。
 ![终端：真正的 pty、ANSI 颜色与已协商的窗口尺寸](docs/screens/terminal.png)
 
 - **端口转发**：每条转发都是一个组件 fiber，卸载时结束自己的子进程——
@@ -316,7 +319,7 @@ Cairn 宁愿说「未实现」，也不伪造结果：
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-工作区共 273 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
+工作区共 277 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
 reconciliation 不动点、hot swap 回滚）、Kubernetes 客户端对本地 HTTP 服务器的行为
 （list 解析、CRD discovery、指标折算、凭据与 401 路径）、组件边界（key 命名、schema 校验、
 能力拒绝、原生与 WASM 加载器、信任策略）、AI sidecar 协议，以及 UI 的纯函数。

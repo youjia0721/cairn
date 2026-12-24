@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use cairn_core::Context as CoreContext;
+use cairn_kube::debug::DebugScope;
 use cairn_kube::metrics::{parse_cpu_millis, parse_memory_mib};
 use cairn_kube::cluster::MetricHistoryPoint;
 use cairn_kube::object::{
@@ -272,6 +273,10 @@ pub struct DetailView {
     debug_prompt: Option<DebugPrompt>,
     debug_error: Option<String>,
     debug_busy: bool,
+    /// First click arms the debug-container cleanup; second click deletes.
+    debug_cleanup_armed: bool,
+    debug_cleanup_error: Option<String>,
+    debug_cleanup_busy: bool,
 }
 
 struct ForwardPrompt {
@@ -282,14 +287,17 @@ struct ForwardPrompt {
     open_after: bool,
 }
 
-/// Inline prompt for adding an ephemeral debug container to a pod.
+/// Inline prompt for starting a debug session from a pod drawer.
 struct DebugPrompt {
     namespace: String,
     pod: String,
-    /// Existing containers the debug container may share namespaces with.
+    /// Existing containers whose PID namespace the ephemeral container may join.
     containers: Vec<String>,
     name: Entity<TextBox>,
     image: Entity<TextBox>,
+    /// Pod = ephemeral container inside the selected pod; Namespace = separate
+    /// disposable debug pod in the namespace, pinned to the same node.
+    scope: DebugScope,
     target: Option<String>,
     /// First click arms the irreversible write; second click sends it.
     armed: bool,
@@ -364,6 +372,9 @@ impl DetailView {
             debug_prompt: None,
             debug_error: None,
             debug_busy: false,
+            debug_cleanup_armed: false,
+            debug_cleanup_error: None,
+            debug_cleanup_busy: false,
         }
     }
 
@@ -472,11 +483,13 @@ impl DetailView {
             containers,
             name: name_input,
             image: image_input,
+            scope: DebugScope::Pod,
             target,
             armed: false,
         });
         self.debug_error = None;
         self.debug_busy = false;
+        self.debug_cleanup_armed = false;
         cx.notify();
     }
 
@@ -499,10 +512,19 @@ impl DetailView {
         let name = prompt.name.read(cx).text().trim().to_string();
         let image = prompt.image.read(cx).text().trim().to_string();
         let target = prompt.target.clone();
+        let scope = prompt.scope;
         let namespace = prompt.namespace.clone();
         let pod = prompt.pod.clone();
         let armed = prompt.armed;
-        let container = match cairn_kube::debug::ephemeral_container(&name, &image, target.as_deref()) {
+        let container = match cairn_kube::debug::ephemeral_container(
+            &name,
+            &image,
+            if scope == DebugScope::Pod {
+                target.as_deref()
+            } else {
+                None
+            },
+        ) {
             Ok(container) => container,
             Err(error) => {
                 self.debug_error = Some(error);
@@ -510,7 +532,7 @@ impl DetailView {
                 return;
             }
         };
-        // First click arms; the write is irreversible until the pod is replaced.
+        // First click arms; both scopes write to the cluster.
         if !armed {
             if let Some(prompt) = self.debug_prompt.as_mut() {
                 prompt.armed = true;
@@ -526,7 +548,7 @@ impl DetailView {
         };
         let Some(client) = cluster.client() else {
             self.debug_error =
-                Some("Debug containers need a live cluster; the simulator cannot add them.".into());
+                Some("Debug sessions need a live cluster; the simulator cannot create them.".into());
             cx.notify();
             return;
         };
@@ -547,53 +569,123 @@ impl DetailView {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let updated = match client.add_ephemeral_container(
-                        &task_namespace,
-                        &task_pod,
-                        &container,
-                    ) {
-                        Ok(updated) => updated,
-                        Err(error) => return Err((None, error.to_string())),
-                    };
-                    let mut last = updated;
-                    for _ in 0..30 {
-                        match cairn_kube::debug::ephemeral_state(&last, &task_name) {
-                            cairn_kube::debug::EphemeralState::Running => return Ok(last),
-                            cairn_kube::debug::EphemeralState::Terminated(reason) => {
-                                return Err((
-                                    Some(last),
-                                    format!("debug container exited: {reason}"),
-                                ))
+                    match scope {
+                        DebugScope::Pod => {
+                            let updated = match client.add_ephemeral_container(
+                                &task_namespace,
+                                &task_pod,
+                                &container,
+                            ) {
+                                Ok(updated) => updated,
+                                Err(error) => return Err((None, error.to_string())),
+                            };
+                            let mut last = updated;
+                            for _ in 0..30 {
+                                match cairn_kube::debug::ephemeral_state(&last, &task_name) {
+                                    cairn_kube::debug::EphemeralState::Running => return Ok(last),
+                                    cairn_kube::debug::EphemeralState::Terminated(reason) => {
+                                        return Err((
+                                            Some(last),
+                                            format!("debug container exited: {reason}"),
+                                        ))
+                                    }
+                                    cairn_kube::debug::EphemeralState::Pending
+                                    | cairn_kube::debug::EphemeralState::Missing => {}
+                                }
+                                std::thread::sleep(Duration::from_millis(500));
+                                match client.pod(&task_namespace, &task_pod) {
+                                    Ok(value) => last = value,
+                                    Err(error) => {
+                                        return Err((
+                                            Some(last),
+                                            format!(
+                                                "lost the pod while waiting for the debug container: {error}"
+                                            ),
+                                        ))
+                                    }
+                                }
                             }
-                            cairn_kube::debug::EphemeralState::Pending
-                            | cairn_kube::debug::EphemeralState::Missing => {}
+                            Err((
+                                Some(last),
+                                format!(
+                                    "debug container `{task_name}` did not start within 15 s; check the pod's Events, then open Terminal on that container once it is running"
+                                ),
+                            ))
                         }
-                        std::thread::sleep(Duration::from_millis(500));
-                        match client.pod(&task_namespace, &task_pod) {
-                            Ok(value) => last = value,
-                            Err(error) => {
-                                return Err((
-                                    Some(last),
-                                    format!(
-                                        "lost the pod while waiting for the debug container: {error}"
-                                    ),
-                                ))
+                        DebugScope::Namespace => {
+                            // A disposable debug pod lives in the namespace and
+                            // can be deleted cleanly without touching the source pod.
+                            let source = match client.pod(&task_namespace, &task_pod) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    return Err((None, format!("cannot read the source pod: {error}")))
+                                }
+                            };
+                            let debug_pod = cairn_kube::debug::namespace_debug_name(&task_pod);
+                            let body = match cairn_kube::debug::namespace_debug_pod(
+                                &source,
+                                &task_namespace,
+                                &debug_pod,
+                                &image,
+                                &task_name,
+                            ) {
+                                Ok(body) => body,
+                                Err(error) => return Err((None, error)),
+                            };
+                            if let Err(error) = client.create_pod(&task_namespace, &body) {
+                                return Err((None, format!("cannot create the debug pod: {error}")));
                             }
+                            let mut problem = "still pending".to_string();
+                            for _ in 0..90 {
+                                match client.pod(&task_namespace, &debug_pod) {
+                                    Ok(current) => {
+                                        match cairn_kube::debug::node_shell_ready(&current) {
+                                            Ok(true) => return Ok(current),
+                                            Ok(false) => {
+                                                problem = cairn_kube::debug::pod_problem(&current)
+                                            }
+                                            Err(error) => {
+                                                let _ = client
+                                                    .delete_pod(&task_namespace, &debug_pod);
+                                                return Err((None, error));
+                                            }
+                                        }
+                                    }
+                                    Err(error) => problem = error.to_string(),
+                                }
+                                std::thread::sleep(Duration::from_millis(500));
+                            }
+                            let _ = client.delete_pod(&task_namespace, &debug_pod);
+                            Err((
+                                None,
+                                format!(
+                                    "debug pod `{debug_pod}` did not start within 45 s ({problem})"
+                                ),
+                            ))
                         }
                     }
-                    Err((
-                        Some(last),
-                        format!(
-                            "debug container `{task_name}` did not start within 15 s; check the pod's Events, then open Terminal on that container once it is running"
-                        ),
-                    ))
                 })
                 .await;
             match outcome {
                 Ok(updated) => {
-                    if let Some(parsed) = Resource::parse("Pod", updated) {
-                        store.upsert(parsed);
-                    }
+                    let (target_pod, toast) = match scope {
+                        DebugScope::Pod => {
+                            if let Some(parsed) = Resource::parse("Pod", updated) {
+                                store.upsert(parsed);
+                            }
+                            (pod, format!("debug container `{name}` is running"))
+                        }
+                        DebugScope::Namespace => {
+                            let debug_pod = jstr(&updated, "metadata/name")
+                                .unwrap_or("debug")
+                                .to_string();
+                            if let Some(parsed) = Resource::parse("Pod", updated) {
+                                store.upsert(parsed);
+                            }
+                            let label = format!("namespace debug pod `{debug_pod}` is running");
+                            (debug_pod, label)
+                        }
+                    };
                     let _ = detail.update(cx, |this, cx| {
                         this.debug_prompt = None;
                         this.debug_busy = false;
@@ -604,12 +696,12 @@ impl DetailView {
                         cairn.open_terminal(
                             TerminalTarget::Pod {
                                 namespace,
-                                pod,
+                                pod: target_pod,
                                 container: Some(name.clone()),
                             },
                             cx,
                         );
-                        cairn.toast(format!("debug container `{name}` is running"), 1, cx);
+                        cairn.toast(toast, 1, cx);
                     });
                 }
                 Err((maybe_pod, message)) => {
@@ -624,6 +716,75 @@ impl DetailView {
                         cx.notify();
                     });
                 }
+            }
+        })
+        .detach();
+    }
+
+    /// Clean up a debug session from the pod drawer. A Cairn namespace debug
+    /// pod is deleted directly; an ephemeral container can only be removed by
+    /// deleting its pod, so the first click arms that destructive step.
+    fn cleanup_debug(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.debug_cleanup_busy {
+            return;
+        }
+        let Some((resource, cluster)) = self.resource(cx) else {
+            return;
+        };
+        if resource.kind != "Pod" {
+            return;
+        }
+        let disposable = cairn_kube::debug::is_disposable_debug_pod(&resource.raw);
+        if !disposable && !self.debug_cleanup_armed {
+            self.debug_cleanup_armed = true;
+            self.debug_cleanup_error = None;
+            cx.notify();
+            return;
+        }
+        let Some(client) = cluster.client() else {
+            self.debug_cleanup_error =
+                Some("Cleanup needs a live cluster; the simulator cannot delete pods.".into());
+            self.debug_cleanup_armed = false;
+            cx.notify();
+            return;
+        };
+        let Some(path) = live_path(&resource) else {
+            self.debug_cleanup_error = Some("this pod is no longer on the cluster".into());
+            self.debug_cleanup_armed = false;
+            cx.notify();
+            return;
+        };
+        let store = cluster.store();
+        let uid = resource.uid.clone();
+        let namespace = resource.namespace.clone().unwrap_or_default();
+        let pod = resource.name.clone();
+        let detail = cx.entity().downgrade();
+        let workbench = self.workbench.clone();
+        self.debug_cleanup_busy = true;
+        self.debug_cleanup_armed = false;
+        self.debug_cleanup_error = None;
+        cx.notify();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.delete(&path) })
+                .await;
+            let _ = detail.update(cx, |this, cx| {
+                this.debug_cleanup_busy = false;
+                match &result {
+                    Ok(()) => {
+                        this.debug_cleanup_error = None;
+                        store.remove(&uid);
+                    }
+                    Err(error) => this.debug_cleanup_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+            if result.is_ok() {
+                let _ = workbench.update(cx, |cairn, cx| {
+                    cairn.close_terminal_targets(&namespace, &pod, cx);
+                    cairn.toast(format!("removed debug session `{pod}`"), 1, cx);
+                });
             }
         })
         .detach();
@@ -1110,6 +1271,37 @@ impl Render for DetailView {
 
         let forward_panel = self.forward_panel(cx);
         let debug_panel = self.debug_panel(cx);
+        let cleanup_hint = if self.debug_prompt.is_none() {
+            if let Some(error) = self.debug_cleanup_error.clone() {
+                Some(
+                    div()
+                        .mx(px(12.0))
+                        .mb(px(8.0))
+                        .text_size(px(10.0))
+                        .text_color(p.danger)
+                        .child(error)
+                        .into_any_element(),
+                )
+            } else if self.debug_cleanup_armed {
+                Some(
+                    div()
+                        .mx(px(12.0))
+                        .mb(px(8.0))
+                        .text_size(px(9.5))
+                        .text_color(p.danger)
+                        .child(format!(
+                            "Exit debug will delete `{}/{}` and its ephemeral containers. Click Confirm remove in the action bar to proceed.",
+                            namespace.clone().unwrap_or_default(),
+                            resource.name
+                        ))
+                        .into_any_element(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let tabs = segmented(
             cx,
             &[("Details", "details"), ("YAML", "yaml"), ("Events", "events")],
@@ -1128,6 +1320,7 @@ impl Render for DetailView {
             .child(header)
             .when_some(forward_panel, |el, panel| el.child(panel))
             .when_some(debug_panel, |el, panel| el.child(panel))
+            .when_some(cleanup_hint, |el, hint| el.child(hint))
             .child(div().px(px(12.0)).py(px(8.0)).child(tabs))
             .child(body)
             .into_any_element()
@@ -1496,6 +1689,18 @@ impl DetailView {
         let is_service = resource.kind == "Service";
         let is_node = resource.kind == "Node";
         let node_name = resource.name.clone();
+        let disposable_debug_pod =
+            is_pod && cairn_kube::debug::is_disposable_debug_pod(&resource.raw);
+        let has_ephemeral_debug = is_pod
+            && resource
+                .raw
+                .pointer("/spec/ephemeralContainers")
+                .and_then(|value| value.as_array())
+                .is_some_and(|containers| !containers.is_empty());
+        let debug_cleanup_visible = disposable_debug_pod || has_ephemeral_debug;
+        let debug_cleanup_armed = self.debug_cleanup_armed;
+        let debug_cleanup_busy = self.debug_cleanup_busy;
+        let cleanup_detail = cx.entity().downgrade();
 
         div()
             .flex()
@@ -1972,6 +2177,31 @@ impl DetailView {
                     },
                 ))
             })
+            .when(debug_cleanup_visible, |el| {
+                el.child(action_button(
+                    "cleanup-debug",
+                    IconName::Trash,
+                    if debug_cleanup_busy {
+                        "Cleaning…"
+                    } else if debug_cleanup_armed && !disposable_debug_pod {
+                        "Confirm remove"
+                    } else if disposable_debug_pod {
+                        "Clean up debug pod"
+                    } else {
+                        "Exit debug"
+                    },
+                    if debug_cleanup_armed && !disposable_debug_pod {
+                        p.danger
+                    } else {
+                        p.purple
+                    },
+                    move |_, _, cx| {
+                        let _ = cleanup_detail.update(cx, |this, cx| {
+                            this.cleanup_debug(cx);
+                        });
+                    },
+                ))
+            })
             .when(is_node, |el| {
                 let node = node_name.clone();
                 let weak = self.workbench.clone();
@@ -2251,12 +2481,19 @@ impl DetailView {
         let namespace = prompt.namespace.clone();
         let pod = prompt.pod.clone();
         let containers = prompt.containers.clone();
+        let scope = prompt.scope;
         let target = prompt.target.clone();
         let armed = prompt.armed;
         let busy = self.debug_busy;
         let name_input = prompt.name.clone();
         let image_input = prompt.image.clone();
         let error = self.debug_error.clone();
+        let cleanup_error = self.debug_cleanup_error.clone();
+        let cleanup_armed = self.debug_cleanup_armed;
+        let scopes = [
+            (DebugScope::Pod, "Pod · ephemeral container"),
+            (DebugScope::Namespace, "Namespace · disposable pod"),
+        ];
         let mut targets: Vec<Option<String>> = vec![None];
         targets.extend(containers.iter().cloned().map(Some));
 
@@ -2282,7 +2519,7 @@ impl DetailView {
                             .text_size(px(11.5))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(p.text)
-                            .child("Debug container"),
+                            .child("Debug session"),
                     )
                     .child(div().flex_1())
                     .child(
@@ -2292,6 +2529,47 @@ impl DetailView {
                             .text_color(p.text_faint)
                             .child(format!("{namespace}/{pod}")),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child("Deploy to"),
+                    )
+                    .children(scopes.into_iter().enumerate().map(|(index, (value, label))| {
+                        let selected = scope == value;
+                        div()
+                            .id(format!("debug-scope-{index}"))
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if selected { p.purple } else { p.border })
+                            .when(selected, |el| el.bg(p.elevated))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(prompt) = this.debug_prompt.as_mut() {
+                                    prompt.scope = value;
+                                    prompt.armed = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(if selected { p.text } else { p.text_muted })
+                                    .child(label),
+                            )
+                    })),
             )
             .child(
                 div()
@@ -2312,52 +2590,77 @@ impl DetailView {
                             .child("Image"),
                     )
                     .child(div().flex_1().child(image_input)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(p.text_muted)
-                            .child("Target"),
-                    )
-                    .children(targets.into_iter().enumerate().map(|(index, option)| {
-                        let selected = target == option;
-                        let label = option
-                            .clone()
-                            .unwrap_or_else(|| "pod namespaces".to_string());
-                        let next = option.clone();
-                        div()
-                            .id(format!("debug-target-{index}"))
-                            .occlude()
-                            .flex()
-                            .items_center()
-                            .h(px(22.0))
-                            .px(px(7.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(if selected { p.purple } else { p.border })
-                            .when(selected, |el| el.bg(p.elevated))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(p.hover))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                if let Some(prompt) = this.debug_prompt.as_mut() {
-                                    prompt.target = next.clone();
-                                    prompt.armed = false;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(if selected { p.text } else { p.text_muted })
-                                    .child(label),
-                            )
-                    })),
             );
+        if scope == DebugScope::Pod {
+            panel = panel
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(p.text_muted)
+                                .child("PID namespace"),
+                        )
+                        .children(targets.into_iter().enumerate().map(|(index, option)| {
+                            let selected = target == option;
+                            let label = option
+                                .clone()
+                                .map(|name| format!("container: {name}"))
+                                .unwrap_or_else(|| "pod only".to_string());
+                            let next = option.clone();
+                            div()
+                                .id(format!("debug-target-{index}"))
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(if selected { p.purple } else { p.border })
+                                .when(selected, |el| el.bg(p.elevated))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(p.hover))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(prompt) = this.debug_prompt.as_mut() {
+                                        prompt.target = next.clone();
+                                        prompt.armed = false;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(if selected { p.text } else { p.text_muted })
+                                        .child(label),
+                                )
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(p.text_muted)
+                        .child("Adds an ephemeral container to this pod; choosing a container shares its PID namespace (--target)."),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(p.warning)
+                        .child("Kubernetes cannot remove an ephemeral container without deleting its pod; use Exit debug to clean up."),
+                );
+        } else {
+            panel = panel.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(p.text_muted)
+                    .child(format!(
+                        "Creates a separate disposable debug pod in namespace `{namespace}`, pinned to the same node. Use Clean up debug pod to remove it; `{pod}` is untouched."
+                    )),
+            );
+        }
         if let Some(error) = error {
             panel = panel.child(
                 div()
@@ -2366,13 +2669,25 @@ impl DetailView {
                     .child(error),
             );
         }
-        panel = panel
-            .child(
+        if let Some(error) = cleanup_error {
+            panel = panel.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(p.danger)
+                    .child(error),
+            );
+        }
+        if cleanup_armed {
+            panel = panel.child(
                 div()
                     .text_size(px(9.5))
-                    .text_color(p.warning)
-                    .child("Adds an ephemeral container to the pod spec. It cannot be removed until the pod is replaced."),
-            )
+                    .text_color(p.danger)
+                    .child(format!(
+                        "Exit debug will delete `{namespace}/{pod}`, including its ephemeral containers. Click Confirm remove in the action bar to proceed."
+                    )),
+            );
+        }
+        panel = panel
             .child(
                 div()
                     .flex()
@@ -2401,12 +2716,12 @@ impl DetailView {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(if armed { p.danger } else { p.text })
-                                    .child(if busy {
-                                        "Adding…"
-                                    } else if armed {
-                                        "Confirm add debug container"
-                                    } else {
-                                        "Add debug container"
+                                    .child(match (scope, armed, busy) {
+                                        (_, _, true) => "Working…",
+                                        (DebugScope::Pod, true, false) => "Confirm add debug container",
+                                        (DebugScope::Pod, false, false) => "Add debug container",
+                                        (DebugScope::Namespace, true, false) => "Confirm create debug pod",
+                                        (DebugScope::Namespace, false, false) => "Create debug pod",
                                     }),
                             ),
                     )

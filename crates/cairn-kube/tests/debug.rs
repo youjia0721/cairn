@@ -220,3 +220,67 @@ fn a_node_shell_pod_is_created_in_the_pod_collection_and_deleted_by_name() {
     assert_eq!(requests[1].0, "DELETE");
     assert_eq!(requests[1].1, "/api/v1/namespaces/default/pods/shell-1");
 }
+
+#[test]
+fn a_namespace_debug_pod_is_created_and_deleted_without_touching_the_source_pod() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let seen = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let server_seen = seen.clone();
+    let server = thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.expect("accept");
+            let request = read_request(&mut stream);
+            let (method, path, _) = request.clone();
+            server_seen.lock().unwrap().push(request);
+            let (status, body) = match (method.as_str(), path.as_str()) {
+                ("POST", "/api/v1/namespaces/payments/pods") => (
+                    "201 Created",
+                    json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "cairn-debug-ledger-0-1", "namespace": "payments"}})
+                        .to_string(),
+                ),
+                ("DELETE", "/api/v1/namespaces/payments/pods/cairn-debug-ledger-0-1") => {
+                    ("200 OK", json!({"status": "Success"}).to_string())
+                }
+                other => panic!("unexpected request {other:?}"),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let client =
+        KubeClient::from_context(&context_for(format!("http://{address}"))).expect("client");
+    let source = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "ledger-0", "namespace": "payments"},
+        "spec": {"nodeName": "worker-2", "containers": [{"name": "ledger", "image": "ledger:1"}]}
+    });
+    let body = cairn_kube::debug::namespace_debug_pod(
+        &source,
+        "payments",
+        "cairn-debug-ledger-0-1",
+        "busybox:1.36",
+        "debug",
+    )
+    .expect("debug pod body");
+    let created = client.create_pod("payments", &body).expect("create pod");
+    assert_eq!(created.pointer("/metadata/name").and_then(|v| v.as_str()), Some("cairn-debug-ledger-0-1"));
+    client
+        .delete_pod("payments", "cairn-debug-ledger-0-1")
+        .expect("delete pod");
+    server.join().expect("server");
+
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests[0].0, "POST");
+    assert!(requests[0].1.ends_with("/namespaces/payments/pods"));
+    assert!(requests[0].2.contains("\"nodeName\":\"worker-2\""), "{}", requests[0].2);
+    assert!(requests[0].2.contains("\"cairn.dev/component\":\"namespace-debug\""), "{}", requests[0].2);
+    assert!(!requests[0].2.contains("\"ephemeralContainers\""), "{}", requests[0].2);
+    assert_eq!(requests[1].0, "DELETE");
+    assert_eq!(requests[1].1, "/api/v1/namespaces/payments/pods/cairn-debug-ledger-0-1");
+}

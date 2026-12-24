@@ -230,10 +230,13 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 - **Node shell**: a `Shell` action on Nodes creates a short-lived privileged pod on that node
   (host PID/network/IPC, host root at `/host`, all taints tolerated), waits for it to run, execs
   in, and deletes it when the shell session ends or the pane closes.
-- **Debug containers**: `Debug…` on a Pod appends an ephemeral container through
-  `pods/<pod>/ephemeralcontainers` (name, image from Settings, target container), waits for it to
-  start and opens its terminal. Ephemeral containers appear in the drawer with an `Exec` action;
-  the write asks for a second confirmation because it cannot be removed until the pod is replaced.
+- **Debug sessions**: `Debug…` on a Pod chooses between `Pod · ephemeral container` (appends a
+  container through `pods/<pod>/ephemeralcontainers`, optionally sharing a container's PID
+  namespace) and `Namespace · disposable pod` (creates a separate debug pod in the namespace
+  pinned to the same node). Both wait for `Running` and open a terminal. The drawer's `Exit debug`
+  / `Clean up debug pod` action removes the session and closes its terminal panes; an ephemeral
+  container can only leave by deleting its pod, so that step asks for a second confirmation.
+  Ephemeral containers appear in the drawer with an `Exec` action.
 ![Terminal: a real pty, ANSI colours and a resized grid](docs/screens/terminal.png)
 
 - **Port forwarding**, each forward mounted as a component fiber that kills its child process on
@@ -375,7 +378,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-273 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+277 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and
