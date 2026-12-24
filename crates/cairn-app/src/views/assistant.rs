@@ -22,7 +22,7 @@ use cairn_ai::{
 use cairn_core::Context as CoreContext;
 use cairn_kube::object::jstr;
 use cairn_ui::theme::{FONT_MONO, palette};
-use cairn_ui::widget::{badge, icon, TextBox};
+use cairn_ui::widget::{TextBox, badge, begin_text_selection, icon, selectable_text};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelectionHandle;
 use gpui_kit::{
@@ -999,7 +999,14 @@ impl AssistantView {
                         .py(px(4.0))
                         .text_size(px(10.5))
                         .text_color(p.text_faint)
-                        .child(message.text.clone()),
+                        .child(selectable_text(
+                            "ai-notice",
+                            message.text.clone(),
+                            10.5,
+                            p.text_faint,
+                            false,
+                            gpui_kit::FontWeight::NORMAL,
+                        )),
                 )
                 .into_any_element(),
             Role::User => div()
@@ -1015,7 +1022,7 @@ impl AssistantView {
                         .bg(p.accent_soft)
                         .px(px(10.0))
                         .py(px(8.0))
-                        .child(prose(&message.text, p, false)),
+                        .child(prose(&message.text, p, false, text_order)),
                 )
                 .into_any_element(),
             Role::Assistant => {
@@ -1041,7 +1048,7 @@ impl AssistantView {
                             .flex_1()
                             .min_w_0()
                             .when(!message.reasoning.is_empty(), |el| {
-                                el.child(reasoning_block(&message.reasoning, p))
+                                el.child(reasoning_block(&message.reasoning, p, text_order))
                             })
                             .child(markdown::render(
                                 &message.text,
@@ -1061,6 +1068,7 @@ impl AssistantView {
 
 impl Render for AssistantView {
     fn render(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let _selection = begin_text_selection(self.text_selection.clone());
         if let Some(draft) = self.draft.take() {
             self.input
                 .update(cx, |input, cx| input.set_text(draft.clone(), cx));
@@ -2038,7 +2046,11 @@ fn remove_mention_token(text: &str) -> String {
 /// The model's working notes, kept visually separate from the answer. It is
 /// shown while streaming and after the turn: an operator deciding whether to
 /// trust a proposal needs to see what the assistant looked at.
-fn reasoning_block(text: &str, p: cairn_ui::theme::Palette) -> AnyElement {
+fn reasoning_block(
+    text: &str,
+    p: cairn_ui::theme::Palette,
+    text_order: &mut u64,
+) -> AnyElement {
     div()
         .w_full()
         .min_w_0()
@@ -2061,12 +2073,24 @@ fn reasoning_block(text: &str, p: cairn_ui::theme::Palette) -> AnyElement {
                 .overflow_y_scroll()
                 .text_size(px(10.5))
                 .text_color(p.text_muted)
-                .child(text.trim().to_string()),
+                .child(selectable_text(
+                    "ai-reasoning",
+                    text.trim().to_string(),
+                    10.5,
+                    p.text_muted,
+                    false,
+                    gpui_kit::FontWeight::NORMAL,
+                )),
         )
         .into_any_element()
 }
 
-fn prose(text: &str, p: cairn_ui::theme::Palette, streaming: bool) -> AnyElement {
+fn prose(
+    text: &str,
+    p: cairn_ui::theme::Palette,
+    streaming: bool,
+    _text_order: &mut u64,
+) -> AnyElement {
     let parts: Vec<&str> = text.split("```").collect();
     let mut blocks: Vec<AnyElement> = Vec::new();
     for (index, part) in parts.iter().enumerate() {
@@ -2086,11 +2110,18 @@ fn prose(text: &str, p: cairn_ui::theme::Palette, streaming: bool) -> AnyElement
                         .font_family(FONT_MONO)
                         .text_size(px(11.0))
                         .text_color(p.text)
-                        .child(if line.is_empty() {
-                            " ".to_string()
-                        } else {
-                            line.to_string()
-                        })
+                        .child(selectable_text(
+                            "ai-prose",
+                            if line.is_empty() {
+                                " ".to_string()
+                            } else {
+                                line.to_string()
+                            },
+                            11.0,
+                            p.text,
+                            true,
+                            gpui_kit::FontWeight::NORMAL,
+                        ))
                         .into_any_element(),
                 );
             }
@@ -2231,9 +2262,16 @@ fn action_card(
         .when(!action.reason.is_empty(), |el| {
             el.child(
                 div()
-                    .text_size(px(10.5))
-                    .text_color(p.text_muted)
-                    .child(action.reason.clone()),
+                        .text_size(px(10.5))
+                        .text_color(p.text_muted)
+                        .child(selectable_text(
+                            "ai-action-reason",
+                            action.reason.clone(),
+                            10.5,
+                            p.text_muted,
+                            false,
+                            gpui_kit::FontWeight::NORMAL,
+                        )),
             )
         })
         .when_some(failure.map(str::to_string), |el, error| {
@@ -2241,7 +2279,14 @@ fn action_card(
                 div()
                     .text_size(px(10.0))
                     .text_color(p.danger)
-                    .child(format!("API error: {error}")),
+                    .child(selectable_text(
+                        "ai-action-error",
+                        format!("API error: {error}"),
+                        10.0,
+                        p.danger,
+                        false,
+                        gpui_kit::FontWeight::NORMAL,
+                    )),
             )
         })
         .child(

@@ -24,10 +24,12 @@ use cairn_kube::terminal::{TerminalEvent, TerminalInput, TerminalSession};
 use cairn_ui::theme::{FONT_MONO, palette};
 use cairn_ui::widget::{badge, icon};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{SelectableText, TextSelection, TextSelectionHandle};
 use gpui_kit::{
-    AnyElement, FocusHandle, Font, KeyDownEvent, MouseButton, Render, Rgba, WeakEntity, Window,
-    canvas, div, prelude::*, rgb,
+    AnyElement, App, ClipboardItem, FocusHandle, Font, KeyDownEvent, MouseButton, Render, Rgba,
+    SharedString, TextStyleRefinement, WeakEntity, Window, canvas, div, prelude::*, rgb,
 };
+use cairn_ui::widget::begin_text_selection;
 use vt100::{Color, Parser};
 
 use crate::app::Cairn;
@@ -109,6 +111,8 @@ pub struct TerminalView {
     bounds: Rc<Cell<Option<(f32, f32)>>>,
     scrolled: usize,
     cursor_on: bool,
+    /// Shared document for mouse text selection across the rendered grid.
+    text_selection: TextSelectionHandle,
 }
 
 impl TerminalView {
@@ -185,6 +189,7 @@ impl TerminalView {
             bounds: Rc::new(Cell::new(None)),
             scrolled: 0,
             cursor_on: true,
+            text_selection: TextSelectionHandle::new("", cx),
         };
         view.start_blink(cx);
         view.start_size_watch(cx);
@@ -395,7 +400,7 @@ impl TerminalView {
     fn key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut gpui_kit::Context<Self>,
     ) {
         let keystroke = &event.keystroke;
@@ -413,6 +418,16 @@ impl TerminalView {
             self.parser.set_scrollback(self.scrolled);
             self.scrolled = self.parser.screen().scrollback();
             cx.notify();
+            return;
+        }
+
+        // Copy the mouse selection. Plain Ctrl+C / Cmd+C belongs to the remote
+        // program (SIGINT), so copying uses Ctrl+Shift+C on Windows/Linux and
+        // Cmd+Shift+C on macOS.
+        let copy = modifiers.shift && keystroke.key.eq_ignore_ascii_case("c")
+            && (modifiers.control || modifiers.platform);
+        if copy {
+            self.copy_selection(window, cx);
             return;
         }
 
@@ -444,6 +459,16 @@ impl TerminalView {
         self.send_input(&bytes, cx);
     }
 
+    /// Copy the current mouse selection, trimming the terminal's trailing
+    /// cell padding from each line.
+    fn copy_selection(&self, window: &mut Window, cx: &mut App) {
+        let text = TextSelection::selected_text(window, cx);
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(clean_selection(&text)));
+    }
+
     fn send_input(&mut self, bytes: &[u8], cx: &mut gpui_kit::Context<Self>) {
         if let Some(session) = &self.session {
             session.send(TerminalInput::Stdin(bytes.to_vec()));
@@ -472,6 +497,7 @@ impl Render for TerminalView {
             self.started = true;
             self.start(cx);
         }
+        let _selection = begin_text_selection(self.text_selection.clone());
 
         let p = palette(cx);
         let font = Font {
@@ -493,6 +519,7 @@ impl Render for TerminalView {
             self.cursor_on && !screen.hide_cursor() && self.scrolled == 0 && self.session.is_some();
 
         let mut lines: Vec<AnyElement> = Vec::with_capacity(usize::from(rows));
+        let mut order = 0u64;
         for row in 0..rows {
             let mut runs: Vec<(String, Rgba, Rgba, bool)> = Vec::new();
             for col in 0..cols {
@@ -532,12 +559,31 @@ impl Render for TerminalView {
                     .w_full()
                     .flex_shrink_0()
                     .children(runs.into_iter().map(|(text, fg, bg, bold)| {
+                        order += 1;
+                        let style = TextStyleRefinement {
+                            color: Some(fg.into()),
+                            font_family: Some(FONT_MONO.into()),
+                            font_size: Some(px(FONT_SIZE).into()),
+                            font_weight: if bold {
+                                Some(gpui_kit::FontWeight::SEMIBOLD)
+                            } else {
+                                None
+                            },
+                            ..Default::default()
+                        };
                         div()
                             .flex_shrink_0()
-                            .text_color(fg)
                             .when(bg != p.bg, |el| el.bg(bg))
-                            .when(bold, |el| el.font_weight(gpui_kit::FontWeight::SEMIBOLD))
-                            .child(gpui_kit::SharedString::from(text))
+                            .child(
+                                SelectableText::with_handle(
+                                    format!("term-run-{order}"),
+                                    self.text_selection.clone(),
+                                    SharedString::from(text),
+                                )
+                                .document_order(order)
+                                .text_style(style)
+                                .selection_color(p.accent.opacity(0.35).into()),
+                            )
                     }))
                     .into_any_element(),
             );
@@ -558,9 +604,9 @@ impl Render for TerminalView {
             }
             (State::Connecting, None) => "opening the shell…".to_string(),
             _ if self.node.is_some() => {
-                "Ctrl+Shift+V paste · closing the tab deletes the node-shell pod".to_string()
+                "Drag to select · Ctrl+Shift+C copy · Ctrl+Shift+V paste · closing the tab deletes the node-shell pod".to_string()
             }
-            _ => "Ctrl+Shift+V paste · Shift+PgUp/PgDn scrollback".to_string(),
+            _ => "Drag to select · Ctrl+Shift+C copy · Ctrl+Shift+V paste · Shift+PgUp/PgDn scrollback".to_string(),
         };
 
         div()
@@ -786,6 +832,14 @@ fn open_node_shell(
     Ok((session, Some(cleanup)))
 }
 
+/// Drop the terminal's trailing cell padding without collapsing blank lines.
+fn clean_selection(text: &str) -> String {
+    text.lines()
+        .map(|line| line.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The subset of ANSI that a terminal user actually produces. Returning `None`
 /// means "this keystroke is not input", so modifier-only keys and shortcuts the
 /// pane does not implement do not spam the shell.
@@ -962,7 +1016,12 @@ fn ansi_index(index: u8, p: &cairn_ui::theme::Palette) -> Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_key, encode_paste};
+    use super::{clean_selection, encode_key, encode_paste};
+
+    #[test]
+    fn copied_selection_drops_cell_padding_but_keeps_blank_lines() {
+        assert_eq!(clean_selection("ls -la      \n\n  README.md   \n"), "ls -la\n\n  README.md");
+    }
 
     #[test]
     fn keys_become_the_terminal_sequences_programs_expect() {
