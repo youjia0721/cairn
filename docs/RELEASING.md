@@ -165,6 +165,15 @@ the investigation loop: per-container terminals and switching, ephemeral debug
 containers, privileged node shells, and a native SPDY/3.1 fallback when
 WebSocket exec is refused. It is for verification, not a stable release.
 
+`v0.1.7-beta.4` is the fourth published prerelease on the 0.1.7 line
+(2026-12-25): Windows x64 setup, portable zip and `SHA256SUMS.txt`, plus the
+macOS arm64 DMG and `SHA256SUMS-macos.txt` from the macOS workflow. It makes
+the Pod debug scope choice effective (ephemeral container vs disposable
+namespace debug pod) with debug-session cleanup, adds mouse text selection and
+copy for terminals and the AI transcript, replays reasoning with its recorded
+cadence while the assistant thinks, and bundles `deepseek-harness-sdk`
+`0.3.0rc2`. It is for verification, not a stable release.
+
 ## Checklist
 
 - [ ] version bumped, tests pass
