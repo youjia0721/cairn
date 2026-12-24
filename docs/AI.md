@@ -48,7 +48,7 @@ Cairn.exe
 runtime/
   python/
     python.exe              CPython 3.12.10 (official embeddable build)
-    Lib/site-packages/      deepseek-harness-sdk 0.2.2rc2 + pydantic + DSH runtime
+    Lib/site-packages/      deepseek-harness-sdk 0.3.0rc2 + pydantic + DSH runtime
 extensions/
   cairn.ai.assistant.json
 ```
@@ -65,7 +65,7 @@ extensions/
 - **Ship `dist/` as a whole** (`Cairn.exe` + `runtime/` + `extensions/`). Copying only
   `Cairn.exe` leaves out the AI runtime and the panel declaration.
 - To upgrade the SDK, replace `runtime/python/Lib/site-packages` and restart Cairn; the version
-  is pinned at `0.2.2rc2` so an upstream release cannot quietly change the protocol.
+  is pinned at `0.3.0rc2` so an upstream release cannot quietly change the protocol.
 - Unloading the AI component only stops the DSH process and withdraws bindings; `runtime/` is
   part of the distribution and is not deleted with the component.
 

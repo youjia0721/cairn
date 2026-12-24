@@ -16,7 +16,7 @@
 param(
     [string]$Version = 'nightly',
     [string]$PythonVersion = '3.12.10',
-    [string]$SdkVersion = '0.2.2rc2',
+    [string]$SdkVersion = '0.3.0rc2',
     [string]$NumericVersion = '',
     [string]$Iscc = ''
 )

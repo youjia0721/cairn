@@ -99,7 +99,7 @@ jobs:
           python3 -m pip install --no-cache-dir --disable-pip-version-check \
             --target "$SITE" --upgrade \
             --platform macosx_14_0_arm64 --python-version 3.12 \
-            --only-binary=:all: deepseek-harness-sdk==0.2.2rc2
+            --only-binary=:all: deepseek-harness-sdk==0.3.0rc2
           file build/runtime/python/bin/python3
           test -f "$SITE/deepseek_harness/__init__.py"
 
