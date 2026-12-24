@@ -145,8 +145,12 @@ Optional environment variables (they override the saved configuration):
    be removed one by one. At most four can be attached at a time, and their respective YAML
    (Secret data redacted) replaces the "currently selected object" as the context.
 4. Type a question and press Enter. With nothing selected and no `@` reference, the cluster
-   summary, unhealthy pods and recent Warning events are attached. Model text streams in token
-   by token, and the final action card appears when the reply ends.
+   summary, unhealthy pods and recent Warning events are attached. The `REASONING` block shows
+   `THINKING…` while the turn is in flight and then refreshes progressively with the model's
+   working notes; answer text streams in token by token, and the final action card appears when
+   the reply ends. DSH's SDK wire delivers a settled `assistant/message` carrying a timed
+   `stream` (`reasoning-chunks` / `text-chunks` with `dt` gaps), so the bridge replays that
+   recorded cadence (bounded to 6 s total) rather than dumping the whole block at once.
 5. An action in the reply is rendered as a **Proposed · delete Pod payments/api-7f9c** card:
    - the first click on **Review & apply** moves it into a pending state (the button becomes
      **Confirm write**).
