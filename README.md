@@ -225,8 +225,9 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   protocol — WebSocket first, with a native SPDY/3.1 fallback for older API servers or proxies
   that refuse the upgrade — plus a VT emulator, true-colour output, scrollback and live
   window-size negotiation, so `vim`, `top` and `less` behave. Each container card has an `Exec`
-  action, and a multi-container terminal switches containers from its header; a failed turn or
-  closed shell reports why.
+  action, and a multi-container terminal switches containers from its header; drag to select
+  output and press `Ctrl+Shift+C` (`Cmd+Shift+C` on macOS) to copy without interrupting the shell;
+  a failed turn or closed shell reports why.
 - **Node shell**: a `Shell` action on Nodes creates a short-lived privileged pod on that node
   (host PID/network/IPC, host root at `/host`, all taints tolerated), waits for it to run, execs
   in, and deletes it when the shell session ends or the pane closes.
