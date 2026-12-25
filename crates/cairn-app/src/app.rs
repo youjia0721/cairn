@@ -3669,7 +3669,7 @@ impl Cairn {
             let weak = cx.entity().downgrade();
             let core = self.workspace.ctx.clone();
             self.ai_view = Some(cx.new(|cx| {
-                views::assistant::AssistantView::new(weak, core, cx)
+                views::assistant::AssistantView::new(weak, core, window, cx)
             }));
         }
         let metrics = ai_drawer_metrics(

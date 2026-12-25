@@ -12,34 +12,38 @@
 //! anything by itself.
 use cairn_ui::theme::px;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use cairn_ai::{
-    ActionBinding, ActionProposal, AiHandle, Message, Phase, Protocol, QuestionAnswer, Role,
-    UserQuestion, redact_secret,
+    ActionBinding, ActionProposal, AiHandle, AiState, Message, Phase, Protocol, QuestionAnswer,
+    Role, UserQuestion, redact_secret,
 };
 use cairn_core::Context as CoreContext;
 use cairn_kube::object::jstr;
 use cairn_ui::theme::{FONT_MONO, palette};
-use cairn_ui::widget::{TextBox, badge, begin_text_selection, icon, selectable_text};
+use cairn_ui::widget::{TextBox, badge, icon};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::TextSelectionHandle;
+use gpui_kit::base::{SelectionFormat, TextView, TextViewState, TextViewStyle};
+use gpui_kit::component::input::{InputEvent, Position, Textarea, TextareaState};
 use gpui_kit::{
-    AnyElement, App, Entity, Render, ScrollHandle, WeakEntity, Window, div, prelude::*, };
+    AnyElement, App, Entity, Render, ScrollHandle, StyleRefinement, Subscription, WeakEntity,
+    Window, div, prelude::*, rems,
+};
 
 use crate::app::Cairn;
-use super::markdown;
 
 pub struct AssistantView {
     workbench: WeakEntity<Cairn>,
     core: CoreContext,
-    input: Entity<TextBox>,
+    input: Entity<TextareaState>,
     key_input: Entity<TextBox>,
     base_input: Entity<TextBox>,
     model_input: Entity<TextBox>,
     context_input: Entity<TextBox>,
     max_output_input: Entity<TextBox>,
+    /// Subscriptions to the composer event stream (change, submit).
+    _subscriptions: Vec<Subscription>,
     protocol: Protocol,
     protocol_menu_open: bool,
     settings_open: bool,
@@ -54,11 +58,15 @@ pub struct AssistantView {
     question_selected: Vec<BTreeSet<String>>,
     question_inputs: Vec<Entity<TextBox>>,
     scroll: ScrollHandle,
-    text_selection: TextSelectionHandle,
+    /// One rich-text state per transcript message, keyed by message id. GPUI's
+    /// `TextViewState` caches parse and layout across frames and handles
+    /// selection, copy and link hit-testing for wrapped Markdown.
+    transcript: HashMap<u64, RenderedMessage>,
     poll: Option<gpui_kit::Task<()>>,
     /// Last AI state revision observed by the stream follower, so it only
     /// scrolls when new reasoning or answer text actually arrives.
     last_revision: u64,
+    last_phase: Option<Phase>,
     pending: Option<String>,
     local_notice: Option<String>,
     /// Cluster identity attached to the most recent prompt. A proposal that
@@ -70,6 +78,14 @@ pub struct AssistantView {
     mention_open: bool,
     mention_query: String,
     draft: Option<String>,
+}
+
+/// The retained rich-text entities backing one transcript item.
+struct RenderedMessage {
+    body: Entity<TextViewState>,
+    reasoning: Option<Entity<TextViewState>>,
+    body_text: String,
+    reasoning_text: String,
 }
 
 #[derive(Clone)]
@@ -101,10 +117,18 @@ impl AssistantView {
     pub fn new(
         workbench: WeakEntity<Cairn>,
         core: CoreContext,
+        window: &mut Window,
         cx: &mut gpui_kit::Context<Self>,
     ) -> AssistantView {
+        // The composer is GPUI's mature multi-line editor: line-aware Home and
+        // End, real multi-line paste, selection replacement, IME and undo/redo
+        // all come from the shared input engine rather than a hand-rolled
+        // text buffer.
         let input = cx.new(|cx| {
-            TextBox::new("Ask about the selected object, or the cluster…", cx).multiline()
+            TextareaState::new(window, cx)
+                .placeholder("Ask about the selected object, or the cluster…")
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
         });
         let key_input = cx.new(|cx| {
             TextBox::new("sk-… (stored in Windows Credential Manager)", cx).secure(true)
@@ -114,28 +138,27 @@ impl AssistantView {
         let context_input = cx.new(|cx| TextBox::new("200000", cx));
         let max_output_input = cx.new(|cx| TextBox::new("8192", cx));
 
-        let weak = cx.entity().downgrade();
-        input.update(cx, |text_box, _| {
-            text_box.set_on_change(Box::new(move |text, _, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.mention_query = mention_query(text).unwrap_or_default();
-                    this.mention_open = mention_query(text).is_some();
-                    cx.notify();
-                });
-            }));
-        });
-        let weak_submit = cx.entity().downgrade();
-        input.update(cx, |text_box, _| {
-            text_box.set_on_submit(Box::new(move |_, _, cx| {
-                // `send` clears this very box, and it is still leased while the
-                // key event is being dispatched: updating it from inside its own
-                // callback panics, and a panic here aborts the process.
-                let weak = weak_submit.clone();
-                cx.defer(move |cx| {
-                    let _ = weak.update(cx, |this, cx| this.send(cx));
-                });
-            }));
-        });
+        let subscriptions = vec![cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| match event {
+                // Reading the emitting entity inside its own event would
+                // double-lease it; defer until the edit callback returns.
+                InputEvent::Change => {
+                    let input = this.input.clone();
+                    cx.defer_in(window, move |this, _window, cx| {
+                        let text = input.read(cx).value().to_string();
+                        this.mention_query = mention_query(&text).unwrap_or_default();
+                        this.mention_open = mention_query(&text).is_some();
+                        cx.notify();
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    cx.defer_in(window, |this, window, cx| this.send(window, cx));
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        )];
         for field in [
             &key_input,
             &base_input,
@@ -190,6 +213,7 @@ impl AssistantView {
             model_input,
             context_input,
             max_output_input,
+            _subscriptions: subscriptions,
             protocol,
             protocol_menu_open: false,
             settings_open,
@@ -199,9 +223,10 @@ impl AssistantView {
             question_selected: Vec::new(),
             question_inputs: Vec::new(),
             scroll: ScrollHandle::new(),
-            text_selection: TextSelectionHandle::new("", cx),
+            transcript: HashMap::new(),
             poll: None,
             last_revision: 0,
+            last_phase: None,
             pending: std::env::var("CAIRN_AI_PROMPT").ok(),
             local_notice: None,
             action_cluster: None,
@@ -290,11 +315,11 @@ impl AssistantView {
         cx.notify();
     }
 
-    fn send(&mut self, cx: &mut gpui_kit::Context<Self>) {
-        let prompt = self.input.read(cx).text().trim().to_string();
+    fn send(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) {
+        let prompt = self.input.read(cx).value().trim().to_string();
         if self.mention_open {
             if let Some(option) = self.mention_options(cx).into_iter().next() {
-                self.add_mention(option, cx);
+                self.add_mention(option, window, cx);
                 return;
             }
             self.mention_open = false;
@@ -310,7 +335,7 @@ impl AssistantView {
             cx.notify();
             return;
         };
-        let phase = handle.state().phase;
+        let phase = handle.phase();
         if phase == Phase::NeedsRuntime {
             self.open_settings(cx);
             self.local_notice =
@@ -348,9 +373,11 @@ impl AssistantView {
                 self.local_notice = None;
                 self.armed = None;
                 self.last_scroll_to_bottom();
-                self.input.update(cx, |input, cx| input.clear(cx));
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
                 self.mentions.clear();
                 self.mention_open = false;
+                self.mention_query.clear();
                 self.ensure_poll(cx);
             }
             Err(error) => {
@@ -412,7 +439,12 @@ impl AssistantView {
             .collect()
     }
 
-    fn add_mention(&mut self, option: MentionOption, cx: &mut gpui_kit::Context<Self>) {
+    fn add_mention(
+        &mut self,
+        option: MentionOption,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
         if self.mentions.len() >= 4
             && !self
                 .mentions
@@ -423,9 +455,16 @@ impl AssistantView {
             cx.notify();
             return;
         }
-        let text = self.input.read(cx).text().to_string();
+        let text = self.input.read(cx).value().to_string();
         let rest = remove_mention_token(&text);
-        self.input.update(cx, |input, cx| input.set_text(rest, cx));
+        // `set_value` clears the caret for multi-line editors; keep it at the
+        // end of the remaining prompt, matching the old composer.
+        let row = rest.matches('\n').count() as u32;
+        let column = rest.rsplit('\n').next().unwrap_or("").encode_utf16().count() as u32;
+        self.input.update(cx, |input, cx| {
+            input.set_value(rest, window, cx);
+            input.set_cursor_position(Position::new(row, column), window, cx);
+        });
         if !self
             .mentions
             .iter()
@@ -526,12 +565,12 @@ impl AssistantView {
                         .px(px(10.0))
                         .cursor_pointer()
                         .hover(|s| s.bg(p.hover))
-                        .on_mouse_down(
-                            gpui_kit::MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.add_mention(choice.clone(), cx)
-                            }),
-                        )
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.add_mention(choice.clone(), window, cx)
+                                }),
+                            )
                         .child(icon(IconName::Box, 12.0, p.text_muted))
                         .child(
                             div()
@@ -761,22 +800,28 @@ impl AssistantView {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                let mut busy = false;
+                let mut working = false;
                 let _ = weak.update(cx, |this, cx| {
-                    if let Some(handle) = this.handle() {
-                        let phase = handle.state().phase;
-                        busy = phase.is_working();
-                        let revision = handle.revision();
-                        if revision != this.last_revision {
-                            this.last_revision = revision;
-                            // Follow the paced reasoning and answer chunks as
-                            // they arrive, without fighting manual scrolling
-                            // between updates.
+                    let Some(handle) = this.handle() else {
+                        this.poll = None;
+                        return;
+                    };
+                    let phase = handle.phase();
+                    let revision = handle.revision();
+                    let changed =
+                        revision != this.last_revision || this.last_phase != Some(phase);
+                    working = phase.is_working();
+                    if changed {
+                        this.last_revision = revision;
+                        this.last_phase = Some(phase);
+                        // Follow the stream while it runs. This only runs when
+                        // state actually changed, not on every poll tick.
+                        if phase == Phase::Busy {
                             this.last_scroll_to_bottom();
                         }
+                        cx.notify();
                     }
-                    cx.notify();
-                    if !busy {
+                    if !working {
                         // The final turn can append an action card below the
                         // last streamed line. Without this the card exists but
                         // sits under the fold, which looks like no confirmation
@@ -785,7 +830,7 @@ impl AssistantView {
                         this.poll = None;
                     }
                 });
-                if !busy {
+                if !working {
                     break;
                 }
             }
@@ -990,37 +1035,84 @@ impl AssistantView {
         cx.notify();
     }
 
+    /// Keep one `TextViewState` per message in step with the AI handle. Text
+    /// updates use `set_text`, which takes the append fast path while a reply
+    /// streams and keeps parse, layout and selection cached for everything
+    /// that did not change.
+    fn sync_transcript(&mut self, state: &AiState, cx: &mut gpui_kit::Context<Self>) {
+        let live: HashSet<u64> = state.messages.iter().map(|message| message.id).collect();
+        self.transcript.retain(|id, _| live.contains(id));
+        for message in &state.messages {
+            if let Some(entry) = self.transcript.get_mut(&message.id) {
+                if entry.body_text != message.text {
+                    entry
+                        .body
+                        .update(cx, |view, cx| view.set_text(&message.text, cx));
+                    entry.body_text = message.text.clone();
+                }
+                if message.role == Role::Assistant && entry.reasoning_text != message.reasoning {
+                    if let Some(reasoning) = entry.reasoning.clone() {
+                        reasoning.update(cx, |view, cx| view.set_text(&message.reasoning, cx));
+                    } else if !message.reasoning.is_empty() {
+                        let text = message.reasoning.clone();
+                        entry.reasoning = Some(
+                            cx.new(|cx| TextViewState::markdown(&text, cx).selectable(true)),
+                        );
+                    }
+                    entry.reasoning_text = message.reasoning.clone();
+                }
+                continue;
+            }
+            let body_text = message.text.clone();
+            let body = cx.new(|cx| TextViewState::markdown(&body_text, cx).selectable(true));
+            let reasoning = (message.role == Role::Assistant && !message.reasoning.is_empty())
+                .then(|| {
+                    let text = message.reasoning.clone();
+                    cx.new(|cx| TextViewState::markdown(&text, cx).selectable(true))
+                });
+            self.transcript.insert(
+                message.id,
+                RenderedMessage {
+                    body,
+                    reasoning,
+                    body_text,
+                    reasoning_text: message.reasoning.clone(),
+                },
+            );
+        }
+    }
+
     fn render_message(
         &self,
         message: &Message,
         streaming: bool,
-        window: &gpui_kit::Window,
+        style: &TextViewStyle,
         cx: &mut gpui_kit::Context<Self>,
-        text_order: &mut u64,
     ) -> AnyElement {
         let p = palette(cx);
+        let Some(entry) = self.transcript.get(&message.id) else {
+            return div().into_any_element();
+        };
         match message.role {
-            Role::Notice => div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .max_w(px(620.0))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .text_size(px(10.5))
-                        .text_color(p.text_faint)
-                        .child(selectable_text(
-                            "ai-notice",
-                            message.text.clone(),
-                            10.5,
-                            p.text_faint,
-                            false,
-                            gpui_kit::FontWeight::NORMAL,
-                        )),
-                )
-                .into_any_element(),
+            Role::Notice => {
+                let notice_style = style
+                    .clone()
+                    .with_foreground(p.text_faint.into())
+                    .with_muted_foreground(p.text_faint.into());
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .max_w(px(620.0))
+                            .min_w_0()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .child(text_view(&entry.body, &notice_style, 10.5)),
+                    )
+                    .into_any_element()
+            }
             Role::User => div()
                 .w_full()
                 .flex()
@@ -1034,7 +1126,7 @@ impl AssistantView {
                         .bg(p.accent_soft)
                         .px(px(10.0))
                         .py(px(8.0))
-                        .child(prose(&message.text, p, false, text_order)),
+                        .child(text_view(&entry.body, style, 12.0)),
                 )
                 .into_any_element(),
             Role::Assistant => {
@@ -1061,20 +1153,14 @@ impl AssistantView {
                             .min_w_0()
                             .when(!message.reasoning.is_empty() || streaming, |el| {
                                 el.child(reasoning_block(
-                                    &message.reasoning,
+                                    message.id,
+                                    &entry.reasoning,
                                     p,
-                                    text_order,
+                                    style,
                                     streaming,
                                 ))
                             })
-                            .child(markdown::render(
-                                &message.text,
-                                p,
-                                window,
-                                streaming,
-                                &self.text_selection,
-                                text_order,
-                            ))
+                            .child(text_view(&entry.body, style, 12.0))
                             .children(action),
                     )
                     .into_any_element()
@@ -1085,10 +1171,9 @@ impl AssistantView {
 
 impl Render for AssistantView {
     fn render(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
-        let _selection = begin_text_selection(self.text_selection.clone());
         if let Some(draft) = self.draft.take() {
             self.input
-                .update(cx, |input, cx| input.set_text(draft.clone(), cx));
+                .update(cx, |input, cx| input.set_value(draft.clone(), window, cx));
             self.mention_query = mention_query(&draft).unwrap_or_default();
             self.mention_open = mention_query(&draft).is_some();
             cx.notify();
@@ -1096,15 +1181,15 @@ impl Render for AssistantView {
         if let Some(prompt) = self.pending.clone() {
             let ready = self
                 .handle()
-                .map(|handle| handle.state().phase == Phase::Ready)
+                .map(|handle| handle.phase() == Phase::Ready)
                 .unwrap_or(false);
             if ready {
                 self.pending = None;
                 self.input
-                    .update(cx, |input, cx| input.set_text(prompt, cx));
+                    .update(cx, |input, cx| input.set_value(prompt.clone(), window, cx));
                 self.mention_open = false;
                 self.mention_query.clear();
-                self.send(cx);
+                self.send(window, cx);
             } else {
                 self.ensure_poll(cx);
             }
@@ -1146,6 +1231,8 @@ impl Render for AssistantView {
             self.open_settings(cx);
             state = handle.state();
         }
+        self.sync_transcript(&state, cx);
+        let text_style = transcript_style(p);
         // Bind each newly observed proposal to the cluster state that existed
         // when it was requested. The host captures UID and resourceVersion;
         // model JSON cannot supply them (ActionProposal.binding is skipped by
@@ -1669,12 +1756,11 @@ impl Render for AssistantView {
             .rev()
             .find(|message| message.role == Role::Assistant)
             .map(|message| message.id);
-        let mut text_order = 0u64;
         for message in &state.messages {
             let streaming = state.phase == Phase::Busy
                 && message.role == Role::Assistant
                 && Some(message.id) == streaming_id;
-            rows.push(self.render_message(message, streaming, window, cx, &mut text_order));
+            rows.push(self.render_message(message, streaming, &text_style, cx));
         }
         if state.phase.is_busy() {
             rows.push(
@@ -1693,7 +1779,6 @@ impl Render for AssistantView {
                     )
                     .into_any_element(),
             );
-            self.scroll.scroll_to_bottom();
         }
 
         let transcript = div()
@@ -1749,7 +1834,24 @@ impl Render for AssistantView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().flex_1().min_w_0().child(self.input.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(px(30.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(p.elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(
+                                Textarea::new(&self.input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .text_size(px(12.0)),
+                            ),
+                    )
                     .child(
                         div()
                             .id("ai-send")
@@ -1765,13 +1867,13 @@ impl Render for AssistantView {
                             .cursor_pointer()
                             .on_mouse_down(
                                 gpui_kit::MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     if !this
                                         .handle()
-                                        .map(|handle| handle.state().phase.is_working())
+                                        .map(|handle| handle.phase().is_working())
                                         .unwrap_or(false)
                                     {
-                                        this.send(cx);
+                                        this.send(window, cx);
                                     }
                                 }),
                             )
@@ -2059,16 +2161,72 @@ fn remove_mention_token(text: &str) -> String {
     }
 }
 
+/// Rich-text colours matching Cairn's dark palette. GPUI's `TextView` owns
+/// Markdown parsing, block layout and paint-ordered selection; this only maps
+/// the palette onto it.
+fn transcript_style(p: cairn_ui::theme::Palette) -> TextViewStyle {
+    TextViewStyle::default()
+        .with_foreground(p.text.into())
+        .with_muted_foreground(p.text_muted.into())
+        .with_link(p.accent.into())
+        .with_selection(p.accent.opacity(0.35).into())
+        .with_code_background(p.bg.into())
+        .with_border(p.border_soft.into())
+        .with_inline_code(gpui_kit::HighlightStyle {
+            background_color: Some(p.elevated.into()),
+            color: Some(p.orange.into()),
+            ..Default::default()
+        })
+        .with_dark(true)
+        .with_paragraph_gap(rems(0.375))
+        .with_heading(|level| {
+            let size = match level {
+                1 => 16.0,
+                2 => 14.5,
+                3 => 13.5,
+                _ => 12.5,
+            };
+            StyleRefinement::default().text_size(px(size))
+        })
+        .with_table_head(StyleRefinement::default().bg(p.elevated))
+}
+
+/// Render one retained rich-text state as a selectable Markdown view.
+fn text_view(
+    state: &Entity<TextViewState>,
+    style: &TextViewStyle,
+    size: f32,
+) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .child(
+            TextView::new(state)
+                .style(style.clone())
+                .selectable(true)
+                .selection_format(SelectionFormat::Plain)
+                .text_size(px(size))
+                .w_full()
+                .min_w_0(),
+        )
+        .into_any_element()
+}
+
 /// The model's working notes, kept visually separate from the answer. The
 /// bridge replays the settled stream's recorded cadence, so this block refreshes
 /// progressively rather than appearing all at once after the turn finishes.
 fn reasoning_block(
-    text: &str,
+    message_id: u64,
+    state: &Option<Entity<TextViewState>>,
     p: cairn_ui::theme::Palette,
-    _text_order: &mut u64,
+    style: &TextViewStyle,
     streaming: bool,
 ) -> AnyElement {
-    let body = text.trim();
+    let empty = state.is_none();
+    let muted_style = style
+        .clone()
+        .with_foreground(p.text_muted.into())
+        .with_muted_foreground(p.text_muted.into());
     div()
         .w_full()
         .min_w_0()
@@ -2081,7 +2239,7 @@ fn reasoning_block(
                 .text_size(px(9.0))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(p.purple)
-                .child(if streaming && body.is_empty() {
+                .child(if streaming && empty {
                     "THINKING…"
                 } else {
                     "REASONING"
@@ -2089,130 +2247,26 @@ fn reasoning_block(
         )
         .child(
             div()
-                .id("ai-reasoning")
+                .id(("ai-reasoning", message_id))
                 .max_h(px(220.0))
                 .occlude()
                 .overflow_y_scroll()
-                .text_size(px(10.5))
-                .text_color(p.text_muted)
-                .child(selectable_text(
-                    "ai-reasoning",
-                    if body.is_empty() {
-                        "Collecting the model's working notes…".to_string()
-                    } else {
-                        format!("{body}{}", if streaming { "▌" } else { "" })
-                    },
-                    10.5,
-                    p.text_muted,
-                    false,
-                    gpui_kit::FontWeight::NORMAL,
-                )),
-        )
-        .into_any_element()
-}
-
-fn prose(
-    text: &str,
-    p: cairn_ui::theme::Palette,
-    streaming: bool,
-    _text_order: &mut u64,
-) -> AnyElement {
-    let parts: Vec<&str> = text.split("```").collect();
-    let mut blocks: Vec<AnyElement> = Vec::new();
-    for (index, part) in parts.iter().enumerate() {
-        if index % 2 == 1 {
-            let (lang, body) = part.split_once('\n').unwrap_or(("", part));
-            if lang.trim().eq_ignore_ascii_case("cairn-action") {
-                continue;
-            }
-            let mut lines: Vec<AnyElement> = Vec::new();
-            for line in body.trim_end().lines() {
-                lines.push(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.0))
-                        .text_color(p.text)
-                        .child(selectable_text(
-                            "ai-prose",
-                            if line.is_empty() {
-                                " ".to_string()
-                            } else {
-                                line.to_string()
-                            },
-                            11.0,
-                            p.text,
-                            true,
-                            gpui_kit::FontWeight::NORMAL,
-                        ))
-                        .into_any_element(),
-                );
-            }
-            blocks.push(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .overflow_hidden()
-                    .rounded(px(5.0))
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.border_soft)
-                    .p(px(8.0))
-                    .children(lines)
-                    .into_any_element(),
-            );
-        } else {
-            let clean = part.replace("**", "");
-            let mut lines: Vec<AnyElement> = Vec::new();
-            for line in clean.trim_matches('\n').lines() {
-                if line.trim().is_empty() {
-                    lines.push(div().h(px(4.0)).into_any_element());
-                } else {
-                    lines.push(
+                .when_some(state.clone(), |el, state| {
+                    el.child(text_view(&state, &muted_style, 10.5))
+                })
+                .when(empty, |el| {
+                    el.child(
                         div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(px(12.0))
-                            .text_color(p.text)
-                            .child(line.to_string())
-                            .into_any_element(),
-                    );
-                }
-            }
-            if !lines.is_empty() {
-                blocks.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .children(lines)
-                        .into_any_element(),
-                );
-            }
-        }
-    }
-    if streaming {
-        blocks.push(
-            div()
-                .text_size(px(12.0))
-                .text_color(p.accent)
-                .child("▍")
-                .into_any_element(),
-        );
-    }
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .children(blocks)
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .child(if streaming {
+                                "Collecting the model's working notes…"
+                            } else {
+                                ""
+                            }),
+                    )
+                }),
+        )
         .into_any_element()
 }
 
@@ -2288,16 +2342,9 @@ fn action_card(
         .when(!action.reason.is_empty(), |el| {
             el.child(
                 div()
-                        .text_size(px(10.5))
-                        .text_color(p.text_muted)
-                        .child(selectable_text(
-                            "ai-action-reason",
-                            action.reason.clone(),
-                            10.5,
-                            p.text_muted,
-                            false,
-                            gpui_kit::FontWeight::NORMAL,
-                        )),
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(action.reason.clone()),
             )
         })
         .when_some(failure.map(str::to_string), |el, error| {
@@ -2305,14 +2352,7 @@ fn action_card(
                 div()
                     .text_size(px(10.0))
                     .text_color(p.danger)
-                    .child(selectable_text(
-                        "ai-action-error",
-                        format!("API error: {error}"),
-                        10.0,
-                        p.danger,
-                        false,
-                        gpui_kit::FontWeight::NORMAL,
-                    )),
+                    .child(format!("API error: {error}")),
             )
         })
         .child(

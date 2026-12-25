@@ -99,13 +99,17 @@ process.
   Cairn sends a cluster summary, unhealthy pods and Warning events.
 - **Streaming, with the work shown.** Reasoning streams into a separate muted block, the answer
   renders as Markdown (headings, lists, tables, code, inline emphasis), and a failed request
-  shows the HTTP status and message from your gateway instead of an empty bubble.
+  shows the HTTP status and message from your gateway instead of an empty bubble. The transcript
+  uses GPUI's rich-text view, so drag-selecting across reasoning and answer text is precise and
+  `Ctrl+C` copies it; only changed messages are updated while a reply streams.
 - **Questions are part of the conversation.** When the runtime calls `ask_user_question`, the
   dock shows its options and a free-text field; the turn stays parked until you answer.
-- **A composer that wraps and a mention index that accepts spaces.** The prompt field grows with
-  long text (`Shift+Enter` adds a line); `@` search matches the `Kind name` and
-  `namespace/name` forms, so `@Pod ledger` keeps the picker open instead of stopping at the
-  space. Reasoning arrives from both raw and packed `reasoning-chunks` records.
+- **A real multi-line composer and a mention index that accepts spaces.** The prompt field is
+  GPUI's shared text-editing engine: it grows with long text (`Enter` sends, `Shift+Enter` adds a
+  line), `Home`/`End` stay on the current line, multi-line paste keeps its line breaks and
+  indentation, and selection replacement, IME and undo/redo behave normally. `@` search matches
+  the `Kind name` and `namespace/name` forms, so `@Pod ledger` keeps the picker open instead of
+  stopping at the space. Reasoning arrives from both raw and packed `reasoning-chunks` records.
 - **Actions are proposals, not surprises.** The model may only propose `delete`, `restart` or
   `scale`, rendered as cards and as a persistent banner above the composer. The first click arms,
   the second executes. Writes against a live cluster are real API calls, and the interface
@@ -379,7 +383,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-277 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+275 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and

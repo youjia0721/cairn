@@ -8,7 +8,6 @@ pub mod detail;
 pub mod extensions;
 pub mod helm;
 pub mod logs;
-pub mod markdown;
 pub mod overview;
 pub mod portforward;
 pub mod resources;
@@ -155,7 +154,7 @@ pub fn create(
             // A renderer id is a host capability, not a vendor check: any
             // extension that declares `cairn.chat` gets this surface.
             "cairn.chat" => cx
-                .new(|cx| assistant::AssistantView::new(workbench, core, cx))
+                .new(|cx| assistant::AssistantView::new(workbench, core, window, cx))
                 .into(),
             // `cairn.view` is the host's declarative interpreter: one surface
             // for every component that describes its panel as data.
