@@ -224,13 +224,14 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 **Investigate**
 
 - **Logs** through `pods/log` with container selection, Previous, severity colouring, filtering,
-  follow/pause and line counts.
+  follow/pause and line counts. Drag to select log lines and `Ctrl+C` copies the selected text.
 - **Terminal** inside any container of a pod: a real pty over the Kubernetes `v4.channel.k8s.io`
   protocol — WebSocket first, with a native SPDY/3.1 fallback for older API servers or proxies
   that refuse the upgrade — plus a VT emulator, true-colour output, scrollback and live
   window-size negotiation, so `vim`, `top` and `less` behave. Each container card has an `Exec`
-  action, and a multi-container terminal switches containers from its header; drag to select
-  output and press `Ctrl+Shift+C` (`Cmd+Shift+C` on macOS) to copy without interrupting the shell;
+  action, and a multi-container terminal switches containers from its header; every row is its
+  own selection participant, so dragging across rows highlights and copies exactly what the
+  pointer covers with `Ctrl+Shift+C` (`Cmd+Shift+C` on macOS) without interrupting the shell;
   a failed turn or closed shell reports why.
 - **Node shell**: a `Shell` action on Nodes creates a short-lived privileged pod on that node
   (host PID/network/IPC, host root at `/host`, all taints tolerated), waits for it to run, execs
@@ -383,7 +384,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-275 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+278 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and

@@ -4,16 +4,52 @@
 //! stream costs the same as a short one.
 use crate::theme::px;
 
-use gpui_kit::base::{SelectableText, TextSelectionHandle};
+use std::ops::Range;
+use std::sync::Arc;
+
+use gpui_kit::base::SelectableText;
 use gpui_kit::{
-    App, FontWeight, Rgba, SharedString, TextStyleRefinement, UniformListScrollHandle, div,
-    prelude::*, uniform_list,
+    App, FontWeight, HighlightStyle, Rgba, SharedString, TextStyleRefinement,
+    UniformListScrollHandle, div, prelude::*, uniform_list,
 };
 
-use crate::theme::{FONT_MONO, palette};
+use crate::theme::{FONT_MONO, Palette, palette};
 
 const LINE_HEIGHT: f32 = 18.0;
 const GUTTER: f32 = 48.0;
+const LOG_SELECTION_BASE: u64 = 1_000_000;
+const YAML_SELECTION_BASE: u64 = 4_000_000;
+
+/// One rendered line: its plain text plus style ranges in byte offsets.
+struct CodeRow {
+    text: String,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+fn code_row(spans: &[(String, Rgba, bool)], p: Palette) -> CodeRow {
+    let mut text = String::new();
+    let mut highlights = Vec::new();
+    for (piece, color, marked) in spans {
+        let start = text.len();
+        text.push_str(piece);
+        let end = text.len();
+        if start == end {
+            continue;
+        }
+        highlights.push((
+            start..end,
+            HighlightStyle {
+                color: Some((*color).into()),
+                background_color: marked.then(|| p.warning.opacity(0.22).into()),
+                ..Default::default()
+            },
+        ));
+    }
+    if text.is_empty() {
+        text.push(' ');
+    }
+    CodeRow { text, highlights }
+}
 
 /// Render YAML with a light hand: keys, values and comments are distinguished,
 /// nothing more. A Kubernetes IDE reads structure, not decoration.
@@ -21,7 +57,6 @@ pub fn yaml_view(
     cx: &App,
     text: &str,
     scroll: UniformListScrollHandle,
-    selection: Option<TextSelectionHandle>,
 ) -> impl IntoElement {
     let lines: Vec<Vec<(String, Rgba, bool)>> = text
         .lines()
@@ -32,7 +67,7 @@ pub fn yaml_view(
                 .collect()
         })
         .collect();
-    code_body(cx, "yaml", lines, scroll, true, selection)
+    code_body(cx, "yaml", lines, scroll, true, YAML_SELECTION_BASE)
 }
 
 pub fn code_body(
@@ -41,13 +76,12 @@ pub fn code_body(
     lines: Vec<Vec<(String, Rgba, bool)>>,
     scroll: UniformListScrollHandle,
     gutter: bool,
-    selection: Option<TextSelectionHandle>,
+    selection_base: u64,
 ) -> impl IntoElement {
     let p = palette(cx);
-    let count = lines.len();
-    let lines = std::sync::Arc::new(lines);
-    let gutter = gutter;
-    let selection = selection.map(std::sync::Arc::new);
+    let rows: Arc<Vec<CodeRow>> =
+        Arc::new(lines.iter().map(|spans| code_row(spans, p)).collect());
+    let count = rows.len();
     div()
         .flex()
         .flex_col()
@@ -58,7 +92,7 @@ pub fn code_body(
             uniform_list(id, count, move |range, _window, _cx| {
                 let mut items = Vec::with_capacity(range.len());
                 for index in range {
-                    let spans = &lines[index];
+                    let row = &rows[index];
                     items.push(
                         div()
                             .flex()
@@ -88,45 +122,29 @@ pub fn code_body(
                                     .pl(px(6.0))
                                     .text_size(px(12.0))
                                     .font_family(FONT_MONO)
-                                    .children(spans.iter().enumerate().map(
-                                        |(span_index, (text, color, highlight))| {
-                                            let color = if *highlight { p.warning } else { *color };
-                                            let run = if let Some(handle) = &selection {
-                                                let order = (index as u64 + 1) * 1024
-                                                    + span_index as u64;
-                                                Some(
-                                                    SelectableText::with_handle(
-                                                        format!("{id}-{index}-{span_index}"),
-                                                        (**handle).clone(),
-                                                        text.clone(),
-                                                    )
-                                                    .document_order(order)
-                                                    .text_style(TextStyleRefinement {
-                                                        color: Some(color.into()),
-                                                        font_family: Some(FONT_MONO.into()),
-                                                        font_size: Some(px(12.0).into()),
-                                                        font_weight: Some(FontWeight::NORMAL),
-                                                        ..Default::default()
-                                                    })
-                                                    .selection_color(p.accent.opacity(0.35).into())
-                                                    .into_any_element(),
-                                                )
-                                            } else {
-                                                None
-                                            };
-                                            div()
-                                                .flex_shrink_0()
-                                                .when(*highlight, |el| el.bg(p.warning.opacity(0.22)))
-                                                .child(
-                                                    run.unwrap_or_else(|| {
-                                                        div()
-                                                            .text_color(color)
-                                                            .child(SharedString::from(text.clone()))
-                                                            .into_any_element()
-                                                    }),
-                                                )
-                                        },
-                                    )),
+                                    .child(
+                                        div().flex_shrink_0().child(
+                                            // One owned selection per line: each
+                                            // row registers its own participant,
+                                            // so every line is hit-testable and
+                                            // document order keeps copy in reading
+                                            // order across rows.
+                                            SelectableText::new(
+                                                SharedString::from(format!("{id}-{index}")),
+                                                SharedString::from(row.text.clone()),
+                                            )
+                                            .document_order(selection_base + index as u64 + 1)
+                                            .text_style(TextStyleRefinement {
+                                                color: Some(p.text.into()),
+                                                font_family: Some(FONT_MONO.into()),
+                                                font_size: Some(px(12.0).into()),
+                                                font_weight: Some(FontWeight::NORMAL),
+                                                ..Default::default()
+                                            })
+                                            .highlights(row.highlights.clone())
+                                            .selection_color(p.accent.opacity(0.35).into()),
+                                        ),
+                                    ),
                             ),
                     );
                 }
@@ -270,7 +288,7 @@ pub fn log_view(
             spans
         })
         .collect();
-    code_body(cx, id, rows, scroll, false, None)
+    code_body(cx, id, rows, scroll, false, LOG_SELECTION_BASE)
 }
 
 /// Split one span around case-insensitive matches, marking the matched pieces
@@ -366,5 +384,22 @@ mod tests {
         push_highlighted("a line", gpui_kit::rgb(0xffffff), "", &mut spans);
         assert_eq!(spans.len(), 1);
         assert!(!spans[0].2);
+    }
+
+    #[test]
+    fn code_rows_map_multibyte_spans_to_highlight_ranges() {
+        let p = Palette::dark();
+        let spans = vec![
+            ("héllo ".to_string(), p.text_faint, false),
+            ("ERROR".to_string(), p.danger, true),
+        ];
+        let row = code_row(&spans, p);
+        assert_eq!(row.text, "héllo ERROR");
+        assert_eq!(row.highlights.len(), 2);
+        assert_eq!(row.highlights[0].0, 0..7);
+        assert_eq!(&row.text[row.highlights[0].0.clone()], "héllo ");
+        assert_eq!(row.highlights[1].0, 7..12);
+        assert_eq!(&row.text[row.highlights[1].0.clone()], "ERROR");
+        assert!(row.highlights[1].1.background_color.is_some());
     }
 }

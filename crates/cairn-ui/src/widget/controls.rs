@@ -15,6 +15,12 @@ thread_local! {
     static ACTIVE_SELECTION: RefCell<Option<(TextSelectionHandle, u64)>> = const { RefCell::new(None) };
 }
 
+/// Disjoint document-order ranges keep selection in one surface from pulling
+/// in unrelated participants of another surface visible in the same window
+/// (for example the detail drawer while a terminal is open). GPUI's paint-order
+/// participants occupy the low range, so app-numbered runs start high.
+const SELECTION_BASE: u64 = 3_000_000;
+
 /// Installs a window-scoped text selection handle for the duration of a render.
 /// Components rendered under this guard become selectable text runs sharing one
 /// document order, so a drag can cross labels and Ctrl+C copies the selection.
@@ -49,7 +55,7 @@ pub fn selectable_text(
     let text: SharedString = text.into();
     let styled = ACTIVE_SELECTION.with(|cell| {
         let mut active = cell.borrow_mut();
-        let (handle, order) = active.as_mut()?;
+        let (_, order) = active.as_mut()?;
         let index = *order;
         *order += 1;
         let style = TextStyleRefinement {
@@ -59,12 +65,19 @@ pub fn selectable_text(
             font_weight: Some(weight),
             ..Default::default()
         };
+        // Each run owns its selection participant. Sharing one handle across
+        // runs overwrites the same registration every frame, so only the last
+        // run stayed hit-testable; owned participants remain addressable and
+        // are ordered for copy by `document_order`.
         Some(
-            SelectableText::with_handle(format!("{prefix}-{index}"), handle.clone(), text.clone())
-                .document_order(index + 1)
-                .text_style(style)
-                .selection_color(color.opacity(0.35).into())
-                .into_any_element(),
+            SelectableText::new(
+                SharedString::from(format!("{prefix}-{index}")),
+                text.clone(),
+            )
+            .document_order(SELECTION_BASE + index + 1)
+            .text_style(style)
+            .selection_color(color.opacity(0.35).into())
+            .into_any_element(),
         )
     });
     styled.unwrap_or_else(|| div().child(text).into_any_element())
