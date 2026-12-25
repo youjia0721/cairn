@@ -13,7 +13,7 @@ use cairn_ui::theme::{FONT_MONO, palette};
 use cairn_ui::widget::code::{LogLevel, LogLine, log_view};
 use cairn_ui::widget::{badge, dot, icon, icon_button};
 use gpui_kit::{
-    AnyElement, App, Entity, MouseButton, Render, ScrollStrategy, UniformListScrollHandle,
+    AnyElement, App, Entity, FocusHandle, MouseButton, Render, ScrollStrategy, UniformListScrollHandle,
     WeakEntity, Window, div, prelude::*, };
 use gpui_kit::assets::IconName;
 
@@ -45,6 +45,9 @@ pub struct LogsView {
     lines: Vec<LogLine>,
     filter: Entity<cairn_ui::widget::TextBox>,
     scroll: UniformListScrollHandle,
+    /// Focus for the log body, so `Ctrl+C` on a selection reaches the root
+    /// copy action instead of whatever text field was focused before.
+    focus: FocusHandle,
     _poll: Option<gpui_kit::Task<()>>,
 }
 
@@ -95,6 +98,7 @@ impl LogsView {
             lines: Vec::new(),
             filter,
             scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
             _poll: None,
         };
         let weak = cx.entity().downgrade();
@@ -257,7 +261,25 @@ impl Render for LogsView {
         let body = if visible.is_empty() {
             self.empty_body(&p)
         } else {
-            log_view(cx, "logs-body", &visible, self.scroll.clone(), &raw_query)
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .track_focus(&self.focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                    }),
+                )
+                .child(log_view(
+                    cx,
+                    "logs-body",
+                    &visible,
+                    self.scroll.clone(),
+                    &raw_query,
+                ))
                 .into_any_element()
         };
         let mut root = div()

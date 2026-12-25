@@ -24,12 +24,12 @@ use cairn_kube::terminal::{TerminalEvent, TerminalInput, TerminalSession};
 use cairn_ui::theme::{FONT_MONO, palette};
 use cairn_ui::widget::{badge, icon};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{SelectableText, TextSelection, TextSelectionHandle};
+use gpui_kit::base::{SelectableText, TextSelection};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, FocusHandle, Font, KeyDownEvent, MouseButton, Render, Rgba,
-    SharedString, TextStyleRefinement, WeakEntity, Window, canvas, div, prelude::*, rgb,
+    AnyElement, App, ClipboardItem, FocusHandle, Font, HighlightStyle, KeyDownEvent, MouseButton,
+    Render, Rgba, SharedString, TextStyleRefinement, WeakEntity, Window, canvas, div, prelude::*,
+    rgb,
 };
-use cairn_ui::widget::begin_text_selection;
 use vt100::{Color, Parser};
 
 use crate::app::Cairn;
@@ -42,6 +42,9 @@ const FONT_SIZE: f32 = 12.0;
 const ROW_HEIGHT: f32 = 16.0;
 const PADDING_X: f32 = 8.0;
 const PADDING_Y: f32 = 6.0;
+/// Selection document-order range for terminal rows, disjoint from logs, the
+/// detail drawer and GPUI paint-ordered rich-text views.
+const SELECTION_BASE: u64 = 2_000_000;
 const SCROLLBACK: usize = 4_000;
 const MIN_COLS: u16 = 20;
 const MAX_COLS: u16 = 400;
@@ -111,8 +114,6 @@ pub struct TerminalView {
     bounds: Rc<Cell<Option<(f32, f32)>>>,
     scrolled: usize,
     cursor_on: bool,
-    /// Shared document for mouse text selection across the rendered grid.
-    text_selection: TextSelectionHandle,
 }
 
 impl TerminalView {
@@ -189,7 +190,6 @@ impl TerminalView {
             bounds: Rc::new(Cell::new(None)),
             scrolled: 0,
             cursor_on: true,
-            text_selection: TextSelectionHandle::new("", cx),
         };
         view.start_blink(cx);
         view.start_size_watch(cx);
@@ -497,7 +497,6 @@ impl Render for TerminalView {
             self.started = true;
             self.start(cx);
         }
-        let _selection = begin_text_selection(self.text_selection.clone());
 
         let p = palette(cx);
         let font = Font {
@@ -518,12 +517,9 @@ impl Render for TerminalView {
         let cursor_visible =
             self.cursor_on && !screen.hide_cursor() && self.scrolled == 0 && self.session.is_some();
 
-        let mut order = 0u64;
         let lines = render_terminal_lines(
             &self.parser,
             &p,
-            &self.text_selection,
-            &mut order,
             cursor_visible,
             cursor,
         );
@@ -772,13 +768,68 @@ fn open_node_shell(
     Ok((session, Some(cleanup)))
 }
 
-/// Paint the VT screen as selectable runs in reading order. Kept as a free
-/// function so the selection contract can be tested in a headless GPUI window.
+/// Build one terminal row's text and style ranges. A single text run per row
+/// keeps selection hit-testing precise and avoids splitting the line into many
+/// separate participants; style, background and cursor inversion ride on
+/// [`HighlightStyle`] ranges instead.
+fn terminal_row(
+    screen: &vt100::Screen,
+    row: u16,
+    cols: u16,
+    p: &cairn_ui::theme::Palette,
+    cursor_visible: bool,
+    cursor: (u16, u16),
+) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+    let mut text = String::new();
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let mut fg = cell_color(cell.fgcolor(), p, true);
+        let mut bg = cell_color(cell.bgcolor(), p, false);
+        if cell.inverse() {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if cursor_visible && cursor == (row, col) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        let contents = cell.contents();
+        let piece = if contents.is_empty() {
+            " ".to_string()
+        } else {
+            contents
+        };
+        let start = text.len();
+        text.push_str(&piece);
+        let end = text.len();
+        let style = HighlightStyle {
+            color: Some(fg.into()),
+            background_color: (bg != p.bg).then(|| bg.into()),
+            font_weight: cell.bold().then_some(gpui_kit::FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        match highlights.last_mut() {
+            Some((range, previous)) if range.end == start && *previous == style => {
+                range.end = end;
+            }
+            _ => highlights.push((start..end, style)),
+        }
+    }
+    if text.is_empty() {
+        text.push(' ');
+    }
+    (text, highlights)
+}
+
+/// Paint the VT screen as one selectable line per terminal row. Kept as a free
+/// function so the row contract can be tested without a window.
 fn render_terminal_lines(
     parser: &Parser,
     p: &cairn_ui::theme::Palette,
-    selection: &TextSelectionHandle,
-    order: &mut u64,
     cursor_visible: bool,
     cursor: (u16, u16),
 ) -> Vec<AnyElement> {
@@ -786,35 +837,13 @@ fn render_terminal_lines(
     let (rows, cols) = screen.size();
     let mut lines: Vec<AnyElement> = Vec::with_capacity(usize::from(rows));
     for row in 0..rows {
-        let mut runs: Vec<(String, Rgba, Rgba, bool)> = Vec::new();
-        for col in 0..cols {
-            let Some(cell) = screen.cell(row, col) else {
-                continue;
-            };
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            let mut fg = cell_color(cell.fgcolor(), p, true);
-            let mut bg = cell_color(cell.bgcolor(), p, false);
-            if cell.inverse() {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if cursor_visible && cursor == (row, col) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            let contents = cell.contents();
-            let text = if contents.is_empty() {
-                " ".to_string()
-            } else {
-                contents
-            };
-            match runs.last_mut() {
-                Some(last) if last.1 == fg && last.2 == bg && last.3 == cell.bold() => {
-                    last.0.push_str(&text);
-                }
-                _ => runs.push((text, fg, bg, cell.bold())),
-            }
-        }
+        let (text, highlights) = terminal_row(screen, row, cols, p, cursor_visible, cursor);
+        let style = TextStyleRefinement {
+            color: Some(p.text.into()),
+            font_family: Some(FONT_MONO.into()),
+            font_size: Some(px(FONT_SIZE).into()),
+            ..Default::default()
+        };
         lines.push(
             div()
                 .flex()
@@ -823,33 +852,16 @@ fn render_terminal_lines(
                 .h(px(ROW_HEIGHT))
                 .w_full()
                 .flex_shrink_0()
-                .children(runs.into_iter().map(|(text, fg, bg, bold)| {
-                    *order += 1;
-                    let style = TextStyleRefinement {
-                        color: Some(fg.into()),
-                        font_family: Some(FONT_MONO.into()),
-                        font_size: Some(px(FONT_SIZE).into()),
-                        font_weight: if bold {
-                            Some(gpui_kit::FontWeight::SEMIBOLD)
-                        } else {
-                            None
-                        },
-                        ..Default::default()
-                    };
-                    div()
-                        .flex_shrink_0()
-                        .when(bg != p.bg, |el| el.bg(bg))
-                        .child(
-                            SelectableText::with_handle(
-                                format!("term-run-{order}"),
-                                selection.clone(),
-                                SharedString::from(text),
-                            )
-                            .document_order(*order)
-                            .text_style(style)
-                            .selection_color(p.accent.opacity(0.35).into()),
-                        )
-                }))
+                .child(
+                    SelectableText::new(
+                        SharedString::from(format!("term-row-{row}")),
+                        SharedString::from(text),
+                    )
+                    .document_order(SELECTION_BASE + u64::from(row) + 1)
+                    .text_style(style)
+                    .highlights(highlights)
+                    .selection_color(p.accent.opacity(0.35).into()),
+                )
                 .into_any_element(),
         );
     }
@@ -1040,7 +1052,39 @@ fn ansi_index(index: u8, p: &cairn_ui::theme::Palette) -> Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_selection, encode_key, encode_paste};
+    use super::{clean_selection, encode_key, encode_paste, terminal_row};
+    use vt100::Parser;
+
+    #[test]
+    fn terminal_rows_keep_cell_styles_and_column_padding() {
+        let mut parser = Parser::new(2, 10, 0);
+        parser.process(b"\x1b[31mERR\x1b[0m ok");
+        let p = cairn_ui::theme::Palette::dark();
+        let (text, highlights) = terminal_row(parser.screen(), 0, 10, &p, false, (0, 0));
+        assert_eq!(text, "ERR ok    ");
+        assert_eq!(highlights.first().unwrap().0, 0..3);
+        assert_eq!(highlights.first().unwrap().1.color, Some(p.danger.into()));
+        let (rest_range, rest_style) = &highlights[1];
+        assert_eq!(&text[rest_range.clone()], " ok    ");
+        assert_eq!(rest_style.color, Some(p.text.into()));
+        assert_eq!(rest_range.end, text.len());
+    }
+
+    #[test]
+    fn terminal_rows_invert_the_cursor_cell() {
+        let mut parser = Parser::new(2, 10, 0);
+        parser.process(b"hi");
+        let p = cairn_ui::theme::Palette::dark();
+        let (text, highlights) = terminal_row(parser.screen(), 0, 10, &p, true, (0, 2));
+        assert_eq!(&text[2..3], " ");
+        let (range, style) = highlights
+            .iter()
+            .find(|(range, _)| range.start == 2)
+            .expect("cursor cell has a highlight");
+        assert!(range.contains(&2));
+        assert_eq!(style.background_color, Some(p.text.into()));
+        assert_eq!(style.color, Some(p.bg.into()));
+    }
 
     #[test]
     fn copied_selection_drops_cell_padding_but_keeps_blank_lines() {

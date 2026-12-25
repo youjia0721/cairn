@@ -1260,7 +1260,6 @@ impl Render for DetailView {
                             cx,
                             &resource.yaml(),
                             self.yaml_scroll.clone(),
-                            Some(self.text_selection.clone()),
                         ))
                         .into_any_element()
                 }
