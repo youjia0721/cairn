@@ -150,7 +150,10 @@ Optional environment variables (they override the saved configuration):
    working notes; answer text streams in token by token, and the final action card appears when
    the reply ends. DSH's SDK wire delivers a settled `assistant/message` carrying a timed
    `stream` (`reasoning-chunks` / `text-chunks` with `dt` gaps), so the bridge replays that
-   recorded cadence (bounded to 6 s total) rather than dumping the whole block at once.
+   recorded cadence (bounded to 6 s total) rather than dumping the whole block at once. The
+   transcript renders through GPUI's `TextView` (one retained `TextViewState` per message), so
+   drag selection across reasoning, answer and notices is handled by paint-ordered text runs and
+   `Ctrl+C` copies the selection; only messages whose text changed are updated on each tick.
 5. An action in the reply is rendered as a **Proposed · delete Pod payments/api-7f9c** card:
    - the first click on **Review & apply** moves it into a pending state (the button becomes
      **Confirm write**).

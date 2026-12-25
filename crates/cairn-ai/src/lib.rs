@@ -919,6 +919,13 @@ impl AiHandle {
         self.0.revision.load(Ordering::SeqCst)
     }
 
+    /// Lock-free-ish phase read for poll loops: returns the current phase
+    /// without cloning the transcript.
+    pub fn phase(&self) -> Phase {
+        Inner::start_init(&self.0);
+        self.0.state.lock().phase
+    }
+
     pub fn config(&self) -> ConfigView {
         Inner::start_init(&self.0);
         let config = self.0.config.lock();
