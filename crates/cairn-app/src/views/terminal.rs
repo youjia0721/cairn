@@ -36,10 +36,25 @@ use crate::app::Cairn;
 use crate::state::TerminalTarget;
 use crate::views::PaneSeed;
 
-const FONT_SIZE: f32 = 12.0;
-/// Fixed cell height. The row is clipped to this, so a font with taller
-/// metrics cannot make the grid drift out of alignment with the cursor.
-const ROW_HEIGHT: f32 = 16.0;
+const DEFAULT_FONT_SIZE: f32 = 12.0;
+const MIN_FONT_SIZE: f32 = 8.0;
+const MAX_FONT_SIZE: f32 = 24.0;
+
+/// Row clip and line height follow the font, so zoom keeps the cell grid and
+/// the cursor in step: 12 px text gets the historical 16 px row.
+fn row_height(font_size: f32) -> f32 {
+    font_size * 4.0 / 3.0
+}
+
+/// Which font size a zoom shortcut asks for; `None` is not a zoom key.
+fn zoom_font_size(current: f32, key: &str) -> Option<f32> {
+    match key {
+        "=" | "+" => Some((current + 1.0).min(MAX_FONT_SIZE)),
+        "-" | "_" => Some((current - 1.0).max(MIN_FONT_SIZE)),
+        "0" => Some(DEFAULT_FONT_SIZE),
+        _ => None,
+    }
+}
 const PADDING_X: f32 = 8.0;
 const PADDING_Y: f32 = 6.0;
 /// Selection document-order range for terminal rows, disjoint from logs, the
@@ -111,6 +126,8 @@ pub struct TerminalView {
     cols: u16,
     rows: u16,
     cell_width: f32,
+    /// Terminal text size in logical pixels; zoomed with Ctrl+= / Ctrl+- / Ctrl+0.
+    font_size: f32,
     bounds: Rc<Cell<Option<(f32, f32)>>>,
     scrolled: usize,
     cursor_on: bool,
@@ -187,6 +204,7 @@ impl TerminalView {
             cols: 80,
             rows: 24,
             cell_width: 7.2,
+            font_size: DEFAULT_FONT_SIZE,
             bounds: Rc::new(Cell::new(None)),
             scrolled: 0,
             cursor_on: true,
@@ -381,7 +399,7 @@ impl TerminalView {
             i64::from(MIN_COLS),
             i64::from(MAX_COLS),
         ) as u16;
-        let rows = (((height - PADDING_Y * 2.0) / ROW_HEIGHT).floor() as i64).clamp(
+        let rows = (((height - PADDING_Y * 2.0) / row_height(self.font_size)).floor() as i64).clamp(
             i64::from(MIN_ROWS),
             i64::from(MAX_ROWS),
         ) as u16;
@@ -405,6 +423,16 @@ impl TerminalView {
     ) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+
+        if (modifiers.control || modifiers.platform) && !modifiers.alt {
+            if let Some(next) = zoom_font_size(self.font_size, keystroke.key.as_str()) {
+                if (next - self.font_size).abs() > f32::EPSILON {
+                    self.font_size = next;
+                    cx.notify();
+                }
+                return;
+            }
+        }
 
         // Scrollback first: these never reach the remote program.
         if modifiers.shift && matches!(keystroke.key.as_str(), "pageup" | "pagedown") {
@@ -506,9 +534,9 @@ impl Render for TerminalView {
         let font_id = window.text_system().resolve_font(&font);
         self.cell_width = window
             .text_system()
-            .em_advance(font_id, px(FONT_SIZE))
+            .em_advance(font_id, px(self.font_size))
             .map(f32::from)
-            .unwrap_or(7.2);
+            .unwrap_or(self.font_size * 0.6);
 
         self.parser.set_scrollback(self.scrolled);
         let screen = self.parser.screen();
@@ -522,6 +550,7 @@ impl Render for TerminalView {
             &p,
             cursor_visible,
             cursor,
+            self.font_size,
         );
 
         let bounds = self.bounds.clone();
@@ -539,9 +568,9 @@ impl Render for TerminalView {
             }
             (State::Connecting, None) => "opening the shell…".to_string(),
             _ if self.node.is_some() => {
-                "Drag to select · Ctrl+Shift+C copy · Ctrl+Shift+V paste · closing the tab deletes the node-shell pod".to_string()
+                "Drag to select · Ctrl+Shift+C copy · Ctrl+Shift+V paste · Ctrl+= / Ctrl+- zoom · closing the tab deletes the node-shell pod".to_string()
             }
-            _ => "Drag to select · Ctrl+Shift+C copy · Ctrl+Shift+V paste · Shift+PgUp/PgDn scrollback".to_string(),
+            _ => "Drag to select · Ctrl+Shift+C copy · Ctrl+Shift+V paste · Ctrl+= / Ctrl+- zoom · Shift+PgUp/PgDn scrollback".to_string(),
         };
 
         div()
@@ -658,8 +687,8 @@ impl Render for TerminalView {
                     .px(px(PADDING_X))
                     .py(px(PADDING_Y))
                     .font_family(FONT_MONO)
-                    .text_size(px(FONT_SIZE))
-                    .line_height(px(ROW_HEIGHT))
+                    .text_size(px(self.font_size))
+                    .line_height(px(row_height(self.font_size)))
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
@@ -832,6 +861,7 @@ fn render_terminal_lines(
     p: &cairn_ui::theme::Palette,
     cursor_visible: bool,
     cursor: (u16, u16),
+    font_size: f32,
 ) -> Vec<AnyElement> {
     let screen = parser.screen();
     let (rows, cols) = screen.size();
@@ -841,7 +871,7 @@ fn render_terminal_lines(
         let style = TextStyleRefinement {
             color: Some(p.text.into()),
             font_family: Some(FONT_MONO.into()),
-            font_size: Some(px(FONT_SIZE).into()),
+            font_size: Some(px(font_size).into()),
             ..Default::default()
         };
         lines.push(
@@ -849,7 +879,7 @@ fn render_terminal_lines(
                 .flex()
                 .flex_row()
                 .items_center()
-                .h(px(ROW_HEIGHT))
+                .h(px(row_height(font_size)))
                 .w_full()
                 .flex_shrink_0()
                 .child(
@@ -1052,7 +1082,7 @@ fn ansi_index(index: u8, p: &cairn_ui::theme::Palette) -> Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_selection, encode_key, encode_paste, terminal_row};
+    use super::{clean_selection, encode_key, encode_paste, row_height, terminal_row, zoom_font_size};
     use vt100::Parser;
 
     #[test]
@@ -1141,5 +1171,18 @@ mod tests {
             encode_paste("ls", true),
             b"\x1b[200~ls\x1b[201~".to_vec()
         );
+    }
+
+    #[test]
+    fn zoom_shortcuts_change_size_inside_bounds_and_reset() {
+        assert_eq!(zoom_font_size(12.0, "="), Some(13.0));
+        assert_eq!(zoom_font_size(12.0, "+"), Some(13.0));
+        assert_eq!(zoom_font_size(12.0, "-"), Some(11.0));
+        assert_eq!(zoom_font_size(24.0, "="), Some(24.0));
+        assert_eq!(zoom_font_size(8.0, "-"), Some(8.0));
+        assert_eq!(zoom_font_size(17.0, "0"), Some(12.0));
+        assert_eq!(zoom_font_size(12.0, "c"), None);
+        assert_eq!(row_height(12.0), 16.0);
+        assert_eq!(row_height(18.0), 24.0);
     }
 }
