@@ -13,8 +13,8 @@ use cairn_ui::theme::{FONT_MONO, palette};
 use cairn_ui::widget::code::{LogLevel, LogLine, log_view};
 use cairn_ui::widget::{badge, dot, icon, icon_button};
 use gpui_kit::{
-    AnyElement, App, Entity, FocusHandle, MouseButton, Render, ScrollStrategy, UniformListScrollHandle,
-    WeakEntity, Window, div, prelude::*, };
+    AnyElement, App, ClipboardItem, Entity, FocusHandle, MouseButton, Render, ScrollStrategy,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, };
 use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
@@ -248,7 +248,12 @@ impl Render for LogsView {
             .iter()
             .filter(|line| line.level == LogLevel::Warn)
             .count();
-        let header = self.header(&p, visible.len(), errors, warnings, cx);
+        let copy_text = visible
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let header = self.header(&p, visible.len(), errors, warnings, copy_text, cx);
         let status = self.status_bar(&p, cx);
         // Opening the pane lands on the newest line, and follow mode keeps
         // landing there. The flag is one-shot, so scrolling up is not undone
@@ -323,6 +328,7 @@ impl LogsView {
         lines: usize,
         errors: usize,
         warnings: usize,
+        copy_text: String,
         cx: &mut gpui_kit::Context<Self>,
     ) -> AnyElement {
         let following = self.following;
@@ -371,6 +377,17 @@ impl LogsView {
             })
             .child(div().flex_1())
             .child(div().w(px(220.0)).child(self.filter.clone()))
+            .child(icon_button(
+                "logs-copy-all",
+                IconName::Copy,
+                "Copy visible logs",
+                p.text_muted,
+                move |_, _, app| {
+                    if !copy_text.is_empty() {
+                        app.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                    }
+                },
+            ))
             .child(icon_button(
                 "toggle-follow",
                 if following {

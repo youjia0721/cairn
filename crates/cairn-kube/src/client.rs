@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use parking_lot::Mutex;
 use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde_json::Value;
 
 use crate::exec::{self, ExecCredential};
@@ -305,12 +307,6 @@ impl KubeClient {
                 "context `{}` has no server",
                 context.name
             )));
-        }
-        if context.insecure && context.server.starts_with("https://") {
-            return Err(ClientError::Config(
-                "insecure-skip-tls-verify is not supported; add a certificate-authority to the context"
-                    .into(),
-            ));
         }
         if let Some(problem) = context.credential_problem() {
             return Err(ClientError::Config(format!(
@@ -896,10 +892,66 @@ fn collect_resources(client: &KubeClient, prefix: &str, out: &mut Vec<Discovered
     }
 }
 
+/// Verifier for `insecure-skip-tls-verify: true`: accepts any server
+/// certificate. Handshake signatures are still checked against the peer's key
+/// so the connection keeps basic transcript integrity; trust, hostname and
+/// expiry checks are what the kubeconfig explicitly opted out of.
+#[derive(Debug)]
+struct AcceptAnyServerCert(rustls::crypto::WebPkiSupportedAlgorithms);
+
+impl ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
+    }
+}
+
 fn tls_config(
     context: &KubeContext,
     identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<Arc<rustls::ClientConfig>, ClientError> {
+    if context.insecure {
+        let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let builder = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(algorithms)));
+        let config = match identity {
+            Some((certs, key)) => builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| ClientError::Config(format!("client certificate rejected: {e}")))?,
+            None => builder.with_no_client_auth(),
+        };
+        return Ok(Arc::new(config));
+    }
+
     let mut roots = RootCertStore::empty();
 
     match ca_pem(context)? {
@@ -1104,7 +1156,44 @@ fn decode_text(bytes: Vec<u8>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientError, WatchEventKind, decode_text, parse_watch_frame};
+    use super::{ClientError, KubeClient, WatchEventKind, decode_text, parse_watch_frame};
+    use crate::kubeconfig::KubeContext;
+    use std::path::PathBuf;
+
+    fn test_context(server: &str, insecure: bool) -> KubeContext {
+        KubeContext {
+            name: "test".into(),
+            cluster: "test".into(),
+            server: server.into(),
+            user: "test".into(),
+            namespace: String::new(),
+            token: Some("token".into()),
+            ca_path: None,
+            ca_data: None,
+            cert_path: None,
+            cert_data: None,
+            key_path: None,
+            key_data: None,
+            insecure,
+            username: None,
+            password: None,
+            exec: None,
+            auth_provider: None,
+            file: None,
+            base_dir: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn insecure_skip_tls_verify_builds_a_client_without_a_ca() {
+        if let Err(error) = KubeClient::from_context(&test_context("https://127.0.0.1:6443", true)) {
+            panic!("insecure context should build: {error}");
+        }
+        // An https endpoint with neither CA nor the insecure flag still builds
+        // against the public roots, as before.
+        assert!(KubeClient::from_context(&test_context("https://api.example.com", false)).is_ok());
+        assert!(KubeClient::from_context(&test_context("http://127.0.0.1:8080", true)).is_ok());
+    }
 
     #[test]
     fn invalid_utf8_in_a_log_response_is_not_fatal() {

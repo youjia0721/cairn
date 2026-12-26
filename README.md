@@ -224,7 +224,8 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
 **Investigate**
 
 - **Logs** through `pods/log` with container selection, Previous, severity colouring, filtering,
-  follow/pause and line counts. Drag to select log lines and `Ctrl+C` copies the selected text.
+  follow/pause and line counts. Drag to select log lines and `Ctrl+C` copies the selected text;
+  the header's Copy button puts the currently filtered lines on the clipboard in one click.
 - **Terminal** inside any container of a pod: a real pty over the Kubernetes `v4.channel.k8s.io`
   protocol — WebSocket first, with a native SPDY/3.1 fallback for older API servers or proxies
   that refuse the upgrade — plus a VT emulator, true-colour output, scrollback and live
@@ -232,7 +233,8 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   action, and a multi-container terminal switches containers from its header; every row is its
   own selection participant, so dragging across rows highlights and copies exactly what the
   pointer covers with `Ctrl+Shift+C` (`Cmd+Shift+C` on macOS) without interrupting the shell;
-  a failed turn or closed shell reports why.
+  `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom the terminal (reflowing the pty size, also with Cmd on
+  macOS); a failed turn or closed shell reports why.
 - **Node shell**: a `Shell` action on Nodes creates a short-lived privileged pod on that node
   (host PID/network/IPC, host root at `/host`, all taints tolerated), waits for it to run, execs
   in, and deletes it when the shell session ends or the pane closes.
@@ -372,7 +374,10 @@ Cairn would rather say "not implemented" than fake a result:
   the host's trust — only a process boundary would change that — and the native loader does not
   exist on macOS yet. `.wasm` components load on both platforms with the same SHA-256 pinning,
   and nothing in the shipped bundle depends on a native module.
-- **`insecure-skip-tls-verify` is not supported.** Cairn fails with a message asking for a CA.
+- **`insecure-skip-tls-verify` is honoured, reluctantly.** A context that sets it builds a TLS
+  client that accepts the server certificate without CA, hostname or expiry validation
+  (handshake signatures are still checked); prefer adding a certificate-authority, and use it
+  only for test clusters.
 
 All of these sit inside the component boundary: adding them does not require changing
 `cairn-core`. A feature-by-feature comparison with Freelens 2.1, including which of its designs
