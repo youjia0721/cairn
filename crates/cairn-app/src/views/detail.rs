@@ -19,7 +19,7 @@ use cairn_ui::widget::{
     section_title, segmented, selectable_text,
 };
 use cairn_ui::widget::code::yaml_view;
-use gpui_kit::base::{Scrollbar, ScrollbarMode, TextSelectionHandle};
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::chart::LineChart;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::{
@@ -253,9 +253,6 @@ pub struct DetailView {
     applying: bool,
     /// Secret values stay masked until the operator asks for them.
     secret_revealed: bool,
-    /// Shared by every selectable text run in the drawer, so a drag can span
-    /// labels and values and Ctrl+C copies the selected slice.
-    text_selection: TextSelectionHandle,
     scroll: ScrollHandle,
     events_scroll: ScrollHandle,
     yaml_scroll: UniformListScrollHandle,
@@ -359,7 +356,6 @@ impl DetailView {
             edit_error: None,
             applying: false,
             secret_revealed: false,
-            text_selection: TextSelectionHandle::new("", _cx),
             scroll: ScrollHandle::new(),
             events_scroll: ScrollHandle::new(),
             yaml_scroll: UniformListScrollHandle::new(),
@@ -1143,7 +1139,7 @@ pub fn panel(entity: Entity<DetailView>, cx: &App) -> impl IntoElement {
 impl Render for DetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let p = palette(cx);
-        let _selection = begin_text_selection(self.text_selection.clone());
+        let _selection = begin_text_selection();
         let Some((resource, cluster)) = self.resource(cx) else {
             return div()
                 .flex()

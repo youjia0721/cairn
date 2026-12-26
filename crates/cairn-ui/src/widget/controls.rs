@@ -5,14 +5,15 @@ use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use gpui_kit::base::{SelectableText, TextSelectionHandle};
+use gpui_kit::base::SelectableText;
 use gpui_kit::{AnyElement, App, ClipboardItem, FontWeight, IntoElement, MouseDownEvent, MouseButton, Rgba, SharedString, TextStyleRefinement, Window, div, prelude::*, svg};
 use gpui_kit::assets::{IconName, IconNamed};
 
 use crate::theme::{FONT_MONO, FONT_UI, RADIUS};
 
 thread_local! {
-    static ACTIVE_SELECTION: RefCell<Option<(TextSelectionHandle, u64)>> = const { RefCell::new(None) };
+    /// Per-render run counter enabled inside a [`TextSelectionScope`].
+    static ACTIVE_SELECTION: RefCell<Option<u64>> = const { RefCell::new(None) };
 }
 
 /// Disjoint document-order ranges keep selection in one surface from pulling
@@ -21,11 +22,11 @@ thread_local! {
 /// participants occupy the low range, so app-numbered runs start high.
 const SELECTION_BASE: u64 = 3_000_000;
 
-/// Installs a window-scoped text selection handle for the duration of a render.
-/// Components rendered under this guard become selectable text runs sharing one
-/// document order, so a drag can cross labels and Ctrl+C copies the selection.
+/// Enables selectable runs with a document order for the duration of a render.
+/// Each run owns its window-selection participant; the scope only numbers them
+/// so copy follows the painted order (`#93` moved away from a shared handle).
 pub struct TextSelectionScope {
-    previous: Option<(TextSelectionHandle, u64)>,
+    previous: Option<u64>,
 }
 
 impl Drop for TextSelectionScope {
@@ -36,8 +37,8 @@ impl Drop for TextSelectionScope {
     }
 }
 
-pub fn begin_text_selection(handle: TextSelectionHandle) -> TextSelectionScope {
-    let previous = ACTIVE_SELECTION.with(|cell| cell.borrow_mut().replace((handle, 0)));
+pub fn begin_text_selection() -> TextSelectionScope {
+    let previous = ACTIVE_SELECTION.with(|cell| cell.borrow_mut().replace(0));
     TextSelectionScope { previous }
 }
 
@@ -55,7 +56,7 @@ pub fn selectable_text(
     let text: SharedString = text.into();
     let styled = ACTIVE_SELECTION.with(|cell| {
         let mut active = cell.borrow_mut();
-        let (_, order) = active.as_mut()?;
+        let order = active.as_mut()?;
         let index = *order;
         *order += 1;
         let style = TextStyleRefinement {
