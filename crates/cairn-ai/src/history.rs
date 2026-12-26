@@ -150,16 +150,43 @@ fn decode_log(path: &Path, limit: usize) -> Result<String, String> {
 }
 
 fn decode_bytes(raw: &[u8], limit: usize) -> Result<String, String> {
-    let decoder = ruzstd::decoding::StreamingDecoder::new(raw)
-        .map_err(|error| format!("not a zstd session log: {error}"))?;
-    // `take` bounds the expanded output even if the archive claims more.
+    // DSH appends one zstd frame per flush, so a session log is a sequence
+    // of concatenated frames rather than a single archive. `StreamingDecoder`
+    // stops at the end of the first frame; decode frame by frame, watching how
+    // much of the input it consumed. An incomplete trailing frame in a live
+    // session keeps the already decoded prefix.
+    let mut remaining: &[u8] = raw;
     let mut output = Vec::new();
-    decoder
-        .take(limit as u64 + 1)
-        .read_to_end(&mut output)
-        .map_err(|error| format!("cannot decompress the session log: {error}"))?;
-    if output.len() > limit {
-        output.truncate(limit);
+    while !remaining.is_empty() && output.len() <= limit {
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(remaining).map_err(|error| {
+            if output.is_empty() {
+                format!("not a zstd session log: {error}")
+            } else {
+                format!("bad trailing zstd frame: {error}")
+            }
+        })?;
+        let mut chunk = Vec::new();
+        let budget = (limit + 1 - output.len()) as u64;
+        let read = decoder
+            .by_ref()
+            .take(budget)
+            .read_to_end(&mut chunk)
+            .map_err(|error| format!("cannot decompress the session log: {error}"));
+        let left = decoder.get_ref().len();
+        match read {
+            Ok(_) => {}
+            Err(error) if output.is_empty() => return Err(error),
+            Err(_) => break,
+        }
+        output.extend_from_slice(&chunk);
+        if output.len() > limit {
+            output.truncate(limit);
+            break;
+        }
+        if left == 0 || left >= remaining.len() {
+            break;
+        }
+        remaining = &remaining[remaining.len() - left..];
     }
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
@@ -378,5 +405,15 @@ mod tests {
         let raw = include_bytes!("../tests/fixtures/dsh_session_v4.jsonl.zst");
         let text = decode_bytes(raw, 40).expect("decode bounded");
         assert_eq!(text.len(), 40);
+    }
+
+    #[test]
+    fn concatenated_zstd_frames_are_all_decoded() {
+        let raw = include_bytes!("../tests/fixtures/dsh_session_v4.jsonl.zst");
+        let mut joined = raw.to_vec();
+        joined.extend_from_slice(raw);
+        let text = decode_bytes(&joined, MAX_SESSION_DECODED_BYTES).expect("decode two frames");
+        assert_eq!(text.matches("=== OPERATOR REQUEST ===").count(), 4);
+        assert!(summarize("cairn-two-frames", &text).is_some());
     }
 }
