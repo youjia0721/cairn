@@ -107,7 +107,11 @@ restart **and an upgrade**: that directory is outside the install directory (`{a
 neither the installer nor the uninstaller touches it. Saves are atomic and keep the previous
 file as `config.json.bak`, which is read back if the primary is truncated. The API key is
 **not** in either file; it stays in the Windows Credential Manager and is addressed by a fixed
-target, so a new version finds it too.
+target, so a new version finds it too. A second copy encrypted with the current user's DPAPI is
+kept at `%LOCALAPPDATA%\Cairn\ai\api-key.dpapi`: if the Credential Manager entry is missing
+(reinstall, profile cleanup or a vault reset that keeps the profile), the next start restores
+the entry from that file. A full Windows reinstall/reset or a different Windows account removes
+both, and the key has to be entered once more.
 
 Optional environment variables (they override the saved configuration):
 
@@ -177,13 +181,15 @@ Allowed actions (everything else is refused):
   distribution's `runtime/python`; opening the component contacts neither PyPI nor python.org.
   Only the model requests themselves leave the machine.
 - **The key is stored in Windows Credential Manager.** A key entered in the panel is written
-  with `CredWriteW` into the current user's credential store (DPAPI protected); `AiConfig` /
-  `AiState` hold no plaintext, and nothing is written to a manifest, a project file or a log.
-  Cairn reads it from the credential store exactly once, when it starts the supervised DSH
-  child, and hands it to the SDK over the child's stdin; the child necessarily holds the key
-  for the duration of the session, which is a precondition of calling the model, not Cairn's
-  persistent storage. **Forget key** in the panel deletes the credential. The
-  `DEEPSEEK_API_KEY` environment variable is still supported as an override.
+  with `CredWriteW` into the current user's credential store (DPAPI protected), with a
+  DPAPI-encrypted backup file (`api-key.dpapi`, CurrentUser scope) next to `config.json` so a
+  lost vault entry is restored automatically; `AiConfig` / `AiState` hold no plaintext, and
+  nothing is written to a manifest, a project file or a log. Cairn reads it from the credential
+  store exactly once, when it starts the supervised DSH child, and hands it to the SDK over the
+  child's stdin; the child necessarily holds the key for the duration of the session, which is
+  a precondition of calling the model, not Cairn's persistent storage. **Forget key** in the
+  panel deletes both the credential and the backup. The `DEEPSEEK_API_KEY` environment variable
+  is still supported as an override.
 - **The DSH child process is not a sandbox.** The SDK's minimal profile has fairly broad
   filesystem permissions; Cairn gives it a throwaway workspace at
   `%LOCALAPPDATA%\Cairn\ai\workspace` plus a separate `dsh-home` / `sessions`, but that is only
@@ -197,9 +203,12 @@ Allowed actions (everything else is refused):
 - **P1 limitation**: the component is in-process and fully trusted; it cannot load an external
   dll or WASM. A third party that wants to publish its own AI panel needs the P2 declarative
   view protocol or a separate-process loader.
-- **Sessions are not persisted by Cairn.** DSH writes its own session logs to
-  `%LOCALAPPDATA%\Cairn\ai\dsh-home`; quitting Cairn unloads the component and kills the child.
-  There is no chat history UI across launches.
+- **Sessions persist and can be reopened.** DSH writes each session's zstd JSONL log under
+  `%LOCALAPPDATA%\Cairn\ai\dsh-home\sessions`; the panel's **History** button lists recent
+  Cairn sessions (first prompt as title, age, prompt count), loads one back into the transcript
+  and resumes that DSH session for follow-up prompts, while **New chat** starts a fresh session
+  id. The reader only interprets `user/message` and `assistant/message` text and reasoning
+  events, ignores unknown events, and refuses logs over 16 MiB compressed or 24 MiB decoded.
 - **Session logs can contain context.** DSH's JSONL logs record the assembled request; if you
   paste a ConfigMap, a Secret (redacted), an event or a log into the prompt, it may land in that
   directory. Treat it as sensitive and clear `%LOCALAPPDATA%\Cairn\ai\dsh-home` periodically if

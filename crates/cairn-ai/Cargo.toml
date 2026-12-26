@@ -11,6 +11,8 @@ cairn-ext = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 parking_lot = { workspace = true }
+# Pure-Rust zstd decoder for reading DSH session logs (history).
+ruzstd = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Keychain access for the BYOK key. The Windows build talks to Credential

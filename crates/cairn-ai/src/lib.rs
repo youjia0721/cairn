@@ -25,6 +25,7 @@
 
 mod bridge;
 mod credentials;
+mod history;
 mod runtime;
 mod script;
 
@@ -39,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use bridge::BridgeEvent;
+pub use history::{SessionSummary, list_sessions, load_session};
 pub use runtime::{Runtime, SDK_VERSION, bundled_python, find_ready};
 
 /// The concrete binding the host panel resolves. `INTERNAL` keys are host
@@ -1056,6 +1058,73 @@ impl AiHandle {
         }
         self.bump();
         Ok(())
+    }
+
+    /// Load a persisted DSH session into the transcript and point the bridge
+    /// at it, so follow-up prompts continue that conversation. Message ids are
+    /// freshly assigned, keeping the panel's retained rich-text views unique.
+    pub fn open_session(&self, session_id: &str) -> Result<(), String> {
+        if self.0.stopped.load(Ordering::SeqCst) != 0 {
+            return Err("the AI component is unloaded".into());
+        }
+        self.ensure_started();
+        if self.0.state.lock().phase.is_busy() {
+            return Err("a request is running; cancel it before switching sessions".into());
+        }
+        let messages: Vec<Message> = history::load_session(session_id)?
+            .into_iter()
+            .map(|mut message| {
+                message.id = self.0.next_message.fetch_add(1, Ordering::SeqCst);
+                message
+            })
+            .collect();
+        self.stop_bridge();
+        self.0.config.lock().session_id = session_id.to_string();
+        self.reset_conversation(messages);
+        Ok(())
+    }
+
+    /// Start a fresh conversation: a new session id and an empty transcript.
+    pub fn new_session(&self) -> Result<(), String> {
+        if self.0.stopped.load(Ordering::SeqCst) != 0 {
+            return Err("the AI component is unloaded".into());
+        }
+        self.ensure_started();
+        if self.0.state.lock().phase.is_busy() {
+            return Err("a request is running; cancel it before starting a new chat".into());
+        }
+        self.stop_bridge();
+        self.0.config.lock().session_id = new_session_id();
+        self.reset_conversation(Vec::new());
+        Ok(())
+    }
+
+    /// Publish a replaced transcript and restart the bridge against the
+    /// session id already stored in the configuration.
+    fn reset_conversation(&self, messages: Vec<Message>) {
+        let runtime = self.0.runtime.lock().clone();
+        let key_present = self.0.config.lock().key_present();
+        {
+            let mut state = self.0.state.lock();
+            state.messages = messages;
+            state.error = None;
+            state.key_present = key_present;
+            state.runtime_ready = runtime.is_some();
+            state.runtime = runtime.as_ref().map(|runtime| runtime.label.clone());
+            state.phase = if runtime.is_some() {
+                if key_present {
+                    Phase::Starting
+                } else {
+                    Phase::NeedsKey
+                }
+            } else {
+                Phase::NeedsRuntime
+            };
+        }
+        self.bump();
+        if runtime.is_some() && key_present {
+            self.start_bridge();
+        }
     }
 
     pub fn ask(&self, question: &str, context: &str) -> Result<(), String> {

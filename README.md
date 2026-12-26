@@ -88,8 +88,9 @@ The long version, including invalidation and the store's data paths, is in
 specification as everything else — disabling it retires the component and closes its child
 process.
 
-- **Bring your own key.** The key is stored in Windows Credential Manager (DPAPI), read once
-  when the managed subprocess starts, and never written to project files, configuration or logs.
+- **Bring your own key.** The key is stored in Windows Credential Manager (DPAPI) with an
+  encrypted DPAPI backup next to the AI config, read once when the managed subprocess starts,
+  and never written to project files, configuration or logs.
 - **Four protocols, chosen not guessed.** Anthropic Messages, OpenAI Chat Completions, OpenAI
   Responses and Gemini API. The selection sets the endpoint, the request shape and the auth
   header. Base URLs are normalised per protocol, and context window / max output tokens are
@@ -110,6 +111,9 @@ process.
   indentation, and selection replacement, IME and undo/redo behave normally. `@` search matches
   the `Kind name` and `namespace/name` forms, so `@Pod ledger` keeps the picker open instead of
   stopping at the space. Reasoning arrives from both raw and packed `reasoning-chunks` records.
+- **Conversations survive restarts.** The dock's History list reopens past DSH sessions (first
+  prompt as title, age and prompt count) into the transcript and resumes that session for
+  follow-up prompts; New chat starts a fresh one.
 - **Actions are proposals, not surprises.** The model may only propose `delete`, `restart` or
   `scale`, rendered as cards and as a persistent banner above the composer. The first click arms,
   the second executes. Writes against a live cluster are real API calls, and the interface
@@ -121,7 +125,8 @@ process.
   install, no separate Python and no download at first use.
 
 Configuration (protocol, endpoint, model, limits) persists in
-`%LOCALAPPDATA%\Cairn\ai\config.json` and survives upgrades; the key does not live there.
+`%LOCALAPPDATA%\Cairn\ai\config.json` and survives upgrades; the key does not live there
+(Credential Manager, with a DPAPI-encrypted backup beside it).
 
 | | |
 |---|---|

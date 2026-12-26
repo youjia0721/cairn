@@ -13,7 +13,7 @@
 use cairn_ui::theme::px;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cairn_ai::{
     ActionBinding, ActionProposal, AiHandle, AiState, Message, Phase, Protocol, QuestionAnswer,
@@ -78,6 +78,9 @@ pub struct AssistantView {
     mention_open: bool,
     mention_query: String,
     draft: Option<String>,
+    /// Session history drawer: open state and the summaries read from DSH.
+    history_open: bool,
+    history: Vec<cairn_ai::SessionSummary>,
 }
 
 /// The retained rich-text entities backing one transcript item.
@@ -235,7 +238,191 @@ impl AssistantView {
             mention_open: false,
             mention_query: String::new(),
             draft: std::env::var("CAIRN_AI_DRAFT").ok(),
+            history_open: false,
+            history: Vec::new(),
         }
+    }
+
+    fn toggle_history(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.history_open = !self.history_open;
+        if self.history_open {
+            self.settings_open = false;
+            self.history = cairn_ai::list_sessions();
+        }
+        cx.notify();
+    }
+
+    /// Replace the visible transcript with a persisted session and point the
+    /// bridge at it for follow-up prompts.
+    fn load_history_session(&mut self, id: String, cx: &mut gpui_kit::Context<Self>) {
+        let Some(handle) = self.handle() else {
+            return;
+        };
+        match handle.open_session(&id) {
+            Ok(()) => {
+                self.after_session_switch(&handle, cx);
+                self.scroll
+                    .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+            }
+            Err(error) => self.local_notice = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn start_new_chat(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let Some(handle) = self.handle() else {
+            return;
+        };
+        match handle.new_session() {
+            Ok(()) => self.after_session_switch(&handle, cx),
+            Err(error) => self.local_notice = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn after_session_switch(
+        &mut self,
+        handle: &AiHandle,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        self.history_open = false;
+        self.transcript.clear();
+        self.armed = None;
+        self.local_notice = None;
+        self.mentions.clear();
+        self.mention_open = false;
+        self.last_revision = handle.revision();
+        self.last_phase = Some(handle.phase());
+        self.ensure_poll(cx);
+    }
+
+    fn history_panel(&self, cx: &mut gpui_kit::Context<Self>) -> Option<AnyElement> {
+        if !self.history_open {
+            return None;
+        }
+        let p = palette(cx);
+        let rows: Vec<AnyElement> = if self.history.is_empty() {
+            vec![
+                div()
+                    .px(px(4.0))
+                    .py(px(8.0))
+                    .text_size(px(10.5))
+                    .text_color(p.text_faint)
+                    .child("No earlier conversations yet. Sessions you chat in are saved and listed here.")
+                    .into_any_element(),
+            ]
+        } else {
+            self.history
+                .iter()
+                .take(40)
+                .map(|session| {
+                    let id = session.id.clone();
+                    let prompt_word = if session.prompts == 1 { "prompt" } else { "prompts" };
+                    div()
+                        .id(format!("ai-history-{}", session.id))
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.load_history_session(id.clone(), cx)
+                            }),
+                        )
+                        .child(icon(IconName::ScrollText, 11.0, p.text_faint))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text)
+                                        .child(session.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.0))
+                                        .text_color(p.text_faint)
+                                        .child(format!(
+                                            "{} · {} {} · {}",
+                                            format_age(session.updated_at),
+                                            session.prompts,
+                                            prompt_word,
+                                            session.id.chars().take(18).collect::<String>(),
+                                        )),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .flex_shrink_0()
+                .bg(p.elevated)
+                .border_b_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .pb(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text_faint)
+                                .child("HISTORY"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("ai-new-chat")
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(p.border)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(p.hover))
+                                .on_mouse_down(
+                                    gpui_kit::MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.start_new_chat(cx)),
+                                )
+                                .child(icon(IconName::Plus, 10.0, p.text_muted))
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(p.text_muted)
+                                        .child("New chat"),
+                                ),
+                        ),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     fn handle(&self) -> Option<AiHandle> {
@@ -1371,6 +1558,30 @@ impl Render for AssistantView {
             .child(div().flex_1())
             .child(
                 div()
+                    .id("ai-history-toggle")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .when(self.history_open, |el| el.bg(p.hover))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.toggle_history(cx)),
+                    )
+                    .child(icon(IconName::ScrollText, 11.0, p.text_muted))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child("History"),
+                    ),
+            )
+            .child(
+                div()
                     .id("ai-settings-toggle")
                     .flex()
                     .items_center()
@@ -1487,7 +1698,7 @@ impl Render for AssistantView {
                                 .text_size(px(9.0))
                                 .text_color(p.text_faint)
                                 .child(
-                                    "Stored in Windows Credential Manager (or provided by DEEPSEEK_API_KEY); never written to project files or logs.",
+                                    "Stored in Windows Credential Manager with a DPAPI-encrypted backup (or provided by DEEPSEEK_API_KEY); never written to project files or logs.",
                                 ),
                         )
                         .when(config.key_present, |el| {
@@ -1667,7 +1878,7 @@ impl Render for AssistantView {
                         .text_color(p.text_faint)
                         .child(match cairn_ai::config_file_path() {
                             Some(path) => format!(
-                                "Stored in {} · survives upgrades · the API key stays in Windows Credential Manager.",
+                                "Stored in {} · survives upgrades · the API key stays in Windows Credential Manager (DPAPI backup).",
                                 path.display()
                             ),
                             None => {
@@ -1677,6 +1888,7 @@ impl Render for AssistantView {
                 )
         });
 
+        let history_panel = self.history_panel(cx);
         let context_bar = div()
             .flex()
             .items_center()
@@ -1936,6 +2148,7 @@ impl Render for AssistantView {
             .bg(p.panel)
             .child(header)
             .children(settings)
+            .when_some(history_panel, |el, panel| el.child(panel))
             .child(context_bar)
             .children(error_bar)
             .child(transcript)
@@ -2134,6 +2347,26 @@ fn mention_matches(kind: &str, name: &str, namespace: &str, query: &str) -> bool
                 || composite.contains(term)
                 || namespaced.contains(term)
         }),
+    }
+}
+
+fn format_age(updated_at: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    if updated_at == 0 || updated_at >= now {
+        return "just now".to_string();
+    }
+    let seconds = (now - updated_at) / 1000;
+    if seconds < 60 {
+        "just now".to_string()
+    } else if seconds < 3600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
     }
 }
 
