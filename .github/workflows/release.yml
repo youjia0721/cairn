@@ -155,7 +155,7 @@ jobs:
             "Cairn-$env:VERSION-windows-x64-portable.zip",
             "Cairn-$env:VERSION-windows-x64-setup.exe"
           )) {
-            $line = Select-String -Path $sums -Pattern ([regex]::Escape($name)) -SimpleMatch
+            $line = Select-String -Path $sums -Pattern $name -SimpleMatch
             if (-not $line) { throw "SHA256SUMS.txt does not list $name" }
           }
           Get-Content $sums
