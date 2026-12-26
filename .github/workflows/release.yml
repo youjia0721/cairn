@@ -1,0 +1,203 @@
+name: release-windows
+
+# Builds the Windows x64 assets for a release tag on a hosted runner and
+# attaches them to that tag's GitHub Release. Push a `v*` tag, or dispatch
+# this workflow with an existing tag to rebuild and replace the assets.
+# The macOS DMG is produced separately by macos.yml (manual dispatch).
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (for example v0.1.8-beta.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_INCREMENTAL: "0"
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
+
+      - name: Resolve the release version
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          if (-not $tag.StartsWith('v')) { throw "release tag must start with v: $tag" }
+          $version = $tag.Substring(1)
+          $match = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw 'Cargo.toml has no package version' }
+          $manifest = $match.Matches[0].Groups[1].Value
+          if ($manifest -ne $version) {
+            throw "Cargo.toml version $manifest does not match tag $($tag.Substring(1))"
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "release $tag (version $version)"
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-cargo-
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            throw 'ISCC.exe was not installed'
+          }
+          Write-Host "ISCC: $iscc"
+
+      - name: Build the Windows release
+        shell: pwsh
+        run: |
+          # The checked-in build-release.ps1 targets a local MinGW toolchain and
+          # a fixed fxc path. On the hosted runner the pinned stable MSVC
+          # toolchain and the Windows SDK already provide both.
+          $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '4'
+          $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = '3'
+          cargo build --release --locked -p cairn-app -j 4
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+          $exe = 'target\release\cairn-app.exe'
+          if (-not (Test-Path $exe)) { throw 'cairn-app.exe was not produced' }
+          New-Item -ItemType Directory -Force -Path dist\extensions | Out-Null
+          Copy-Item $exe dist\Cairn.exe -Force
+          Copy-Item extensions\*.json dist\extensions\ -Force
+          cargo build --release --locked --target wasm32-unknown-unknown `
+            --manifest-path examples\wasm-component\Cargo.toml --target-dir target\wasm-guest
+          if ($LASTEXITCODE -ne 0) { throw 'the WASM example did not build' }
+          $wasmDir = 'dist\extensions\acme.wasm-hello'
+          New-Item -ItemType Directory -Force -Path $wasmDir | Out-Null
+          Copy-Item examples\wasm-component\manifest.json (Join-Path $wasmDir 'manifest.json') -Force
+          Copy-Item target\wasm-guest\wasm32-unknown-unknown\release\cairn_wasm_hello.wasm `
+            (Join-Path $wasmDir 'component.wasm') -Force
+          $pin = (Get-FileHash (Join-Path $wasmDir 'component.wasm') -Algorithm SHA256).Hash.ToLower()
+          $trust = @{ sha256 = @($pin) } | ConvertTo-Json
+          [System.IO.File]::WriteAllText(
+            (Join-Path $wasmDir '..\trust.json'),
+            $trust,
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          & .\scripts\verify-windows-exe.ps1 -Path dist\Cairn.exe
+          $reported = (& dist\Cairn.exe --version | Out-String).Trim()
+          if ($reported -ne "Cairn $env:VERSION") {
+            throw "binary reported '$reported', expected 'Cairn $env:VERSION'"
+          }
+
+      - name: Package the Windows distribution
+        shell: pwsh
+        run: |
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          & .\scripts\package-windows.ps1 -Version $env:VERSION -Iscc $iscc
+          if ($LASTEXITCODE -ne 0) { throw 'package-windows.ps1 failed' }
+
+      - name: Check the release artifacts
+        shell: pwsh
+        run: |
+          $portable = "dist\release\Cairn-$env:VERSION-windows-x64-portable.zip"
+          $setup = "dist\release\Cairn-$env:VERSION-windows-x64-setup.exe"
+          $sums = 'dist\release\SHA256SUMS.txt'
+          foreach ($path in @($portable, $setup, $sums)) {
+            if (-not (Test-Path $path)) { throw "missing $path" }
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $portable))
+          try {
+            foreach ($entry in @(
+              "Cairn-$env:VERSION/Cairn.exe",
+              "Cairn-$env:VERSION/runtime/python/python.exe",
+              "Cairn-$env:VERSION/extensions/trust.json"
+            )) {
+              if (-not ($archive.Entries | Where-Object { $_.FullName -eq $entry })) {
+                throw "portable zip is missing $entry"
+              }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          foreach ($name in @(
+            "Cairn-$env:VERSION-windows-x64-portable.zip",
+            "Cairn-$env:VERSION-windows-x64-setup.exe"
+          )) {
+            $line = Select-String -Path $sums -Pattern ([regex]::Escape($name)) -SimpleMatch
+            if (-not $line) { throw "SHA256SUMS.txt does not list $name" }
+          }
+          Get-Content $sums
+
+      - name: Publish to the GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $version = $env:VERSION
+          $title = "Cairn $version"
+          $notes = @(
+            "Windows x64 assets for ``$tag`` built on GitHub Actions from ``$($env:GITHUB_SHA)``."
+            ''
+            'Assets: the installer, the portable zip, and their SHA-256 checksums.'
+          ) -join "`n"
+          $assets = @(
+            "dist\release\Cairn-$version-windows-x64-portable.zip",
+            "dist\release\Cairn-$version-windows-x64-setup.exe",
+            'dist\release\SHA256SUMS.txt'
+          )
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "updating existing release $tag"
+            gh release upload $tag --repo $env:GITHUB_REPOSITORY --clobber @assets
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+          } else {
+            $create = @('release', 'create', $tag, '--repo', $env:GITHUB_REPOSITORY,
+              '--title', $title, '--notes', $notes, '--verify-tag')
+            if ($version.Contains('-')) { $create += '--prerelease' }
+            $create += $assets
+            & gh @create
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cairn-${{ env.VERSION }}-windows-x64
+          path: |
+            dist/release/Cairn-${{ env.VERSION }}-windows-x64-portable.zip
+            dist/release/Cairn-${{ env.VERSION }}-windows-x64-setup.exe
+            dist/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
