@@ -184,6 +184,15 @@ DeepSeek Harness SDK `0.3.0rc2` upgrade, SPDY/3.1 exec fallback, node shell,
 per-container terminals, AI drawer resize, slow exec credential diagnostics and
 the Windows Common Controls v6 manifest.
 
+`v0.1.8-beta.1` is the first published prerelease on the 0.1.8 line
+(2026-12-27): Windows x64 setup, portable zip and `SHA256SUMS.txt` built by
+the tag-triggered `release-windows` workflow, plus the macOS arm64 DMG and
+`SHA256SUMS-macos.txt` from the macOS workflow. It adds a DPAPI-encrypted
+backup for the BYOK key, an assistant History drawer that reopens and resumes
+past DSH sessions, terminal font zoom, one-click copy of filtered logs, and
+`insecure-skip-tls-verify` support, and removes the unused shared selection
+handle from the detail drawer. It is for verification, not a stable release.
+
 ## Checklist
 
 - [ ] version bumped, tests pass
