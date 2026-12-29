@@ -90,6 +90,10 @@ jobs:
 
       - name: Package the Windows distribution
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          CAIRN_TIMESTAMP_URL: ${{ vars.CAIRN_TIMESTAMP_URL }}
         run: |
           $iscc = @(
             'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
@@ -100,9 +104,21 @@ jobs:
 
       - name: Check the portable archive
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
         run: |
           $zip = 'dist\release\Cairn-nightly-windows-x64-portable.zip'
           if (-not (Test-Path $zip)) { throw 'portable zip was not produced' }
+          if ($env:WINDOWS_CERT_PFX_BASE64) {
+            $setup = 'dist\release\Cairn-nightly-windows-x64-setup.exe'
+            foreach ($signed in @('dist\Cairn.exe', $setup)) {
+              $sig = Get-AuthenticodeSignature -LiteralPath $signed
+              if ($sig.Status -ne 'Valid') {
+                throw "Authenticode verification failed for $signed`: $($sig.Status)"
+              }
+              Write-Host "Authenticode OK: $signed ($($sig.SignerCertificate.Subject))"
+            }
+          }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
           try {

@@ -5,11 +5,13 @@
 //! rebuilt when a pane opens or closes; the runtime reverts what the pane
 //! installed and the rest keeps running.
 
+mod ai_tools;
 mod app;
 mod port_forward;
 mod prefs;
 mod startup;
 mod state;
+mod update;
 mod views;
 
 fn main() {

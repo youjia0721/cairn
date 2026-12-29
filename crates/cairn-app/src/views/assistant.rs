@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cairn_ai::{
     ActionBinding, ActionProposal, AiHandle, AiState, Message, Phase, Protocol, QuestionAnswer,
-    Role, UserQuestion, redact_secret,
+    Role, ToolRequest, UserQuestion, redact_secret,
 };
 use cairn_core::Context as CoreContext;
 use cairn_kube::object::jstr;
@@ -81,7 +81,57 @@ pub struct AssistantView {
     /// Session history drawer: open state and the summaries read from DSH.
     history_open: bool,
     history: Vec<cairn_ai::SessionSummary>,
+    /// Read-only tool calls per assistant message: their request, status and
+    /// bounded preview of what the host returned.
+    tools: HashMap<u64, Vec<ToolRun>>,
+    /// Automatic tool rounds spent on the current operator turn, so a model
+    /// that loops on tool requests cannot keep the panel busy forever.
+    tool_rounds: u32,
+    tool_busy: bool,
+    /// Bumped when the operator sends or cancels; a tool run that finishes
+    /// after a bump must not continue the old turn.
+    tool_generation: u64,
 }
+
+/// One read-only tool call shown under an assistant message.
+struct ToolRun {
+    request: ToolRequest,
+    status: ToolStatus,
+    output: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolStatus {
+    Running,
+    Ok,
+    Failed,
+}
+
+const MAX_TOOL_ROUNDS: u32 = 6;
+
+/// Canned investigation prompts offered in an empty transcript. Each one is a
+/// normal prompt: it uses the same context assembly and the same tool loop.
+const PRESETS: &[(&str, &str)] = &[
+    (
+        "Why is this Pod unhealthy?",
+        "Why is the selected Pod unhealthy? Check its events, current and previous logs, \
+         metrics and related objects, then explain the root cause and the safest next step.",
+    ),
+    (
+        "Summary of warnings",
+        "Summarize the recent Warning events in the current namespace and say what they mean.",
+    ),
+    (
+        "What depends on this?",
+        "What depends on the selected object? List owners and dependents, and explain what \
+         would break if it changed or were deleted.",
+    ),
+    (
+        "What is restarting?",
+        "Which workloads or Pods are restarting or failing right now? Explain the likely \
+         cause for each one.",
+    ),
+];
 
 /// The retained rich-text entities backing one transcript item.
 struct RenderedMessage {
@@ -240,6 +290,10 @@ impl AssistantView {
             draft: std::env::var("CAIRN_AI_DRAFT").ok(),
             history_open: false,
             history: Vec::new(),
+            tools: HashMap::new(),
+            tool_rounds: 0,
+            tool_busy: false,
+            tool_generation: 0,
         }
     }
 
@@ -287,6 +341,10 @@ impl AssistantView {
     ) {
         self.history_open = false;
         self.transcript.clear();
+        self.tools.clear();
+        self.tool_rounds = 0;
+        self.tool_busy = false;
+        self.tool_generation += 1;
         self.armed = None;
         self.local_notice = None;
         self.mentions.clear();
@@ -559,6 +617,9 @@ impl AssistantView {
             Ok(()) => {
                 self.local_notice = None;
                 self.armed = None;
+                self.tool_rounds = 0;
+                self.tool_busy = false;
+                self.tool_generation += 1;
                 self.last_scroll_to_bottom();
                 self.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1015,6 +1076,9 @@ impl AssistantView {
                         // control at all.
                         this.last_scroll_to_bottom();
                         this.poll = None;
+                        if phase == Phase::Ready && !this.tool_busy {
+                            this.maybe_run_tools(cx);
+                        }
                     }
                 });
                 if !working {
@@ -1023,6 +1087,236 @@ impl AssistantView {
             }
         });
         self.poll = Some(task);
+    }
+
+    /// If the last assistant turn asked for read-only cluster data, run the
+    /// queries on a worker thread and feed the results back into the same
+    /// session. The loop is bounded by [`MAX_TOOL_ROUNDS`] and interrupted by
+    /// send/cancel through `tool_generation`.
+    fn maybe_run_tools(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.tool_busy {
+            return;
+        }
+        let Some(handle) = self.handle() else {
+            return;
+        };
+        let state = handle.state();
+        if state.phase != Phase::Ready {
+            return;
+        }
+        let Some(message) = state
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
+        else {
+            return;
+        };
+        if self.tools.contains_key(&message.id) {
+            return;
+        }
+        let calls = message.tool_calls.clone();
+        let message_id = message.id;
+        if self.tool_rounds >= MAX_TOOL_ROUNDS {
+            self.tools.insert(
+                message_id,
+                calls
+                    .iter()
+                    .map(|request| ToolRun {
+                        request: request.clone(),
+                        status: ToolStatus::Failed,
+                        output: "not executed: tool round limit reached".into(),
+                    })
+                    .collect(),
+            );
+            handle.note(format!(
+                "Stopped after {MAX_TOOL_ROUNDS} automatic tool rounds. Ask a follow-up to continue."
+            ));
+            self.tool_busy = false;
+            cx.notify();
+            return;
+        }
+        self.tool_rounds += 1;
+        self.tool_busy = true;
+        self.tool_generation += 1;
+        let generation = self.tool_generation;
+        self.tools.insert(
+            message_id,
+            calls
+                .iter()
+                .map(|request| ToolRun {
+                    request: request.clone(),
+                    status: ToolStatus::Running,
+                    output: String::new(),
+                })
+                .collect(),
+        );
+        let cluster = self
+            .workbench
+            .upgrade()
+            .and_then(|workbench| workbench.read(cx).cluster());
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut results = Vec::new();
+                    for request in &calls {
+                        let outcome = match &cluster {
+                            Some(cluster) => crate::ai_tools::execute(cluster, request),
+                            None => Err("no cluster is attached".to_string()),
+                        };
+                        results.push(outcome);
+                    }
+                    results
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.tool_generation != generation {
+                    return;
+                }
+                let mut combined = String::new();
+                if let Some(runs) = this.tools.get_mut(&message_id) {
+                    for (run, outcome) in runs.iter_mut().zip(results.iter()) {
+                        match outcome {
+                            Ok(text) => {
+                                run.status = ToolStatus::Ok;
+                                run.output = text.clone();
+                                combined.push_str(&format!(
+                                    "## Tool result: {}\n{}\n\n",
+                                    run.request.summary(),
+                                    text
+                                ));
+                            }
+                            Err(error) => {
+                                run.status = ToolStatus::Failed;
+                                run.output = error.clone();
+                                combined.push_str(&format!(
+                                    "## Tool failed: {}\n{}\n\n",
+                                    run.request.summary(),
+                                    error
+                                ));
+                            }
+                        }
+                    }
+                }
+                this.tool_busy = false;
+                if let Some(handle) = this.handle() {
+                    match handle.continue_after_tools(&combined) {
+                        Ok(()) => {
+                            this.local_notice = None;
+                            this.last_scroll_to_bottom();
+                            this.ensure_poll(cx);
+                        }
+                        Err(error) => this.local_notice = Some(error),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn tool_cards(&self, runs: &[ToolRun], p: cairn_ui::theme::Palette) -> AnyElement {
+        let rows = runs
+            .iter()
+            .map(|run| {
+                let (color, status) = match run.status {
+                    ToolStatus::Running => (p.info, "running…"),
+                    ToolStatus::Ok => (p.success, "done"),
+                    ToolStatus::Failed => (p.danger, "failed"),
+                };
+                let preview = if run.output.is_empty() {
+                    String::new()
+                } else {
+                    let mut text = run
+                        .output
+                        .lines()
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if text.chars().count() > 320 {
+                        text = text.chars().take(320).collect::<String>();
+                        text.push('…');
+                    }
+                    text
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .p(px(7.0))
+                    .rounded(px(5.0))
+                    .bg(p.elevated)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon(IconName::FileText, 11.0, p.text_muted))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(10.0))
+                                    .font_family(FONT_MONO)
+                                    .text_color(p.text_muted)
+                                    .child(format!("tool · {}", run.request.summary())),
+                            )
+                            .child(badge(status, color, None)),
+                    )
+                    .when(!preview.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_family(FONT_MONO)
+                                .text_color(p.text_faint)
+                                .child(preview),
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .mt(px(6.0))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// Diff an `apply` proposal against the live object so the operator sees
+    /// what would change before arming the write. Secrets are redacted on both
+    /// sides; status and managedFields are excluded as noise.
+    fn apply_diff(&self, action: &ActionProposal, cx: &App) -> Option<String> {
+        if !action.action.eq_ignore_ascii_case("apply") {
+            return None;
+        }
+        let workbench = self.workbench.upgrade()?;
+        let cluster = workbench.read(cx).cluster()?;
+        let resource = cluster.store().get_by(
+            &action.resource,
+            action.namespace.as_deref(),
+            &action.name,
+        )?;
+        let mut current = resource.raw.as_ref().clone();
+        redact_secret(resource.kind, &mut current);
+        if let Some(metadata) = current.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+            metadata.remove("managedFields");
+        }
+        if let Some(object) = current.as_object_mut() {
+            object.remove("status");
+        }
+        let before = serde_yaml::to_string(&current).ok()?;
+        let mut proposed = action.manifest_document().ok()?;
+        redact_secret(resource.kind, &mut proposed);
+        let after = serde_yaml::to_string(&proposed).ok()?;
+        Some(unified_diff(&before, &after, 30))
     }
 
     /// Build the context attached to one prompt. Secrets are redacted here,
@@ -1229,6 +1523,7 @@ impl AssistantView {
     fn sync_transcript(&mut self, state: &AiState, cx: &mut gpui_kit::Context<Self>) {
         let live: HashSet<u64> = state.messages.iter().map(|message| message.id).collect();
         self.transcript.retain(|id, _| live.contains(id));
+        self.tools.retain(|id, _| live.contains(id));
         for message in &state.messages {
             if let Some(entry) = self.transcript.get_mut(&message.id) {
                 if entry.body_text != message.text {
@@ -1324,10 +1619,15 @@ impl AssistantView {
                         message.applied,
                         message.failure.as_deref(),
                         self.armed == Some(message.id),
+                        self.apply_diff(action, cx),
                         p,
                         cx,
                     )
                 });
+                let tools = self
+                    .tools
+                    .get(&message.id)
+                    .map(|runs| self.tool_cards(runs, p));
                 div()
                     .w_full()
                     .flex()
@@ -1348,6 +1648,7 @@ impl AssistantView {
                                 ))
                             })
                             .child(text_view(&entry.body, style, 12.0))
+                            .children(tools)
                             .children(action),
                     )
                     .into_any_element()
@@ -1945,8 +2246,15 @@ impl Render for AssistantView {
         });
 
         let mut rows: Vec<AnyElement> = Vec::new();
-        if state.messages.is_empty() {
-            rows.push(welcome(p).into_any_element());
+        // Host notices (echo mode, a missing runtime, a cancelled turn) do not
+        // count as a conversation: the welcome card with its diagnostic presets
+        // must stay reachable until the operator has actually asked something.
+        let has_conversation = state
+            .messages
+            .iter()
+            .any(|message| matches!(message.role, Role::User | Role::Assistant));
+        if !has_conversation {
+            rows.push(self.welcome(p, cx));
         }
         if let Some(notice) = &self.local_notice {
             rows.push(
@@ -2119,6 +2427,11 @@ impl Render for AssistantView {
                                 .on_mouse_down(
                                     gpui_kit::MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
+                                        // Invalidate a tool run that is in
+                                        // flight so its results do not
+                                        // continue the cancelled turn.
+                                        this.tool_generation += 1;
+                                        this.tool_busy = false;
                                         if let Some(handle) = this.handle() {
                                             handle.cancel();
                                         }
@@ -2285,44 +2598,152 @@ fn field_row(label: &'static str, input: Entity<TextBox>, p: cairn_ui::theme::Pa
         .into_any_element()
 }
 
-fn welcome(p: cairn_ui::theme::Palette) -> AnyElement {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .p(px(12.0))
-        .rounded(px(7.0))
-        .bg(p.elevated)
-        .border_1()
-        .border_color(p.border)
-        .child(
-            div()
-                .text_size(px(12.0))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .child("Ask about what you are looking at"),
-        )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(p.text_muted)
-                .child(
-                    "Type @ to attach any in-cluster resource by name (for example @ledger or \
-                     @payments/ledger). With nothing attached or selected, the cluster summary \
-                     and unhealthy pods are attached.",
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(10.0))
-                .text_color(p.text_faint)
-                .child(
-                    "The model can propose delete / restart / scale. Nothing runs until you \
-                     click Review and then Confirm.",
-                ),
-        )
-        .into_any_element()
+impl AssistantView {
+    fn welcome(
+        &self,
+        p: cairn_ui::theme::Palette,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let presets = PRESETS
+            .iter()
+            .enumerate()
+            .map(|(index, (label, prompt))| {
+                let prompt = *prompt;
+                div()
+                    .id(gpui_kit::SharedString::from(format!("ai-preset-{index}")))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.panel)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover).border_color(p.accent_soft))
+                    .text_size(px(10.0))
+                    .text_color(p.text_muted)
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.input
+                                .update(cx, |input, cx| input.set_value(prompt, window, cx));
+                            this.mention_open = false;
+                            this.mention_query.clear();
+                            this.send(window, cx);
+                        }),
+                    )
+                    .child(*label)
+            })
+            .collect::<Vec<_>>();
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(12.0))
+            .rounded(px(7.0))
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child("Ask about what you are looking at"),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(
+                        "Type @ to attach any in-cluster resource by name (for example @ledger or \
+                         @payments/ledger). With nothing attached or selected, the cluster summary \
+                         and unhealthy pods are attached.",
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .children(presets),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(p.text_faint)
+                    .child(
+                        "The model can read logs, events, objects, metrics and relationships, and \
+                         can propose delete / restart / scale / apply / rollback / cordon / \
+                         uncordon / drain. Nothing runs until you click Review and then Confirm.",
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+/// A line-based diff between the live object and a proposed `apply` manifest.
+/// Unchanged lines are prefixed with a space, removals with `-`, additions
+/// with `+`. The LCS table is bounded so a pathological manifest cannot make
+/// one render frame expensive.
+fn unified_diff(before: &str, after: &str, max_lines: usize) -> String {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    let (n, m) = (a.len(), b.len());
+    if n.saturating_mul(m) > 4_000_000 {
+        return format!(
+            "object too large to diff line by line ({} → {} lines)",
+            n, m
+        );
+    }
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            lines.push(format!(" {}", a[i]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            lines.push(format!("-{}", a[i]));
+            i += 1;
+        } else {
+            lines.push(format!("+{}", b[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        lines.push(format!("-{}", a[i]));
+        i += 1;
+    }
+    while j < m {
+        lines.push(format!("+{}", b[j]));
+        j += 1;
+    }
+    if lines.iter().all(|line| line.starts_with(' ')) {
+        return "no visible changes".into();
+    }
+    let total = lines.len();
+    let mut out = String::new();
+    for line in lines.iter().take(max_lines) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if total > max_lines {
+        out.push_str(&format!("\n… {} more diff lines", total - max_lines));
+    }
+    out
 }
 
 /// The mention index is "Kind name" (and "namespace/name"). A query with a
@@ -2509,11 +2930,34 @@ fn action_card(
     applied: bool,
     failure: Option<&str>,
     armed: bool,
+    diff: Option<String>,
     p: cairn_ui::theme::Palette,
     cx: &mut gpui_kit::Context<AssistantView>,
 ) -> AnyElement {
     let action = action.clone();
     let failed = failure.is_some();
+    let diff_rows: Vec<AnyElement> = diff
+        .as_deref()
+        .map(|text| {
+            text.lines()
+                .map(|line| {
+                    let color = if line.starts_with('+') {
+                        p.success
+                    } else if line.starts_with('-') {
+                        p.danger
+                    } else {
+                        p.text_muted
+                    };
+                    div()
+                        .text_size(px(9.0))
+                        .font_family(FONT_MONO)
+                        .text_color(color)
+                        .child(line.to_string())
+                        .into_any_element()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let label = if applied {
         "Applied"
     } else if failed {
@@ -2578,6 +3022,26 @@ fn action_card(
                     .text_size(px(10.5))
                     .text_color(p.text_muted)
                     .child(action.reason.clone()),
+            )
+        })
+        .when(!diff_rows.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(p.text_faint)
+                    .child("Diff against the live object (status and managed fields excluded):"),
+            )
+            .child(
+                div()
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(diff_rows),
             )
         })
         .when_some(failure.map(str::to_string), |el, error| {
@@ -2677,7 +3141,7 @@ fn action_card(
 
 #[cfg(test)]
 mod tests {
-    use super::{mention_matches, mention_query, remove_mention_token};
+    use super::{mention_matches, mention_query, remove_mention_token, unified_diff};
 
     #[test]
     fn mention_query_only_opens_on_a_word_boundary() {
@@ -2707,5 +3171,20 @@ mod tests {
         assert_eq!(remove_mention_token("why is @led"), "why is");
         assert_eq!(remove_mention_token("@led"), "");
         assert_eq!(remove_mention_token("no mention"), "no mention");
+    }
+
+    #[test]
+    fn unified_diff_marks_changed_lines_and_caps_output() {
+        let before = "kind: ConfigMap\ndata:\n  a: one\n  b: two\n";
+        let after = "kind: ConfigMap\ndata:\n  a: one\n  b: three\n  c: four\n";
+        let diff = unified_diff(before, after, 60);
+        assert!(diff.contains(" kind: ConfigMap"));
+        assert!(diff.contains("-  b: two"));
+        assert!(diff.contains("+  b: three"));
+        assert!(diff.contains("+  c: four"));
+        assert_eq!(unified_diff(before, before, 60), "no visible changes");
+        let capped = unified_diff(&"a\n".repeat(20), &"b\n".repeat(20), 5);
+        assert_eq!(capped.lines().count(), 6);
+        assert!(capped.contains("more diff lines"));
     }
 }

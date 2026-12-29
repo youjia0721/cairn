@@ -61,13 +61,63 @@ the runner.
 - macOS: push a `v<version>-macos.N` tag for a standalone prerelease, or run the
   `macOS` workflow with `release_tag=v<version>` and `prerelease=false` to attach
   the arm64 DMG and its checksum to an existing stable release. The workflow
-  builds on `macos-15`, ad-hoc signs, wraps the bundle in a drag-to-install DMG,
+  builds on `macos-15-intel` (cross-compiling arm64), signs with a Developer ID
+  certificate and notarises when the Apple secrets are configured, and falls back
+  to ad-hoc signing otherwise; it wraps the bundle in a drag-to-install DMG,
   verifies the image, and uploads the DMG.
-  Notarisation still needs an Apple Developer account and is not part of this.
 - A build produced by CI alone is not verified: say so in the notes, as the
   macOS release notes do.
 - Never hand out an artifact that exists only on this machine. If it is worth
   keeping, publish it; if it is not, delete it.
+
+## Code signing and notarization
+
+Both release pipelines sign when the repository secrets exist and keep producing
+unsigned (macOS: ad-hoc) artifacts when they do not. Signing is therefore
+opt-in per repository, not a hard CI dependency.
+
+### Windows (`release-windows` and `nightly`)
+
+`scripts/package-windows.ps1` signs `dist\Cairn.exe` (and any `extensions\*.dll`)
+before the portable zip is staged, and signs the finished Inno Setup installer
+after ISCC writes it, then recomputes `SHA256SUMS.txt`. It uses `signtool.exe`
+from the Windows SDK (available on `windows-latest`) with SHA-256 file digest and
+an RFC 3161 timestamp.
+
+| secret / variable | meaning |
+|---|---|
+| `WINDOWS_CERT_PFX_BASE64` | base64 of a `.pfx` containing the code-signing certificate and private key (required to enable signing) |
+| `WINDOWS_CERT_PASSWORD` | password for that `.pfx` |
+| `CAIRN_TIMESTAMP_URL` (repository variable, optional) | timestamp authority; defaults to `http://timestamp.digicert.com` |
+
+For a local signed build, point `CAIRN_SIGN_PFX` at a `.pfx` file and set
+`WINDOWS_CERT_PASSWORD` instead of the base64 secret. The script fails if signing
+was requested and `signtool` is missing, or if `Get-AuthenticodeSignature` does
+not report `Valid`. When the secret is present the workflows also verify the
+signature of both artifacts before publishing. Without the secret the previous
+unsigned bytes are published and a warning is written to the log.
+
+### macOS (`macOS` workflow)
+
+Required secrets for a signed and notarised build:
+
+| secret | meaning |
+|---|---|
+| `MACOS_CERT_P12_BASE64` | base64 of a `.p12` containing the **Developer ID Application** certificate and key |
+| `MACOS_CERT_PASSWORD` | password for that `.p12` |
+| `MACOS_SIGN_IDENTITY` (optional) | exact identity name; discovered from the imported keychain when empty |
+| `MACOS_NOTARY_APPLE_ID` + `MACOS_NOTARY_TEAM_ID` + `MACOS_NOTARY_PASSWORD` | Apple ID, team ID and an app-specific password for `notarytool` |
+| `MACOS_NOTARY_PROFILE` (optional alternative) | a `notarytool` keychain profile created with `xcrun notarytool store-credentials` |
+
+The workflow imports the certificate into a temporary keychain, then
+`scripts/package-macos.sh` signs the nested Python runtime Mach-O files, the main
+executable and the bundle with hardened runtime, signs the DMG, submits it to
+`xcrun notarytool submit --wait`, and runs `xcrun stapler staple` on both the DMG
+and the bundle. The script prints which mode it used. Without the certificate
+secret it ad-hoc signs exactly as before; with a certificate but no notary
+credentials it signs and exits successfully while printing that the DMG is not
+notarised. The `.github/macos-release-notes.md` included on new macOS releases
+describes both outcomes.
 
 ## Nightly builds
 

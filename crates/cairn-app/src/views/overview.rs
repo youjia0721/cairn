@@ -47,6 +47,53 @@ impl Render for OverviewView {
             // reasons it is — never configured, or configured but unreachable —
             // because "empty cluster" is the one reading that would be a lie.
             let (title, hint) = wb.read(cx).workspace.disconnected_message();
+            let source = wb.read(cx).workspace.cluster_source.clone();
+            if matches!(source, cairn_kube::ClusterSource::None) {
+                let weak_demo = self.workbench.clone();
+                let weak_settings = self.workbench.clone();
+                let weak_reload = self.workbench.clone();
+                let demo = onboard_button(
+                    "onboard-demo",
+                    "Start the simulated cluster",
+                    true,
+                    p,
+                    move |_, _, cx| {
+                        let weak = weak_demo.clone();
+                        // Connecting rebuilds the workspace panes; never do it
+                        // inside this view's own event dispatch.
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.connect(cairn_kube::ClusterSource::Demo, cx);
+                            });
+                        });
+                    },
+                );
+                let settings = onboard_button(
+                    "onboard-settings",
+                    "Open settings",
+                    false,
+                    p,
+                    move |_, window, cx| {
+                        let weak = weak_settings.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open(TabKind::Settings, window, cx);
+                        });
+                    },
+                );
+                let reload = onboard_button(
+                    "onboard-reload",
+                    "Re-check kubeconfig",
+                    false,
+                    p,
+                    move |_, _, cx| {
+                        let weak = weak_reload.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| this.reload_kubeconfig(cx));
+                        });
+                    },
+                );
+                return onboarding(p, title, hint, demo, settings, reload).into_any_element();
+            }
             return div()
                 .flex()
                 .flex_1()
@@ -589,3 +636,110 @@ fn usage_bar(cx: &App, fraction: f32, color: gpui_kit::Rgba, label: String) -> A
 }
 
 pub fn _unused(_: &Resource) {}
+
+fn onboard_button(
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    p: cairn_ui::theme::Palette,
+    on_click: impl Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(30.0))
+        .px(px(12.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(|style| style.opacity(0.85))
+        .text_size(px(11.5))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .when(primary, |el| el.bg(p.accent).text_color(p.bg))
+        .when(!primary, |el| {
+            el.bg(p.panel)
+                .border_1()
+                .border_color(p.border)
+                .text_color(p.text)
+        })
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
+        .into_any_element()
+}
+
+fn onboarding(
+    p: cairn_ui::theme::Palette,
+    title: String,
+    hint: String,
+    demo: AnyElement,
+    settings: AnyElement,
+    reload: AnyElement,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_1()
+        .min_h_0()
+        .items_center()
+        .justify_center()
+        .p(px(24.0))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(540.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .p(px(20.0))
+                .rounded(px(10.0))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon(IconName::CloudOff, 18.0, p.accent))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Welcome to Cairn"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.text_muted)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child(hint),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .mt(px(4.0))
+                        .child(demo)
+                        .child(settings)
+                        .child(reload),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(p.text_faint)
+                        .child(
+                            "The simulated cluster is always labelled DEMO. For a real cluster, \
+                             point KUBECONFIG (or ~/.kube/config) at it, press Re-check kubeconfig, \
+                             or pick a context from the cluster menu.",
+                        ),
+                ),
+        )
+        .into_any_element()
+}

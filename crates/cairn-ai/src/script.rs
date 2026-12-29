@@ -350,19 +350,40 @@ def run_prompt(message):
 
     if echo:
         emit(event="notice", message="offline echo mode: no model was called")
-        body = (
-            "Offline echo\n\n"
-            "**The DSH bridge is running without a model.** The prompt reached the "
-            "sidecar (%d chars). Set an API key and reconfigure to call DeepSeek.\n\n"
-            "- **Bold** and *italic* text\n"
-            "- Inline `code` and a list item\n"
-            "- [A link](https://example.com)\n\n"
-            "This is also the shape of a proposed mutation; it is *not* executed:\n\n"
-            "```cairn-action\n"
-            '{"action":"delete","resource":"Pod","namespace":"payments",'
-            '"name":"api-7f9c","reason":"demo of the confirmation path"}\n'
-            "```"
-        ) % len(text)
+        echo_tool = (os.environ.get("CAIRN_AI_ECHO_TOOL") or "").strip()
+        echo_action = (os.environ.get("CAIRN_AI_ECHO_ACTION") or "").strip()
+        if echo_tool and "=== CAIRN TOOL RESULTS ===" not in text:
+            # Exercise the read-only tool loop offline: the host must answer
+            # this fence with real store data and continue the turn.
+            body = (
+                "Offline echo\n\n"
+                "**Gathering evidence before answering.** The host will run this query:\n\n"
+                "```cairn-tool\n%s\n```\n"
+            ) % echo_tool
+        elif echo_tool:
+            body = (
+                "Offline echo\n\n"
+                "**Tool results received.** The loop closed; this is still offline. "
+                "The prompt reached the sidecar with the host's results (%d chars).\n"
+            ) % len(text)
+            if echo_action:
+                body += "\n```cairn-action\n%s\n```" % echo_action
+        else:
+            body = (
+                "Offline echo\n\n"
+                "**The DSH bridge is running without a model.** The prompt reached the "
+                "sidecar (%d chars). Set an API key and reconfigure to call DeepSeek.\n\n"
+                "- **Bold** and *italic* text\n"
+                "- Inline `code` and a list item\n"
+                "- [A link](https://example.com)\n\n"
+                "This is also the shape of a proposed mutation; it is *not* executed:\n\n"
+                "```cairn-action\n%s\n```"
+            )
+            action_json = echo_action or (
+                '{"action":"delete","resource":"Pod","namespace":"payments",'
+                '"name":"api-7f9c","reason":"demo of the confirmation path"}'
+            )
+            body = body % (len(text), action_json)
         emit_record(
             {
                 "type": "reasoning-chunks",

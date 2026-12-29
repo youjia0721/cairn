@@ -254,6 +254,7 @@ fn plain(role: Role, text: String, reasoning: String) -> Message {
         text,
         reasoning,
         action: None,
+        tool_calls: Vec::new(),
         applied: false,
         failure: None,
     }

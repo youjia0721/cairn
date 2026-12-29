@@ -158,11 +158,26 @@ Optional environment variables (they override the saved configuration):
    transcript renders through GPUI's `TextView` (one retained `TextViewState` per message), so
    drag selection across reasoning, answer and notices is handled by paint-ordered text runs and
    `Ctrl+C` copies the selection; only messages whose text changed are updated on each tick.
+   - **Read-only tools.** A prompt can ask for evidence the context does not contain: the
+     model emits one to four fenced `cairn-tool` blocks (`logs`, `events`, `get`, `list`,
+     `metrics`, `related`). The host validates each request, runs it against the current
+     cluster snapshot (and `pods/log` on a live cluster), shows a tool card per call with its
+     target, status and a short result preview, then sends the results back into the same DSH
+     session automatically. Up to six automatic tool rounds run per operator prompt; Cancel
+     aborts a round in flight and discards its results. Tool output is bounded to 6,000
+     characters per call, Secrets are redacted for `get`, and the list tool is capped at 50
+     objects. The model never chooses a URL or an arbitrary API path.
+   - **Diagnostic presets.** An empty transcript offers four one-click prompts: why the
+     selected Pod is unhealthy, a summary of Warning events, what depends on the selected
+     object, and what is restarting or failing. They are ordinary prompts that use the same
+     context and tool loop.
 5. An action in the reply is rendered as a **Proposed · delete Pod payments/api-7f9c** card:
    - the first click on **Review & apply** moves it into a pending state (the button becomes
      **Confirm write**).
    - the second click on **Confirm write** lets the host execute it; a live cluster gets a real
-     `DELETE` or merge-patch, the simulator only changes its in-memory store and says so.
+     `DELETE`, merge-patch or `PUT`, the simulator only changes its in-memory store and says so.
+   - an `apply` proposal additionally shows a unified diff of the proposed manifest against the
+     live object (status and managed fields excluded, Secrets redacted) before the first click.
 6. After a successful run the card is marked `applied` and a status-bar toast shows the result.
    When the API refuses, the card is marked `failed` and shows the server's error — it is never
    marked as success — and the card keeps a `Retry` so the target can be corrected and retried.
@@ -174,6 +189,10 @@ Allowed actions (everything else is refused):
 | `delete` | Pod / Job / CronJob / Deployment / StatefulSet / DaemonSet / ReplicaSet / Service / Ingress / ConfigMap / Secret | deletes; cannot be retracted |
 | `restart` | Deployment / StatefulSet / DaemonSet | patches `kubectl.kubernetes.io/restartedAt` |
 | `scale` | Deployment / StatefulSet | patches the `/scale` subresource, 0–1000 |
+| `apply` | Deployment / StatefulSet / DaemonSet / Service / ConfigMap / Ingress / Job / CronJob / Pod | full manifest in `manifest`; the host validates kind/name/namespace, takes `uid`, `resourceVersion` and `creationTimestamp` from the live object, strips `status`, diffs, then PUTs |
+| `rollback` | Deployment | restores the previous revision, or the `revision` number named in the proposal, from the ReplicaSet history |
+| `cordon` / `uncordon` | Node | patches `spec.unschedulable` |
+| `drain` | Node | cordons the node and evicts controller-owned Pods through the `policy/v1` eviction API; DaemonSet Pods, mirror Pods and Pods without a controller owner are skipped and counted |
 
 ## 4. Safety and boundaries (read this)
 
@@ -209,6 +228,12 @@ Allowed actions (everything else is refused):
   and resumes that DSH session for follow-up prompts, while **New chat** starts a fresh session
   id. The reader only interprets `user/message` and `assistant/message` text and reasoning
   events, ignores unknown events, and refuses logs over 16 MiB compressed or 24 MiB decoded.
+  Follow-up prompts carrying host tool results are prefixed with `=== CAIRN TOOL RESULTS ===`
+  and are not counted as operator prompts or shown as user bubbles.
+- **Tool results are an emission too.** Log lines, events and object YAML returned by a tool
+  call are sent back to the configured model endpoint in the next request; they are bounded and
+  Secrets are redacted, but ConfigMaps, logs and events can contain sensitive data. Tool output
+  is never written to a manifest or a log file by the host.
 - **Session logs can contain context.** DSH's JSONL logs record the assembled request; if you
   paste a ConfigMap, a Secret (redacted), an event or a log into the prompt, it may land in that
   directory. Treat it as sensitive and clear `%LOCALAPPDATA%\Cairn\ai\dsh-home` periodically if
@@ -217,9 +242,11 @@ Allowed actions (everything else is refused):
 ## 5. Not implemented yet
 
 - **Concurrent requests**: only one prompt at a time; cancelling replaces the child process and
-  keeps the DSH session id.
-- **The model calling tools directly**: the model can only return structured action proposals,
-  it cannot run `kubectl` itself.
+  keeps the DSH session id. A read-only tool round occupies the same single turn slot.
+- **The model executing commands**: the model cannot call `kubectl` or a shell, and it cannot
+  choose arbitrary API paths. It can only request the six named read-only tools above (which the
+  host validates and executes) and propose the whitelisted mutations, each of which still needs
+  two operator clicks.
 - **Automatic application**: there is no "always allow" switch; every write needs two clicks.
 - **Third-party custom chat UI**: `cairn.chat` is a host renderer, and P1 does not load GPUI
   code for extensions.
@@ -238,6 +265,13 @@ CAIRN_AI_ECHO=1 CAIRN_AI_PROMPT="Why is this pod failing?" \
 CAIRN_AI_DRAFT="@ledger" CAIRN_PANE=ai ./dist/Cairn.exe
 CAIRN_AI_ECHO=1 CAIRN_AI_ECHO_DELAY_MS=150 \
   CAIRN_AI_PROMPT="Explain the failure" CAIRN_PANE=ai ./dist/Cairn.exe
+
+# offline tool loop and a specific action card (JSON placed in the fence)
+CAIRN_AI_ECHO=1 CAIRN_PANE=ai \
+  CAIRN_AI_PROMPT="Why is this pod failing?" \
+  CAIRN_AI_ECHO_TOOL='{"tool":"events","namespace":"payments"}' \
+  CAIRN_AI_ECHO_ACTION='{"action":"cordon","resource":"Node","name":"node-1"}' \
+  ./dist/Cairn.exe
 ```
 
 With `CAIRN_AI_ECHO=1` the panel state shows `echo (offline)` and the reply is explicitly

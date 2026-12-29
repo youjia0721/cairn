@@ -74,6 +74,35 @@ pub fn previous_revision(deployment: &Resource, replicasets: &[Resource]) -> Opt
     best
 }
 
+/// The history entry to restore: one explicit revision when the operator (or
+/// the assistant) named one, otherwise the previous revision.
+pub fn target_revision(
+    deployment: &Resource,
+    replicasets: &[Resource],
+    wanted: Option<i64>,
+) -> Option<Revision> {
+    let Some(wanted) = wanted else {
+        return previous_revision(deployment, replicasets);
+    };
+    if deployment.kind != "Deployment" || wanted < 1 {
+        return None;
+    }
+    replicasets.iter().find_map(|replicaset| {
+        if replicaset.kind != "ReplicaSet" || !owned_by(replicaset, deployment) {
+            return None;
+        }
+        if revision_of(replicaset) != Some(wanted) {
+            return None;
+        }
+        let template = replicaset.raw.get("spec")?.get("template")?.clone();
+        Some(Revision {
+            revision: wanted,
+            name: replicaset.name.clone(),
+            template,
+        })
+    })
+}
+
 /// `ownerReferences` is the only link the garbage collector trusts, so it is the
 /// only one a rollback should trust. A name prefix alone can match a ReplicaSet
 /// that belongs to a different Deployment.
@@ -457,5 +486,43 @@ mod tests {
         let taken = ["migrate-rerun".to_string()];
         let name = unique_job_name("migrate", &|candidate| taken.iter().any(|t| t == candidate));
         assert_eq!(name, "migrate-rerun-2");
+    }
+
+    #[test]
+    fn target_revision_accepts_an_explicit_number_and_rejects_unknown_ones() {
+        let deploy = deployment("d1", 3);
+        let rs = |rev: i64, uid: &str| {
+            resource(
+                "ReplicaSet",
+                json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "metadata": {
+                        "name": format!("web-{rev}"),
+                        "namespace": "shop",
+                        "uid": uid,
+                        "annotations": {REVISION_ANNOTATION: rev.to_string()},
+                        "ownerReferences": [
+                            {"kind": "Deployment", "name": "web", "uid": "d1", "controller": true}
+                        ],
+                    },
+                    "spec": {
+                        "template": {
+                            "spec": {"containers": [{"name": "web", "image": format!("web:{rev}")}]}
+                        }
+                    },
+                }),
+            )
+        };
+        let history = vec![rs(1, "rs1"), rs(2, "rs2")];
+        assert_eq!(
+            target_revision(&deploy, &history, None).map(|revision| revision.revision),
+            Some(2)
+        );
+        let explicit = target_revision(&deploy, &history, Some(1)).expect("revision 1");
+        assert_eq!(explicit.revision, 1);
+        assert_eq!(explicit.name, "web-1");
+        assert!(target_revision(&deploy, &history, Some(9)).is_none());
+        assert!(target_revision(&deploy, &history, Some(0)).is_none());
     }
 }
