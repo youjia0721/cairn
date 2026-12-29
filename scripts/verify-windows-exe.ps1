@@ -14,7 +14,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Path,
     [string]$ExpectedVersion = '',
-    [int]$TimeoutSeconds = 20
+    [int]$TimeoutSeconds = 20,
+    [switch]$RequireSignature
 )
 
 $ErrorActionPreference = 'Stop'
@@ -88,4 +89,12 @@ try {
     Write-Host "verified $exe -> $actual (Common Controls v6 manifest present)"
 } finally {
     $process.Dispose()
+}
+
+if ($RequireSignature) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $exe
+    if ($signature.Status -ne 'Valid') {
+        throw "Authenticode signature check failed for $exe`: $($signature.Status) $($signature.StatusMessage)"
+    }
+    Write-Host "Authenticode: Valid ($($signature.SignerCertificate.Subject))"
 }

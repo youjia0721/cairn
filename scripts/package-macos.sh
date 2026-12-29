@@ -82,10 +82,25 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # Ad-hoc signature. Apple Silicon refuses to execute unsigned arm64 code, and a
 # broken bundle signature makes the app fail at launch rather than at download.
-# This is not notarisation: Gatekeeper still warns until the quarantine bit is
-# removed, which the release notes say explicitly.
-codesign --force --deep --sign - "$APP"
-codesign --verify --deep --strict "$APP"
+# When CAIRN_SIGN_IDENTITY is set (a "Developer ID Application: …" identity in
+# the keychain) the bundle is signed with hardened runtime instead; that is the
+# only mode that can be notarized.
+SIGN_IDENTITY="${CAIRN_SIGN_IDENTITY:-}"
+if [ -n "$SIGN_IDENTITY" ]; then
+  echo "package-macos: signing with $SIGN_IDENTITY (hardened runtime)"
+  # Sign the Mach-O payload inside-out: Python, its extension modules and then
+  # the main executable and bundle. Hardened runtime is required for notarization.
+  while IFS= read -r -d '' nested; do
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$nested"
+  done < <(find "$APP/Contents/Resources/runtime" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -111 \) -print0)
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/Cairn"
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+  codesign --verify --deep --strict --verbose=2 "$APP"
+else
+  echo "package-macos: CAIRN_SIGN_IDENTITY is not set; ad-hoc signing (not notarized)"
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --deep --strict "$APP"
+fi
 
 # A bare .app in an archive is not how macOS apps are distributed. Stage the
 # bundle beside a symlink to /Applications: once the DMG is mounted, Finder
@@ -124,5 +139,35 @@ if [ "$created" -ne 1 ]; then
 fi
 rm -rf "$STAGE"
 
+if [ -n "$SIGN_IDENTITY" ]; then
+  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+  notarized=0
+  if [ -n "${CAIRN_NOTARY_PROFILE:-}" ]; then
+    echo "package-macos: notarizing with keychain profile $CAIRN_NOTARY_PROFILE"
+    xcrun notarytool submit "$DMG" --keychain-profile "$CAIRN_NOTARY_PROFILE" --wait
+    notarized=1
+  elif [ -n "${CAIRN_NOTARY_APPLE_ID:-}" ] && [ -n "${CAIRN_NOTARY_TEAM_ID:-}" ] && [ -n "${CAIRN_NOTARY_PASSWORD:-}" ]; then
+    echo "package-macos: notarizing with Apple ID $CAIRN_NOTARY_APPLE_ID"
+    xcrun notarytool submit "$DMG" \
+      --apple-id "$CAIRN_NOTARY_APPLE_ID" \
+      --team-id "$CAIRN_NOTARY_TEAM_ID" \
+      --password "$CAIRN_NOTARY_PASSWORD" --wait
+    notarized=1
+  else
+    echo "package-macos: notarization credentials are not set; the DMG is signed but NOT notarized" >&2
+  fi
+  if [ "$notarized" -eq 1 ]; then
+    xcrun stapler staple "$DMG"
+    xcrun stapler validate "$DMG"
+    # Staple the bundle too while it is still on disk so a copy dragged out of
+    # the DMG also carries the ticket for offline Gatekeeper checks.
+    xcrun stapler staple "$APP" || true
+    echo "package-macos: notarized and stapled"
+  fi
+fi
+
 echo "package-macos: wrote $APP"
 echo "package-macos: wrote $DMG ($(du -h "$DMG" | cut -f1))"
+if [ -n "$SIGN_IDENTITY" ]; then
+  codesign -dv --verbose=2 "$APP" 2>&1 | grep -E "Authority|TeamIdentifier|flags" || true
+fi

@@ -11,6 +11,18 @@ use gpui_kit::assets::IconName;
 
 use crate::app::Cairn;
 
+/// What the Settings → Updates section is doing. The state lives in the view
+/// because a check or a download outlives a single frame.
+#[derive(Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    Checked(crate::update::CheckResult),
+    Downloading(String),
+    Prepared(crate::update::PreparedUpdate),
+    Error(String),
+}
+
 pub struct SettingsView {
     workbench: WeakEntity<Cairn>,
     #[allow(dead_code)]
@@ -32,6 +44,9 @@ pub struct SettingsView {
     file_input: Entity<TextBox>,
     /// One alias editor per discovered context, keyed by context name.
     alias_inputs: Vec<(String, Entity<TextBox>)>,
+    update_channel: crate::update::Channel,
+    update_check_on_startup: bool,
+    update_state: UpdateState,
 }
 
 impl SettingsView {
@@ -81,7 +96,403 @@ impl SettingsView {
             files: docs,
             file_input,
             alias_inputs,
+            update_channel: crate::update::Channel::from_id(&crate::prefs::update_channel()),
+            update_check_on_startup: crate::prefs::update_check_on_startup(),
+            update_state: UpdateState::Idle,
         }
+    }
+
+    fn check_updates(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading(_)
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        cx.notify();
+        let channel = self.update_channel;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::update::check(channel) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.update_state = match result {
+                    Ok(check) => UpdateState::Checked(check),
+                    Err(error) => UpdateState::Error(error),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_update(
+        &mut self,
+        release: crate::update::ReleaseInfo,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        if matches!(
+            self.update_state,
+            UpdateState::Downloading(_) | UpdateState::Prepared(_)
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Downloading(release.version.clone());
+        cx.notify();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::update::prepare(&release) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.update_state = match result {
+                    Ok(prepared) => UpdateState::Prepared(prepared),
+                    Err(error) => UpdateState::Error(error),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn launch_prepared(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let UpdateState::Prepared(prepared) = &self.update_state else {
+            return;
+        };
+        let version = prepared.version.clone();
+        match crate::update::launch(prepared) {
+            Ok(()) => {
+                #[cfg(windows)]
+                {
+                    // The installer was verified and started with /VERYSILENT;
+                    // release the files it is about to replace.
+                    self.update_state = UpdateState::Error(format!(
+                        "Cairn {version} installer started. Cairn is closing so the update can finish."
+                    ));
+                    cx.notify();
+                    cx.defer(|cx| cx.quit());
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    self.update_state = UpdateState::Error(format!(
+                        "Cairn {version} disk image opened. Drag Cairn into Applications, then relaunch."
+                    ));
+                    cx.notify();
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
+                {
+                    let _ = version;
+                }
+            }
+            Err(error) => {
+                self.update_state = UpdateState::Error(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_section(
+        &self,
+        p: cairn_ui::theme::Palette,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let current = env!("CARGO_PKG_VERSION");
+        let mut rows: Vec<AnyElement> = Vec::new();
+        rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(section_title("Updates"))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child(format!(
+                            "Running Cairn v{current}. Update checks read public GitHub release \
+                             metadata only; downloads are verified against the release's SHA-256 \
+                             checksums before anything runs."
+                        )),
+                )
+                .into_any_element(),
+        );
+
+        let channel_label = |channel: crate::update::Channel, active: bool, cx: &mut gpui_kit::Context<SettingsView>| {
+            let id = if channel == crate::update::Channel::Beta {
+                "update-channel-beta"
+            } else {
+                "update-channel-stable"
+            };
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(if active { p.accent } else { p.border })
+                .when(active, |el| el.bg(p.accent_soft))
+                .cursor_pointer()
+                .hover(|style| style.opacity(0.85))
+                .text_size(px(10.5))
+                .text_color(if active { p.accent } else { p.text_muted })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.update_channel = channel;
+                        crate::prefs::set_update_channel(channel.id());
+                        this.update_state = UpdateState::Idle;
+                        cx.notify();
+                    }),
+                )
+                .child(channel.label())
+                .into_any_element()
+        };
+        let startup_toggle = self.update_check_on_startup;
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child("Channel"),
+                )
+                .child(channel_label(crate::update::Channel::Stable, self.update_channel == crate::update::Channel::Stable, cx))
+                .child(channel_label(crate::update::Channel::Beta, self.update_channel == crate::update::Channel::Beta, cx))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("update-startup-toggle")
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(p.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .text_size(px(10.5))
+                        .text_color(if startup_toggle { p.success } else { p.text_faint })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.update_check_on_startup = !this.update_check_on_startup;
+                                crate::prefs::set_update_check_on_startup(this.update_check_on_startup);
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!(
+                            "Check at startup · {}",
+                            if startup_toggle { "on" } else { "off" }
+                        )),
+                )
+                .into_any_element(),
+        );
+
+        let busy = matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading(_)
+        );
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(update_button(
+                    "update-check-now",
+                    if busy { "Checking…" } else { "Check now" },
+                    false,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        if matches!(this.update_state, UpdateState::Idle | UpdateState::Error(_) | UpdateState::Checked(_)) {
+                            this.check_updates(cx);
+                        }
+                    }),
+                ))
+                .into_any_element(),
+        );
+
+        match &self.update_state {
+            UpdateState::Idle => {}
+            UpdateState::Checking => rows.push(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(format!(
+                        "Checking the {} channel…",
+                        self.update_channel.label()
+                    ))
+                    .into_any_element(),
+            ),
+            UpdateState::Error(error) => rows.push(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.danger)
+                    .child(error.clone())
+                    .into_any_element(),
+            ),
+            UpdateState::Downloading(version) => rows.push(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(format!(
+                        "Downloading the v{version} installer and verifying its SHA-256…"
+                    ))
+                    .into_any_element(),
+            ),
+            UpdateState::Prepared(prepared) => {
+                rows.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.success)
+                                .child(format!(
+                                    "v{} downloaded and verified (SHA-256 {}…).",
+                                    prepared.version,
+                                    &prepared.sha256[..16]
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(update_button(
+                                    "update-launch",
+                                    if cfg!(windows) {
+                                        "Install and restart"
+                                    } else {
+                                        "Open disk image"
+                                    },
+                                    true,
+                                    p,
+                                    cx.listener(|this, _, _, cx| this.launch_prepared(cx)),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(p.text_faint)
+                                        .child(format!("staged at {}", prepared.path.display())),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+            UpdateState::Checked(check) => {
+                let Some(release) = check.latest.clone() else {
+                    rows.push(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .child(format!(
+                                "No releases were found on the {} channel.",
+                                self.update_channel.label()
+                            ))
+                            .into_any_element(),
+                    );
+                    return update_section_wrap(rows);
+                };
+                if !check.update_available {
+                    rows.push(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.success)
+                            .child(format!(
+                                "Cairn v{} is up to date (newest on {}: v{}).",
+                                check.current,
+                                self.update_channel.label(),
+                                release.version
+                            ))
+                            .into_any_element(),
+                    );
+                    return update_section_wrap(rows);
+                }
+                let notes = release.summary();
+                let asset = crate::update::platform_asset(&release).cloned();
+                let size_line = asset
+                    .as_ref()
+                    .map(|asset| format!(", {:.1} MB", asset.size as f64 / 1_048_576.0))
+                    .unwrap_or_default();
+                rows.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .p(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(p.elevated)
+                        .border_1()
+                        .border_color(p.accent_soft)
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .child(format!(
+                                    "v{} is available (published {}{size_line})",
+                                    release.version,
+                                    release.published_date()
+                                )),
+                        )
+                        .when(!notes.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child(notes),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .when_some(asset, |el, _asset| {
+                                    let release = release.clone();
+                                    el.child(update_button(
+                                        "update-install",
+                                        if cfg!(windows) {
+                                            "Download & install"
+                                        } else {
+                                            "Download disk image"
+                                        },
+                                        true,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.install_update(release.clone(), cx);
+                                        }),
+                                    ))
+                                })
+                                .child({
+                                    let url = release.html_url.clone();
+                                    update_button(
+                                        "update-release-page",
+                                        "Open release page",
+                                        false,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Err(error) = crate::update::open_url(&url) {
+                                                this.update_state = UpdateState::Error(error);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                }),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        update_section_wrap(rows)
     }
 
     /// Replace the file list and re-read discovery. The preference write is
@@ -1003,6 +1414,8 @@ impl Render for SettingsView {
                     )),
             );
 
+        let updates = self.update_section(p, cx);
+
         div()
             .id("settings-scroll")
             .occlude()
@@ -1047,12 +1460,56 @@ impl Render for SettingsView {
                     .child(divider())
                     .child(debugging)
                     .child(divider())
+                    .child(updates)
+                    .child(divider())
                     .child(shortcuts)
                     .child(divider())
                     .child(about),
             )
             .into_any_element()
     }
+}
+
+fn update_section_wrap(rows: Vec<AnyElement>) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .children(rows)
+        .into_any_element()
+}
+
+fn update_button(
+    id: &'static str,
+    label: impl Into<gpui_kit::SharedString>,
+    primary: bool,
+    p: cairn_ui::theme::Palette,
+    on_click: impl Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    let label: gpui_kit::SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .hover(|style| style.opacity(0.85))
+        .text_size(px(10.5))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .when(primary, |el| el.bg(p.accent).text_color(p.bg))
+        .when(!primary, |el| {
+            el.bg(p.panel)
+                .border_1()
+                .border_color(p.border)
+                .text_color(p.text)
+        })
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label.to_string())
+        .into_any_element()
 }
 
 trait CloneForUpdate {

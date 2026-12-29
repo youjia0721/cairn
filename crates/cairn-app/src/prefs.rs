@@ -42,6 +42,10 @@ struct Prefs {
     debug_image: String,
     /// Default image for node-shell pods.
     node_shell_image: String,
+    /// Release channel the in-app update check watches: `stable` or `beta`.
+    update_channel: String,
+    /// Whether the update check runs once shortly after startup.
+    update_check_on_startup: bool,
 }
 
 impl Default for Prefs {
@@ -62,6 +66,8 @@ impl Default for Prefs {
             rail_expanded: true,
             debug_image: crate::prefs::DEFAULT_DEBUG_IMAGE.to_string(),
             node_shell_image: crate::prefs::DEFAULT_NODE_SHELL_IMAGE.to_string(),
+            update_channel: "stable".to_string(),
+            update_check_on_startup: true,
         }
     }
 }
@@ -178,6 +184,21 @@ fn decode(text: &str) -> Prefs {
         .filter(|image| !image.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| DEFAULT_NODE_SHELL_IMAGE.to_string());
+    prefs.update_channel = value
+        .get("update_channel")
+        .and_then(|channel| channel.as_str())
+        .map(|channel| {
+            if channel.eq_ignore_ascii_case("beta") {
+                "beta".to_string()
+            } else {
+                "stable".to_string()
+            }
+        })
+        .unwrap_or_else(|| "stable".to_string());
+    prefs.update_check_on_startup = value
+        .get("update_check_on_startup")
+        .and_then(|check| check.as_bool())
+        .unwrap_or(true);
     if let Some(aliases) = value.get("cluster_aliases").and_then(|a| a.as_object()) {
         for (context, alias) in aliases {
             if let Some(alias) = alias.as_str().map(str::trim).filter(|a| !a.is_empty()) {
@@ -305,6 +326,14 @@ fn encode(prefs: &Prefs) -> String {
     document.insert(
         "node_shell_image".into(),
         serde_json::Value::String(prefs.node_shell_image.clone()),
+    );
+    document.insert(
+        "update_channel".into(),
+        serde_json::Value::String(prefs.update_channel.clone()),
+    );
+    document.insert(
+        "update_check_on_startup".into(),
+        serde_json::Value::Bool(prefs.update_check_on_startup),
     );
     if !prefs.cluster_aliases.is_empty() {
         let aliases: serde_json::Map<String, serde_json::Value> = prefs
@@ -609,6 +638,41 @@ pub fn set_node_shell_image(image: &str) {
     save(&prefs);
 }
 
+pub fn update_channel() -> String {
+    store()
+        .lock()
+        .map(|prefs| prefs.update_channel.clone())
+        .unwrap_or_else(|_| "stable".to_string())
+}
+
+pub fn set_update_channel(channel: &str) {
+    let channel = if channel.eq_ignore_ascii_case("beta") {
+        "beta"
+    } else {
+        "stable"
+    };
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    prefs.update_channel = channel.to_string();
+    save(&prefs);
+}
+
+pub fn update_check_on_startup() -> bool {
+    store()
+        .lock()
+        .map(|prefs| prefs.update_check_on_startup)
+        .unwrap_or(true)
+}
+
+pub fn set_update_check_on_startup(enabled: bool) {
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    prefs.update_check_on_startup = enabled;
+    save(&prefs);
+}
+
 pub fn reset_columns(kind: &str) {
     let Ok(mut prefs) = store().lock() else {
         return;
@@ -654,6 +718,21 @@ mod tests {
         assert_eq!(again.detail_width, 580.0);
         assert_eq!(again.ai_width, 520.0);
         assert_eq!(again.column_widths["Pod"]["Name"], 280.0);
+    }
+
+    #[test]
+    fn update_preferences_default_and_round_trip() {
+        let defaults = decode("{}");
+        assert_eq!(defaults.update_channel, "stable");
+        assert!(defaults.update_check_on_startup);
+        let prefs = decode(r#"{"update_channel":"Beta","update_check_on_startup":false}"#);
+        assert_eq!(prefs.update_channel, "beta");
+        assert!(!prefs.update_check_on_startup);
+        let again = decode(&encode(&prefs));
+        assert_eq!(again.update_channel, "beta");
+        assert!(!again.update_check_on_startup);
+        let weird = decode(r#"{"update_channel":"nightly-xyz"}"#);
+        assert_eq!(weird.update_channel, "stable");
     }
 
     #[test]

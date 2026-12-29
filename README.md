@@ -21,7 +21,7 @@ different is *how it is assembled*, and that difference is visible in daily use:
 |---|---|
 | **Composable by construction** | Every panel, terminal and port-forward is a component fiber with a declared dependency and a reversible teardown. Disable the cluster component and the whole interface retires itself in order; enable it and everything comes back — without restarting the process. |
 | **Low latency by architecture** | Native Rust + GPU rendering, virtualised lists, repaint gated on a version number, and cluster I/O kept off the UI thread. The interface stays responsive while a cluster is slow or unreachable. |
-| **A BYOK AI that can see your cluster** | Bring your own key, pick one of four API protocols, attach real objects with `@`, and let the assistant propose `delete` / `restart` / `scale` as actions you confirm. Replies support mouse text selection and copy, and every fenced code block has its own Copy button. The key never leaves Windows Credential Manager. |
+| **A BYOK AI that can see your cluster** | Bring your own key, pick one of four API protocols, attach real objects with `@`, and let the assistant read logs, events, objects, metrics and relationships before answering. It can propose `delete` / `restart` / `scale` / `apply` / `rollback` / `cordon` / `uncordon` / `drain` as actions you confirm. Replies support mouse text selection and copy, and every fenced code block has its own Copy button. The key never leaves Windows Credential Manager. |
 
 ---
 
@@ -98,6 +98,14 @@ process.
 - **It can read the object you mean.** Type `@` to attach a resource by name, namespace or kind;
   the attached YAML travels with the question, with Secrets redacted. With nothing attached,
   Cairn sends a cluster summary, unhealthy pods and Warning events.
+- **It gathers evidence before it answers.** Six host-run read-only tools — `logs`, `events`,
+  `get`, `list`, `metrics`, `related` — let the model pull the missing facts: current and
+  previous container logs, Warning events, live object YAML (Secrets redacted), a bounded list,
+  CPU/memory samples, and the owner chain, Services, Ingress backends, PVCs and Node around an
+  object. Each call appears as a tool card with its target, status and result preview; the loop
+  is capped at four calls per round and six rounds per prompt, and Cancel aborts a round in
+  flight. Empty transcripts offer one-click diagnostic prompts (why a Pod is unhealthy, what
+  depends on this, what is restarting, recent Warning events).
 - **Streaming, with the work shown.** Reasoning streams into a separate muted block, the answer
   renders as Markdown (headings, lists, tables, code, inline emphasis), and a failed request
   shows the HTTP status and message from your gateway instead of an empty bubble. The transcript
@@ -114,10 +122,14 @@ process.
 - **Conversations survive restarts.** The dock's History list reopens past DSH sessions (first
   prompt as title, age and prompt count) into the transcript and resumes that session for
   follow-up prompts; New chat starts a fresh one.
-- **Actions are proposals, not surprises.** The model may only propose `delete`, `restart` or
-  `scale`, rendered as cards and as a persistent banner above the composer. The first click arms,
-  the second executes. Writes against a live cluster are real API calls, and the interface
-  states plainly that they cannot be undone.
+- **Actions are proposals, not surprises.** The model may only propose `delete`, `restart`,
+  `scale`, `apply`, `rollback`, `cordon`, `uncordon` or `drain`, rendered as cards and as a
+  persistent banner above the composer. The first click arms, the second executes. An `apply`
+  card shows a unified diff of the proposed manifest against the live object before arming, and
+  the host takes `uid`, `resourceVersion` and `creationTimestamp` from the live object rather
+  than from the model. `drain` evicts only controller-owned Pods and reports how many DaemonSet,
+  mirror or standalone Pods it skipped. Writes against a live cluster are real API calls, and
+  the interface states plainly that they cannot be undone.
 - **A dock you can size, in the language you type.** Drag its left edge to resize; the width is
   remembered. Text fields register an IME handler, so Chinese (and other IME) input composes and
   commits instead of dropping characters.
@@ -280,9 +292,12 @@ Download the **Windows x64 setup** asset from
 - Installs per user into `%LOCALAPPDATA%\Programs\Cairn` — no administrator rights, no UAC.
 - Start-menu shortcut, optional desktop shortcut, uninstaller in *Apps & features*.
 - About 250 MB installed; the bundled CPython runtime for the AI panel is most of it.
-- Requirements: **Windows 10 or 11, x64**. Rust, Python and `kubectl` are not required to start.
+- Requires: **Windows 10 or 11, x64**. Rust, Python and `kubectl` are not required to start.
   Cairn ships its own Python and reaches for `kubectl` / `helm` only for exec, port-forward and
   Helm writes, saying so plainly when they are missing.
+- Release artifacts are Authenticode-signed when the repository has the signing secrets
+  configured (see [docs/RELEASING.md](docs/RELEASING.md#code-signing-and-notarization)); without
+  them the installer is unsigned and SmartScreen may ask before running it.
 
 ### macOS (Apple Silicon)
 
@@ -290,16 +305,32 @@ Download `Cairn-0.1.7-macos-arm64.dmg`, open it, and drag `Cairn.app` onto the
 **Applications** shortcut in the mounted window. Requires **macOS 14 or newer** on
 Apple Silicon (the bundled DSH runtime declares `macosx_14_0_arm64`).
 
-This build is ad-hoc signed but **not notarised**, so Gatekeeper blocks a plain double-click on
-first launch. Either right-click the app and choose **Open**, or clear the attribute once:
+macOS bundles come from the `macOS` GitHub workflow, which compiles, packages and signs on an
+Apple runner. When the repository has the Apple signing and notary secrets configured (see
+[docs/RELEASING.md](docs/RELEASING.md#code-signing-and-notarization)) the bundle is signed with
+a Developer ID Application certificate, hardened runtime, and the DMG is notarised and stapled,
+so Gatekeeper accepts a plain double-click. Without those secrets the build is ad-hoc signed and
+**not notarised**, and Gatekeeper blocks the first launch: either right-click the app and choose
+**Open**, or clear the attribute once:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Cairn.app
 ```
 
-macOS bundles come from the `macOS` GitHub workflow, which compiles, packages and ad-hoc signs
-on an Apple runner. `kubectl` and `helm` are still needed for exec, port forwarding and Helm
-writes, exactly as on Windows.
+`kubectl` and `helm` are still needed for exec, port forwarding and Helm writes, exactly as on
+Windows.
+
+### Keeping Cairn current
+
+**Settings → Updates** checks the project's GitHub Releases for the chosen channel — **Stable**
+ignores prereleases, **Beta** includes them — and compares the newest tag with the running
+version. The check also runs once shortly after startup and can be turned off there. When an
+update exists, Cairn shows its notes and size; **Download & install** (macOS: **Download disk
+image**) fetches the installer and first verifies its SHA-256 against the release's checksum
+file, refusing and deleting the download on any mismatch. On Windows the verified setup is then
+started with `/VERYSILENT` and Cairn exits so the files can be replaced; on macOS the verified
+DMG is opened for the final drag into Applications. An update-available chip in the status bar
+opens the same page.
 
 ### Portable
 
@@ -325,8 +356,10 @@ The release procedure — including why `target/` can grow to tens of gigabytes,
 ### First run
 
 Cairn connects to the `current-context` in your kubeconfig at startup, like `kubectl`. With no
-context it starts **disconnected** and says why, rather than inventing a cluster. To explore the
-interface without one, ask for the simulated cluster explicitly:
+context it starts **disconnected** and says why, rather than inventing a cluster; the overview
+shows a first-run panel with **Start the simulated cluster**, **Open settings** and **Re-check
+kubeconfig**, so a fresh install has a one-click way into either a demo or a real cluster. To
+explore the interface without one from a terminal, ask for the simulated cluster explicitly:
 
 ```bash
 CAIRN_CONNECT=demo ./dist/Cairn.exe
@@ -394,7 +427,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-287 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+308 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and

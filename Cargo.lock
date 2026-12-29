@@ -782,6 +782,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]
@@ -798,6 +799,8 @@ dependencies = [
  "log",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
+ "ureq",
  "vt100",
 ]
 

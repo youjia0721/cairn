@@ -131,6 +131,9 @@ pub struct Cairn {
     counter: usize,
     /// Kubeconfig contexts, refreshed whenever the cluster menu opens.
     contexts: Vec<cairn_kube::kubeconfig::KubeContext>,
+    /// Newest release found by the startup update check, shown in the status
+    /// bar and in Settings → Updates. `None` until a check reports one.
+    pending_update: Option<crate::update::ReleaseInfo>,
     /// Every open cluster session, including the active one.
     sessions: Vec<SessionSlot>,
     active_session: usize,
@@ -575,6 +578,7 @@ impl Cairn {
             last_status: 0,
             counter: 0,
             contexts,
+            pending_update: None,
             sessions,
             active_session: 0,
             _ticker: ticker,
@@ -686,6 +690,50 @@ impl Cairn {
                 .detach();
             }
         }
+        // Release check: one background request shortly after startup when the
+        // operator left it on. It never blocks the window, never runs in tests
+        // or against CAIRN_CONFIG_DIR scratch profiles unless asked, and a
+        // failure is only logged (startup.log), not shown as an error.
+        let explicit_check = std::env::var("CAIRN_UPDATE_DELAY_MS").is_ok();
+        let scratch_profile = std::env::var_os("CAIRN_CONFIG_DIR").is_some();
+        if (explicit_check
+            || (crate::prefs::update_check_on_startup() && !scratch_profile))
+            && std::env::var("CAIRN_NO_UPDATE_CHECK").is_err()
+        {
+            let weak = cx.entity().downgrade();
+            let delay_ms = std::env::var("CAIRN_UPDATE_DELAY_MS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(3000);
+            let channel = crate::update::Channel::from_id(&crate::prefs::update_channel());
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { crate::update::check(channel) })
+                    .await;
+                let _ = weak.update(cx, |this, cx| match result {
+                    Ok(check) if check.update_available => {
+                        if let Some(release) = check.latest {
+                            let version = release.version.clone();
+                            this.pending_update = Some(release);
+                            this.toast(
+                                format!("Update v{version} is available · Settings → Updates"),
+                                1,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => crate::startup::note(format!("update check: {error}")),
+                });
+            })
+            .detach();
+        }
+
         // Only an explicit request that matched nothing needs a word: the
         // disconnected state is already visible in the pill and the overview.
         if let Some(message) = notice {
@@ -1135,6 +1183,46 @@ impl Cairn {
         cx.notify();
     }
 
+    /// Re-run kubeconfig discovery without restarting Cairn. The first-run
+    /// panel offers it after the operator edits `~/.kube/config` or KUBECONFIG.
+    pub fn reload_kubeconfig(&mut self, cx: &mut Context<Self>) {
+        let discovery = cairn_kube::kubeconfig::discover_report();
+        for error in &discovery.errors {
+            eprintln!("cairn: kubeconfig: {error}");
+        }
+        self.contexts = discovery.contexts;
+        let found = self.contexts.len();
+        let current = cairn_kube::kubeconfig::current_context_name()
+            .or_else(|| self.contexts.first().map(|context| context.name.clone()));
+        if let Some(context) = current.and_then(|name| {
+            self.contexts
+                .iter()
+                .find(|context| context.name == name)
+                .cloned()
+        }) {
+            let name = context.name.clone();
+            self.toast(
+                format!("kubeconfig reloaded · connecting to {name}"),
+                1,
+                cx,
+            );
+            self.connect(cairn_kube::ClusterSource::from_context(&context), cx);
+            return;
+        }
+        let message = if found == 0 {
+            match discovery.errors.first() {
+                Some(error) => format!("kubeconfig reloaded · {error}"),
+                None => "kubeconfig reloaded · still no contexts. Check KUBECONFIG or ~/.kube/config, then try again.".into(),
+            }
+        } else {
+            format!(
+                "kubeconfig reloaded · {found} context(s) found; choose one from the cluster menu"
+            )
+        };
+        self.toast(message, if found == 0 { 2 } else { 1 }, cx);
+        cx.notify();
+    }
+
     pub fn cluster(&self) -> Option<ClusterHandle> {
         self.workspace.cluster()
     }
@@ -1307,6 +1395,70 @@ impl Cairn {
             }
         }
         None
+    }
+
+    /// Validate an `apply` proposal against the live object and prepare the
+    /// PUT body: identity and version fields come from the live object so the
+    /// model cannot rename, re-namespace or conflict with another writer.
+    fn apply_document(
+        resource: &cairn_kube::object::Resource,
+        action: &ActionProposal,
+    ) -> Result<serde_json::Value, String> {
+        if action.name != resource.name {
+            return Err("apply target name does not match the live object".into());
+        }
+        let mut document = action.manifest_document()?;
+        if document.get("apiVersion").and_then(|v| v.as_str()).is_none() {
+            return Err("apply manifest is missing apiVersion".into());
+        }
+        if document.get("kind").and_then(|v| v.as_str()) != Some(resource.kind) {
+            return Err(format!(
+                "apply manifest kind does not match {}",
+                resource.kind
+            ));
+        }
+        let metadata = document
+            .get_mut("metadata")
+            .and_then(|value| value.as_object_mut())
+            .ok_or_else(|| "apply manifest is missing metadata".to_string())?;
+        if metadata.get("name").and_then(|value| value.as_str()) != Some(resource.name.as_str()) {
+            return Err("apply manifest name does not match the target".into());
+        }
+        let manifest_ns = metadata
+            .get("namespace")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        match resource.namespace.as_deref() {
+            Some(namespace) => {
+                if !manifest_ns.is_empty() && manifest_ns != namespace {
+                    return Err(format!(
+                        "apply manifest namespace `{manifest_ns}` does not match target namespace `{namespace}`"
+                    ));
+                }
+                metadata.insert("namespace".into(), serde_json::json!(namespace));
+            }
+            None => {
+                if !manifest_ns.is_empty() {
+                    return Err("a cluster-scoped object cannot carry a namespace".into());
+                }
+            }
+        }
+        // Identity and optimistic concurrency come from the live object; the
+        // model cannot choose another object's uid or resourceVersion.
+        for key in ["resourceVersion", "uid", "creationTimestamp"] {
+            if let Some(value) = resource
+                .raw
+                .get("metadata")
+                .and_then(|metadata| metadata.get(key))
+                .cloned()
+            {
+                metadata.insert(key.to_string(), value);
+            } else {
+                metadata.remove(key);
+            }
+        }
+        metadata.remove("managedFields");
+        Ok(document)
     }
 
     /// Execute a mutation the model proposed. The operator has already
@@ -1506,6 +1658,315 @@ impl Cairn {
                         handle.mark_applied(*message_id);
                     }
                     self.toast(format!("{label} · applied to the simulator"), 1, cx);
+                }
+            }
+            "apply" => {
+                let document = match Self::apply_document(&resource, &action) {
+                    Ok(document) => document,
+                    Err(error) => {
+                        if let Some((handle, message_id)) = &tracked {
+                            handle.mark_failed(*message_id, error.clone());
+                        }
+                        self.toast(format!("refused: {error}"), 2, cx);
+                        return false;
+                    }
+                };
+                let kind = resource.kind;
+                if let Some(client) = cluster.client() {
+                    let weak = cx.entity().downgrade();
+                    let tracked = tracked.clone();
+                    let store = store.clone();
+                    let path = path.clone();
+                    cx.spawn(async move |_, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { client.replace(&path, &document) })
+                            .await;
+                        if let Some(parsed) = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|value| cairn_kube::object::Resource::parse(kind, value.clone()))
+                        {
+                            store.upsert(parsed);
+                        }
+                        if let Some((handle, message_id)) = &tracked {
+                            match &result {
+                                Ok(_) => handle.mark_applied(*message_id),
+                                Err(error) => handle.mark_failed(*message_id, error.to_string()),
+                            }
+                        }
+                        let _ = weak.update(cx, |this, cx| match result {
+                            Ok(_) => this.toast(format!("{label} · applied"), 1, cx),
+                            Err(error) => this.toast(format!("apply failed: {error}"), 2, cx),
+                        });
+                    })
+                    .detach();
+                } else if let Some(parsed) = cairn_kube::object::Resource::parse(kind, document) {
+                    store.upsert(parsed);
+                    if let Some((handle, message_id)) = &tracked {
+                        handle.mark_applied(*message_id);
+                    }
+                    self.toast(format!("{label} · applied to the simulator"), 1, cx);
+                } else {
+                    let reason = "the simulator rejected this manifest".to_string();
+                    if let Some((handle, message_id)) = &tracked {
+                        handle.mark_failed(*message_id, reason.clone());
+                    }
+                    self.toast(format!("refused: {reason}"), 2, cx);
+                    return false;
+                }
+            }
+            "rollback" => {
+                let replicasets = store.list("ReplicaSet", resource.namespace.as_deref());
+                let Some(target) = cairn_kube::rollout::target_revision(
+                    &resource,
+                    &replicasets,
+                    action.revision,
+                ) else {
+                    let reason = match action.revision {
+                        Some(revision) => format!(
+                            "revision {revision} was not found in the Deployment's ReplicaSet history"
+                        ),
+                        None => "the Deployment has no previous revision to roll back to".to_string(),
+                    };
+                    if let Some((handle, message_id)) = &tracked {
+                        handle.mark_failed(*message_id, reason.clone());
+                    }
+                    self.toast(format!("refused: {reason}"), 2, cx);
+                    return false;
+                };
+                let rollback_label = format!(
+                    "rollback {} to revision {}",
+                    resource.name, target.revision
+                );
+                let kind = resource.kind;
+                if let Some(client) = cluster.client() {
+                    let weak = cx.entity().downgrade();
+                    let tracked = tracked.clone();
+                    let store = store.clone();
+                    let path = path.clone();
+                    let body = cairn_kube::rollout::rollback_body(&resource, &target);
+                    cx.spawn(async move |_, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { client.replace(&path, &body) })
+                            .await;
+                        if let Some(parsed) = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|value| cairn_kube::object::Resource::parse(kind, value.clone()))
+                        {
+                            store.upsert(parsed);
+                        }
+                        if let Some((handle, message_id)) = &tracked {
+                            match &result {
+                                Ok(_) => handle.mark_applied(*message_id),
+                                Err(error) => handle.mark_failed(*message_id, error.to_string()),
+                            }
+                        }
+                        let _ = weak.update(cx, |this, cx| match result {
+                            Ok(_) => this.toast(format!("{rollback_label} · applied"), 1, cx),
+                            Err(error) => this.toast(format!("rollback failed: {error}"), 2, cx),
+                        });
+                    })
+                    .detach();
+                } else {
+                    let body = cairn_kube::rollout::simulated_rollback(&resource, &target);
+                    if let Some(parsed) = cairn_kube::object::Resource::parse(kind, body) {
+                        store.upsert(parsed);
+                    }
+                    if let Some((handle, message_id)) = &tracked {
+                        handle.mark_applied(*message_id);
+                    }
+                    self.toast(
+                        format!("{rollback_label} · applied to the simulator"),
+                        1,
+                        cx,
+                    );
+                }
+            }
+            "cordon" | "uncordon" => {
+                let unschedulable = action_name == "cordon";
+                let kind = resource.kind;
+                if let Some(client) = cluster.client() {
+                    let weak = cx.entity().downgrade();
+                    let tracked = tracked.clone();
+                    let store = store.clone();
+                    let path = path.clone();
+                    cx.spawn(async move |_, cx| {
+                        let patch = serde_json::json!({"spec": {"unschedulable": unschedulable}});
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { client.merge_patch(&path, &patch) })
+                            .await;
+                        if let Some(parsed) = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|value| cairn_kube::object::Resource::parse(kind, value.clone()))
+                        {
+                            store.upsert(parsed);
+                        }
+                        if let Some((handle, message_id)) = &tracked {
+                            match &result {
+                                Ok(_) => handle.mark_applied(*message_id),
+                                Err(error) => handle.mark_failed(*message_id, error.to_string()),
+                            }
+                        }
+                        let _ = weak.update(cx, |this, cx| match result {
+                            Ok(_) => this.toast(format!("{label}"), 1, cx),
+                            Err(error) => this.toast(format!("{action_name} failed: {error}"), 2, cx),
+                        });
+                    })
+                    .detach();
+                } else {
+                    if let Some(existing) = store.get(&uid) {
+                        let mut value = existing.raw.as_ref().clone();
+                        value["spec"]["unschedulable"] = serde_json::json!(unschedulable);
+                        if let Some(parsed) = cairn_kube::object::Resource::parse(kind, value) {
+                            store.upsert(parsed);
+                        }
+                    }
+                    if let Some((handle, message_id)) = &tracked {
+                        handle.mark_applied(*message_id);
+                    }
+                    self.toast(format!("{label} · applied to the simulator"), 1, cx);
+                }
+            }
+            "drain" => {
+                let node_name = resource.name.clone();
+                let mut evictable: Vec<(String, String, String)> = Vec::new();
+                let mut skipped = 0usize;
+                for pod in store.list("Pod", None) {
+                    if cairn_kube::object::jstr(&pod.raw, "spec.nodeName") != Some(node_name.as_str())
+                    {
+                        continue;
+                    }
+                    let phase = cairn_kube::object::jstr(&pod.raw, "status.phase").unwrap_or("");
+                    if phase == "Succeeded" || phase == "Failed" {
+                        continue;
+                    }
+                    let mirror = pod
+                        .raw
+                        .get("metadata")
+                        .and_then(|metadata| metadata.get("annotations"))
+                        .and_then(|annotations| annotations.get("kubernetes.io/config.mirror"))
+                        .is_some();
+                    let owners = pod
+                        .raw
+                        .pointer("/metadata/ownerReferences")
+                        .and_then(serde_json::Value::as_array);
+                    let daemonset = owners.is_some_and(|owners| {
+                        owners.iter().any(|owner| {
+                            owner.get("kind").and_then(serde_json::Value::as_str) == Some("DaemonSet")
+                        })
+                    });
+                    let controller_owned = owners.is_some_and(|owners| {
+                        owners.iter().any(|owner| {
+                            matches!(
+                                owner.get("kind").and_then(serde_json::Value::as_str),
+                                Some("ReplicaSet" | "StatefulSet" | "Job" | "ReplicationController")
+                            )
+                        })
+                    });
+                    if mirror || daemonset || !controller_owned {
+                        skipped += 1;
+                        continue;
+                    }
+                    if let Some(namespace) = pod.namespace.clone() {
+                        evictable.push((namespace, pod.name.clone(), pod.uid.clone()));
+                    }
+                }
+                let kind = resource.kind;
+                let evicted_count = evictable.len();
+                if let Some(client) = cluster.client() {
+                    let weak = cx.entity().downgrade();
+                    let tracked = tracked.clone();
+                    let store = store.clone();
+                    let path = path.clone();
+                    let targets: Vec<(String, String)> = evictable
+                        .iter()
+                        .map(|(namespace, name, _)| (namespace.clone(), name.clone()))
+                        .collect();
+                    cx.spawn(async move |_, cx| {
+                        let (cordon, evicted, failures) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let cordon = client
+                                    .merge_patch(&path, &serde_json::json!({"spec": {"unschedulable": true}}));
+                                let mut evicted = 0usize;
+                                let mut failures: Vec<String> = Vec::new();
+                                for (namespace, name) in &targets {
+                                    let eviction_path = format!(
+                                        "/api/v1/namespaces/{namespace}/pods/{name}/eviction"
+                                    );
+                                    let body = serde_json::json!({
+                                        "apiVersion": "policy/v1",
+                                        "kind": "Eviction",
+                                        "metadata": {"name": name, "namespace": namespace},
+                                    });
+                                    match client.create(&eviction_path, &body) {
+                                        Ok(_) => evicted += 1,
+                                        Err(error) => failures.push(format!("{namespace}/{name}: {error}")),
+                                    }
+                                }
+                                (cordon, evicted, failures)
+                            })
+                            .await;
+                        if let Some(parsed) = cordon
+                            .as_ref()
+                            .ok()
+                            .and_then(|value| cairn_kube::object::Resource::parse(kind, value.clone()))
+                        {
+                            store.upsert(parsed);
+                        }
+                        let outcome: Result<usize, String> = match &cordon {
+                            Err(error) => Err(format!("cordon failed: {error}")),
+                            Ok(_) if !failures.is_empty() => Err(format!(
+                                "node cordoned; evicted {evicted} pod(s), {} eviction(s) failed: {}",
+                                failures.len(),
+                                failures.join("; ")
+                            )),
+                            Ok(_) => Ok(evicted),
+                        };
+                        if let Some((handle, message_id)) = &tracked {
+                            match &outcome {
+                                Ok(_) => handle.mark_applied(*message_id),
+                                Err(error) => handle.mark_failed(*message_id, error.clone()),
+                            }
+                        }
+                        let _ = weak.update(cx, |this, cx| match &outcome {
+                            Ok(evicted) => this.toast(
+                                format!(
+                                    "{label} · cordoned, evicted {evicted} pod(s), skipped {skipped}"
+                                ),
+                                1,
+                                cx,
+                            ),
+                            Err(error) => this.toast(format!("drain: {error}"), 2, cx),
+                        });
+                    })
+                    .detach();
+                } else {
+                    if let Some(existing) = store.get(&uid) {
+                        let mut value = existing.raw.as_ref().clone();
+                        value["spec"]["unschedulable"] = serde_json::json!(true);
+                        if let Some(parsed) = cairn_kube::object::Resource::parse(kind, value) {
+                            store.upsert(parsed);
+                        }
+                    }
+                    for (_, _, pod_uid) in &evictable {
+                        store.remove(pod_uid);
+                    }
+                    if let Some((handle, message_id)) = &tracked {
+                        handle.mark_applied(*message_id);
+                    }
+                    self.toast(
+                        format!(
+                            "{label} · cordoned, evicted {evicted_count} pod(s), skipped {skipped} (simulator)"
+                        ),
+                        1,
+                        cx,
+                    );
                 }
             }
             other => {
@@ -3907,6 +4368,29 @@ impl Cairn {
             )
             .child(vdivider())
             .child(div().font_family(FONT_MONO).child(app_version_label()))
+            .when_some(self.pending_update.clone(), |el, release| {
+                el.child(
+                    div()
+                        .id("status-update")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(6.0))
+                        .h(px(18.0))
+                        .rounded(px(4.0))
+                        .bg(p.accent_soft)
+                        .text_color(p.accent)
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.85))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.open(TabKind::Settings, window, cx);
+                            }),
+                        )
+                        .child(format!("update v{}", release.version)),
+                )
+            })
     }
 
     fn palette(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4155,6 +4639,75 @@ mod tests {
         assert_eq!(score("web", "Deployment", "default", "zzz"), None);
         assert_eq!(score("web", "Deployment", "default", ""), None);
     }
+    #[test]
+    fn apply_documents_take_identity_from_the_live_object() {
+        use cairn_kube::object::Resource;
+        let live = Resource::parse(
+            "Pod",
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "api-0",
+                    "namespace": "payments",
+                    "uid": "uid-1",
+                    "resourceVersion": "42",
+                    "creationTimestamp": "2026-01-01T00:00:00Z",
+                    "managedFields": [{"manager": "kubectl"}]
+                },
+                "spec": {"containers": [{"name": "api", "image": "api:1"}]},
+                "status": {"phase": "Running"}
+            }),
+        )
+        .expect("pod");
+        let action = ActionProposal {
+            action: "apply".into(),
+            resource: "Pod".into(),
+            namespace: Some("payments".into()),
+            name: "api-0".into(),
+            replicas: None,
+            manifest: Some(
+                "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api-0\n  namespace: other\n\
+                 spec:\n  containers:\n  - name: api\n    image: api:2\nstatus:\n  phase: Failed\n"
+                    .into(),
+            ),
+            revision: None,
+            reason: String::new(),
+            binding: None,
+        };
+        let err = Cairn::apply_document(&live, &action)
+            .expect_err("namespace mismatch must be refused");
+        assert!(err.contains("namespace"));
+
+        let action = ActionProposal {
+            manifest: Some(
+                "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api-0\n\
+                 spec:\n  containers:\n  - name: api\n    image: api:2\nstatus:\n  phase: Failed\n"
+                    .into(),
+            ),
+            ..action.clone()
+        };
+        let document = Cairn::apply_document(&live, &action).expect("document");
+        assert_eq!(document["metadata"]["namespace"], "payments");
+        assert_eq!(document["metadata"]["uid"], "uid-1");
+        assert_eq!(document["metadata"]["resourceVersion"], "42");
+        assert_eq!(document["metadata"]["creationTimestamp"], "2026-01-01T00:00:00Z");
+        assert!(document["metadata"].get("managedFields").is_none());
+        assert!(document.get("status").is_none());
+        assert_eq!(document["spec"]["containers"][0]["image"], "api:2");
+
+        let renamed = ActionProposal {
+            name: "other".into(),
+            ..action.clone()
+        };
+        assert!(Cairn::apply_document(&live, &renamed).is_err());
+        let no_version = ActionProposal {
+            manifest: Some("kind: Pod\nmetadata:\n  name: api-0\n".into()),
+            ..action
+        };
+        assert!(Cairn::apply_document(&live, &no_version).is_err());
+    }
+
     #[test]
     fn an_action_binding_rejects_other_clusters_and_stale_objects() {
         let resource = Resource::parse(

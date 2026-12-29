@@ -20,7 +20,7 @@ Kubernetes IDE 该做的事，Cairn 都做——浏览所有资源、看日志�
 |---|---|
 | **天生可组合** | 每个面板、终端、端口转发都是一个组件 fiber，带显式声明的依赖与可回滚的卸载。停用集群组件，整个界面会按依赖顺序自行退场；再启用，它们自己回来——进程没有重启过。 |
 | **低延迟来自架构** | 原生 Rust + GPU 渲染、列表虚拟化、按版本号决定是否重绘、集群 I/O 不占 UI 线程。即使集群很慢或连不上，界面依然可用。 |
-| **懂你集群的 BYOK AI** | 自带 Key，四种 API 协议任选，用 `@` 附上真实对象，助手只能以操作卡片的形式提议 `delete` / `restart` / `scale`，由你确认。回复支持鼠标选中复制，每个代码块右侧有独立的 Copy 按钮。Key 存在 Windows 凭据管理器里，并在 AI 配置旁保留一份 DPAPI 加密备份。 |
+| **懂你集群的 BYOK AI** | 自带 Key，四种 API 协议任选，用 `@` 附上真实对象；助手回答前可以读取日志、事件、对象、指标与关联关系，并只能以操作卡片的形式提议 `delete` / `restart` / `scale` / `apply` / `rollback` / `cordon` / `uncordon` / `drain`，由你确认。回复支持鼠标选中复制，每个代码块右侧有独立的 Copy 按钮。Key 存在 Windows 凭据管理器里，并在 AI 配置旁保留一份 DPAPI 加密备份。 |
 
 ---
 
@@ -87,6 +87,7 @@ Kubernetes IDE 该做的事，Cairn 都做——浏览所有资源、看日志�
 - **它知道你说的是哪个对象。** 输入 `@` 可按名称、命名空间或类型附上资源，
   被附上的 YAML 会随问题一起发送（Secret 已脱敏）。什么都不附时，
   Cairn 会发送集群摘要、不健康的 Pod 与 Warning 事件。
+- **回答之前先取证。** 六个由宿主执行的只读工具——`logs`、`events`、`get`、`list`、`metrics`、`related`——让模型补齐缺失的事实：当前与上一次的容器日志、Warning 事件、实时对象 YAML（Secret 已脱敏）、带数量上限的列表、CPU/内存采样，以及对象的 owner 链、Service、Ingress 后端、PVC 与所在 Node。每次调用都显示为一张工具卡片（目标、状态、结果预览）；每轮最多 4 个调用、每次提问最多 6 轮，Cancel 会中止进行中的一轮。空对话提供一键诊断提示（这个 Pod 为什么不健康、什么依赖它、什么在重启、最近的 Warning 事件）。
 - **流式输出，思考过程可见。** 推理单独显示在灰色区块；最终回答按 Markdown 渲染
   （标题、列表、表格、代码、行内强调）；请求失败时显示网关返回的 HTTP 状态与消息，
   而不是一个空白气泡。对话记录使用 GPUI 的富文本视图，鼠标拖选可精确跨越思考与回答文本，
@@ -100,8 +101,9 @@ Kubernetes IDE 该做的事，Cairn 都做——浏览所有资源、看日志�
   `reasoning-chunks` 记录。
 
 - **对话跨启动保留。** 面板的 History 列表可重新打开历史 DSH 会话（以第一条提问为标题，显示
-  时间与提问数），载入对话记录并继续追问；New chat 则开始一个新的会话。- **操作是提议，不是惊喜。** 模型只能提议 `delete`、`restart`、`scale`，以卡片和输入框上方的
-  固定确认条呈现；第一次点击是上膛，第二次才执行。对真实集群的写入是真实 API 调用，
+  时间与提问数），载入对话记录并继续追问；New chat 则开始一个新的会话。
+- **操作是提议，不是惊喜。** 模型只能提议 `delete`、`restart`、`scale`、`apply`、`rollback`、`cordon`、`uncordon` 或 `drain`，以卡片和输入框上方的
+  固定确认条呈现；第一次点击是上膛，第二次才执行。`apply` 卡片在确认前会显示提议清单与实时对象的 unified diff，并且宿主从实时对象读取 `uid`、`resourceVersion` 与 `creationTimestamp`，而不是信任模型给出的值。`drain` 只驱逐由控制器管理的 Pod，并如实报告跳过了多少个 DaemonSet、镜像或独立 Pod。对真实集群的写入是真实 API 调用，
   界面会明确说明不可撤回。
 - **侧栏可拖宽，输入法可用。** 拖动左边缘改变宽度并跨重启保留；输入框注册了 IME 处理，
   中文等输入法的组合与上屏不会再丢字。
@@ -231,6 +233,7 @@ Key 不在这个文件里。
 - 要求：**Windows 10 或 11，x64**。启动不依赖 Rust、Python 或 `kubectl`。
   Cairn 自带 Python，只在 exec、端口转发和 Helm 写操作时才调用 `kubectl` / `helm`，
   缺失时会明确说明。
+- 仓库配置了签名密钥时，发布产物会带 Authenticode 签名（见 [docs/RELEASING.md](docs/RELEASING.md#code-signing-and-notarization)）；没有配置时安装包未签名，SmartScreen 可能会先询问。
 
 ### macOS（Apple Silicon）
 
@@ -238,15 +241,18 @@ Key 不在这个文件里。
 **应用程序**快捷方式上即可安装。要求 **macOS 14 或更新版本**、Apple Silicon
 （内置 DSH 运行时声明的平台是 `macosx_14_0_arm64`）。
 
-这个包只做了 ad-hoc 签名、**没有公证**，所以首次双击会被 Gatekeeper 拦下。
+macOS 包由 `macOS` GitHub workflow 在 Apple runner 上编译、打包与签名。仓库配置了 Apple 签名与公证密钥后（见 [docs/RELEASING.md](docs/RELEASING.md#code-signing-and-notarization)），bundle 会使用 Developer ID Application 证书与 hardened runtime 签名，DMG 会经过公证并 staple，Gatekeeper 允许直接双击打开。没有这些密钥时构建只做 ad-hoc 签名、**没有公证**，首次双击会被 Gatekeeper 拦下：
 可以右键点击应用选择「打开」，或者执行一次：
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Cairn.app
 ```
 
-macOS 包由 `macOS` 这条 GitHub workflow 在 Apple runner 上编译、打包并做 ad-hoc 签名。
 exec、端口转发与 Helm 写操作仍然需要本机的 `kubectl` / `helm`，与 Windows 相同。
+
+### 获取更新
+
+**Settings → Updates** 会查询本项目的 GitHub Releases：**Stable** 通道忽略预发布版，**Beta** 通道包含预发布版，并把最新 tag 与当前版本比较。启动后不久也会自动检查一次，可在同一处关闭。发现新版本时会显示更新说明与大小；点击 **Download & install**（macOS 为 **Download disk image**）后先下载安装包，并用发布页的校验文件核对 SHA-256，不一致就删除下载并拒绝安装。Windows 上校验通过的安装包以 `/VERYSILENT` 启动后 Cairn 自动退出，让安装程序替换文件；macOS 上则打开校验通过的 DMG，由你拖入「应用程序」。状态栏出现的新版本提示可点击打开同一页面。
 
 ### 便携版
 
@@ -268,8 +274,9 @@ Release 构建需要 Windows SDK 的 `fxc.exe`，因为 GPUI 在构建期预编�
 ### 首次运行
 
 Cairn 启动时连接 kubeconfig 里的 `current-context`，和 `kubectl` 一致。
-没有 context 时它**保持断开**并说明原因，而不是编造一个集群。想在没有集群时看界面，
-就显式要求内置模拟集群：
+没有 context 时它**保持断开**并说明原因，而不是编造一个集群；总览会显示首次使用面板，
+提供 **Start the simulated cluster**、**Open settings** 与 **Re-check kubeconfig**，
+全新安装可以一键进入模拟集群或重新读取刚改好的 kubeconfig。想在终端里显式要求内置模拟集群：
 
 ```bash
 CAIRN_CONNECT=demo ./dist/Cairn.exe
@@ -328,7 +335,7 @@ Cairn 宁愿说「未实现」，也不伪造结果：
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-工作区共 287 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
+工作区共 308 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
 reconciliation 不动点、hot swap 回滚）、Kubernetes 客户端对本地 HTTP 服务器的行为
 （list 解析、CRD discovery、指标折算、凭据与 401 路径）、组件边界（key 命名、schema 校验、
 能力拒绝、原生与 WASM 加载器、信任策略）、AI sidecar 协议，以及 UI 的纯函数。

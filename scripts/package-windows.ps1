@@ -45,6 +45,73 @@ function Invoke-NativeChecked {
     }
 }
 
+# Optional Authenticode signing. Configure the repository secrets
+# WINDOWS_CERT_PFX_BASE64 (base64 of a .pfx containing the code-signing
+# certificate and key) and WINDOWS_CERT_PASSWORD; CAIRN_SIGN_PFX may point at a
+# local .pfx instead. Without them the previous unsigned build is produced and
+# a warning is printed.
+$signTimestamp = if ($env:CAIRN_TIMESTAMP_URL) { $env:CAIRN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
+$signPfxPath = $env:CAIRN_SIGN_PFX
+$tempPfx = $null
+if (-not $signPfxPath -and $env:WINDOWS_CERT_PFX_BASE64) {
+    $tempPfx = Join-Path ([IO.Path]::GetTempPath()) "cairn-sign-$([guid]::NewGuid().ToString('N')).pfx"
+    [IO.File]::WriteAllBytes($tempPfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64.Trim()))
+    $signPfxPath = $tempPfx
+}
+$signing = [bool]$signPfxPath
+$signPfxPassword = $env:WINDOWS_CERT_PASSWORD
+$signTool = $null
+if ($signing) {
+    if (-not (Test-Path -LiteralPath $signPfxPath)) {
+        throw "signing certificate not found: $signPfxPath"
+    }
+    $command = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($command) {
+        $signTool = $command.Source
+    } else {
+        foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+            if (-not $base) { continue }
+            $bin = Join-Path $base 'Windows Kits\10\bin'
+            if (-not (Test-Path $bin)) { continue }
+            $candidate = Get-ChildItem $bin -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending |
+                ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } |
+                Where-Object { Test-Path $_ } |
+                Select-Object -First 1
+            if ($candidate) { $signTool = $candidate; break }
+        }
+    }
+    if (-not $signTool) {
+        throw 'signtool.exe was not found (Windows SDK); install it or unset WINDOWS_CERT_PFX_BASE64 to build unsigned'
+    }
+}
+
+function Invoke-SignFile {
+    param([string]$Path)
+    $signArgs = @('sign', '/fd', 'sha256', '/td', 'sha256', '/tr', $signTimestamp, '/f', $signPfxPath)
+    if ($signPfxPassword) { $signArgs += @('/p', $signPfxPassword) }
+    $signArgs += $Path
+    Invoke-NativeChecked -What "signtool sign $Path" -Command {
+        & $signTool @signArgs 2>&1 | ForEach-Object { Write-Host $_ }
+    }
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($sig.Status -ne 'Valid') {
+        throw "Authenticode verification failed for $Path`: $($sig.Status) $($sig.StatusMessage)"
+    }
+    Write-Host ("signed {0} -> {1}" -f $Path, $sig.SignerCertificate.Subject)
+}
+
+function Format-SignatureReport {
+    $lines = @()
+    foreach ($path in @((Join-Path $dist 'Cairn.exe'), (Join-Path $outDir "Cairn-$Version-windows-x64-setup.exe"))) {
+        if (Test-Path -LiteralPath $path) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $path
+            $lines += "$(Split-Path $path -Leaf): $($sig.Status)"
+        }
+    }
+    return ($lines -join '; ')
+}
+
 foreach ($required in @(
     (Join-Path $dist 'Cairn.exe'),
     (Join-Path $dist 'extensions'),
@@ -55,6 +122,18 @@ foreach ($required in @(
     if (-not (Test-Path $required)) {
         throw "missing $required - run scripts\build-release.ps1 first"
     }
+}
+
+# ---------------------------------------------------------------------------
+# 0. Sign the application executable before it is copied into any archive.
+# ---------------------------------------------------------------------------
+if ($signing) {
+    Write-Host "signing with $signTool ($signTimestamp)"
+    Invoke-SignFile -Path (Join-Path $dist 'Cairn.exe')
+    Get-ChildItem (Join-Path $dist 'extensions') -Filter '*.dll' -Recurse -ErrorAction SilentlyContinue |
+        ForEach-Object { Invoke-SignFile -Path $_.FullName }
+} else {
+    Write-Host 'WARNING: no Windows signing certificate configured (WINDOWS_CERT_PFX_BASE64 / CAIRN_SIGN_PFX); building unsigned artifacts'
 }
 
 # The embeddable distribution names its path file after the major.minor version.
@@ -198,6 +277,11 @@ $setupPath = Join-Path $outDir $setupName
 if (-not (Test-Path $setupPath)) {
     throw "Inno Setup reported success but $setupPath was not written"
 }
+if ($signing) {
+    # Inno Setup has no SignTool configured in the script, so the finished
+    # installer PE is signed here; the checksums below cover the signed bytes.
+    Invoke-SignFile -Path $setupPath
+}
 Write-Host ("installer: {0} ({1} MB)" -f $setupPath, [math]::Round((Get-Item $setupPath).Length / 1MB, 1))
 
 # ---------------------------------------------------------------------------
@@ -211,3 +295,9 @@ foreach ($name in @($portableName, $setupName)) {
 $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
 [IO.File]::WriteAllText($sumsPath, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 Write-Host ("checksums: {0}" -f $sumsPath)
+if ($signing) {
+    Write-Host ("signatures: {0}" -f (Format-SignatureReport))
+}
+if ($tempPfx -and (Test-Path -LiteralPath $tempPfx)) {
+    Remove-Item -LiteralPath $tempPfx -Force -ErrorAction SilentlyContinue
+}

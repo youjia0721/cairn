@@ -44,6 +44,34 @@ jobs:
           rustc --version
           sw_vers
 
+      - name: Import Developer ID certificate (optional)
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          if [ -z "$MACOS_CERT_P12_BASE64" ]; then
+            echo "No MACOS_CERT_P12_BASE64 secret; building ad-hoc signed (not notarized)."
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/cairn-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
+          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 -D > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+          IDENTITY="${MACOS_SIGN_IDENTITY:-$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -1)}"
+          if [ -z "$IDENTITY" ]; then
+            echo "No Developer ID Application identity found in the imported keychain." >&2
+            exit 1
+          fi
+          echo "Using signing identity: $IDENTITY"
+          echo "CAIRN_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -119,6 +147,11 @@ jobs:
           lipo -info target/aarch64-apple-darwin/release/cairn-app | grep -q arm64
 
       - name: Package Cairn.app
+        env:
+          CAIRN_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          CAIRN_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          CAIRN_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+          CAIRN_NOTARY_PROFILE: ${{ secrets.MACOS_NOTARY_PROFILE }}
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "packaging $VERSION"
@@ -139,6 +172,12 @@ jobs:
           test -f "$APP/Contents/Resources/extensions/trust.json"
           test -f "$APP/Contents/Resources/Cairn.icns"
           codesign -dv "$APP" 2>&1 | head -6
+          if [ -n "${CAIRN_SIGN_IDENTITY:-}" ]; then
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            echo "Signed with Developer ID: $CAIRN_SIGN_IDENTITY"
+          else
+            echo "Ad-hoc signed only (no signing secrets configured)."
+          fi
           du -sh "$APP"
           # The DMG is the shipped artefact: verify its image data, then mount
           # it read-only and confirm the drag-to-install layout at the volume

@@ -359,6 +359,10 @@ pub struct Message {
     /// Streamed reasoning/thinking text, kept separate from the answer.
     pub reasoning: String,
     pub action: Option<ActionProposal>,
+    /// Read-only cluster queries the model asked the host to run. The host
+    /// executes them, feeds the results back, and the model answers in the
+    /// next round; a message with pending calls always ends in `Ready`.
+    pub tool_calls: Vec<ToolRequest>,
     pub applied: bool,
     /// Set when a live write was dispatched but the API rejected it. The card
     /// must not keep saying "applied" in that case.
@@ -613,6 +617,13 @@ pub struct ActionProposal {
     pub name: String,
     #[serde(default)]
     pub replicas: Option<i32>,
+    /// Full object manifest for `apply`; the host shows a diff against the
+    /// live object before arming the write.
+    #[serde(default)]
+    pub manifest: Option<String>,
+    /// Target revision for `rollback`; omitted means the previous revision.
+    #[serde(default)]
+    pub revision: Option<i64>,
     #[serde(default)]
     pub reason: String,
     /// Filled by the host when the proposal first becomes visible; never read
@@ -666,6 +677,24 @@ impl ActionProposal {
                 &["Deployment", "StatefulSet", "DaemonSet"],
             ),
             ("scale", &["Deployment", "StatefulSet"]),
+            (
+                "apply",
+                &[
+                    "Deployment",
+                    "StatefulSet",
+                    "DaemonSet",
+                    "Service",
+                    "ConfigMap",
+                    "Ingress",
+                    "Job",
+                    "CronJob",
+                    "Pod",
+                ],
+            ),
+            ("rollback", &["Deployment"]),
+            ("cordon", &["Node"]),
+            ("uncordon", &["Node"]),
+            ("drain", &["Node"]),
         ];
         let Some((_, kinds)) = allowed.iter().find(|(name, _)| *name == action) else {
             return Err(format!("unsupported action `{}`", self.action));
@@ -689,43 +718,302 @@ impl ActionProposal {
                 return Err("scale replicas must be between 0 and 1000".into());
             }
         }
+        if action == "apply" {
+            let manifest = self
+                .manifest
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| "apply requires `manifest`".to_string())?;
+            if manifest.len() > 128 * 1024 {
+                return Err("apply manifest is larger than 128 KiB".into());
+            }
+            let document: Value = serde_yaml::from_str(manifest)
+                .map_err(|error| format!("apply manifest is not valid YAML: {error}"))?;
+            let kind = document.get("kind").and_then(Value::as_str).unwrap_or("");
+            if kind != resource {
+                return Err(format!(
+                    "apply manifest kind `{kind}` does not match resource `{resource}`"
+                ));
+            }
+            let name = document
+                .pointer("/metadata/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if name != self.name {
+                return Err(format!(
+                    "apply manifest name `{name}` does not match target `{}`",
+                    self.name
+                ));
+            }
+            let manifest_ns = document
+                .pointer("/metadata/namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !manifest_ns.is_empty()
+                && self.namespace.as_deref().is_some_and(|ns| ns != manifest_ns)
+            {
+                return Err(format!(
+                    "apply manifest namespace `{manifest_ns}` does not match target namespace"
+                ));
+            }
+            if let Some(namespace) = self.namespace.as_deref() {
+                if namespace
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '/')
+                {
+                    return Err("action namespace has an invalid form".into());
+                }
+            }
+        }
+        if action == "rollback" {
+            if let Some(revision) = self.revision {
+                if revision < 1 {
+                    return Err("rollback revision must be 1 or greater".into());
+                }
+            }
+        }
         Ok(())
     }
 
     pub fn summary(&self) -> String {
+        let target = format!(
+            "{} {}{}",
+            self.resource,
+            self.namespace
+                .as_deref()
+                .filter(|ns| !ns.is_empty())
+                .map(|ns| format!("{ns}/"))
+                .unwrap_or_default(),
+            self.name
+        );
         match self.action.to_ascii_lowercase().as_str() {
-            "scale" => format!(
-                "scale {} {}{} to {}",
-                self.resource,
+            "scale" => format!("scale {target} to {}", self.replicas.unwrap_or(0)),
+            "rollback" => match self.revision {
+                Some(revision) => format!("rollback {target} to revision {revision}"),
+                None => format!("rollback {target} to the previous revision"),
+            },
+            other => format!("{other} {target}"),
+        }
+    }
+
+    /// The parsed manifest of an `apply` proposal, with `status` removed. The
+    /// host validates kind/name again against the live object before writing.
+    pub fn manifest_document(&self) -> Result<Value, String> {
+        let text = self
+            .manifest
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| "apply requires a manifest".to_string())?;
+        let mut document: Value =
+            serde_yaml::from_str(text).map_err(|error| format!("invalid YAML: {error}"))?;
+        if !document.is_object() {
+            return Err("the manifest must be a single YAML object".into());
+        }
+        if let Some(object) = document.as_object_mut() {
+            object.remove("status");
+        }
+        Ok(document)
+    }
+}
+
+pub const MAX_TOOL_CALLS_PER_TURN: usize = 4;
+/// First line of the follow-up prompt that carries tool output back to the
+/// model. History extraction ignores it, so tool traffic is not counted as
+/// operator prompts.
+pub const TOOL_RESULTS_HEADER: &str = "=== CAIRN TOOL RESULTS ===";
+
+/// A read-only cluster query requested by the model. The host validates it
+/// against the live store and API before running anything; the model never
+/// chooses an arbitrary URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolRequest {
+    pub tool: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub pod: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub container: Option<String>,
+    #[serde(default)]
+    pub previous: bool,
+    #[serde(default)]
+    pub tail: Option<u32>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl ToolRequest {
+    /// Extract up to [`MAX_TOOL_CALLS_PER_TURN`] valid ```cairn-tool blocks.
+    pub fn parse_all(text: &str) -> Vec<ToolRequest> {
+        let mut out = Vec::new();
+        for (lang, body) in fenced_blocks(text) {
+            if out.len() >= MAX_TOOL_CALLS_PER_TURN {
+                break;
+            }
+            let candidate = lang == "cairn-tool"
+                || (body.trim_start().starts_with('{')
+                    && body.contains("\"tool\"")
+                    && !body.contains("\"action\""));
+            if !candidate {
+                continue;
+            }
+            let Ok(request) = serde_json::from_str::<ToolRequest>(&body) else {
+                continue;
+            };
+            if request.validate().is_ok() {
+                out.push(request);
+            }
+        }
+        out
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let tool = self.tool.to_ascii_lowercase();
+        match tool.as_str() {
+            "logs" => {
+                self.require_ident(self.pod.as_deref(), "pod")?;
+                if let Some(container) = self.container.as_deref() {
+                    if !valid_ident(container) {
+                        return Err("logs container has an invalid name".into());
+                    }
+                }
+                if let Some(namespace) = self.namespace.as_deref() {
+                    if !valid_ident(namespace) {
+                        return Err("logs namespace has an invalid name".into());
+                    }
+                }
+                if let Some(tail) = self.tail {
+                    if !(1..=1000).contains(&tail) {
+                        return Err("logs tail must be between 1 and 1000".into());
+                    }
+                }
+            }
+            "events" | "list" => {
+                for (value, label) in [
+                    (self.namespace.as_deref(), "namespace"),
+                    (self.kind.as_deref(), "kind"),
+                    (self.name.as_deref(), "name"),
+                ] {
+                    if let Some(value) = value {
+                        if !valid_ident(value) {
+                            return Err(format!("{tool} {label} has an invalid name"));
+                        }
+                    }
+                }
+                if tool == "list" {
+                    self.require_ident(self.kind.as_deref(), "kind")?;
+                }
+            }
+            "get" | "related" | "metrics" => {
+                self.require_ident(self.kind.as_deref(), "kind")?;
+                self.require_ident(self.name.as_deref(), "name")?;
+                if let Some(namespace) = self.namespace.as_deref() {
+                    if !valid_ident(namespace) {
+                        return Err(format!("{tool} namespace has an invalid name"));
+                    }
+                }
+                if tool == "metrics" && !matches!(self.kind.as_deref(), Some("Pod" | "Node")) {
+                    return Err("metrics supports Pod and Node only".into());
+                }
+                if tool == "metrics" && self.kind.as_deref() == Some("Node") {
+                    // Nodes are cluster-scoped; a namespace here would be a
+                    // malformed query, not a different node.
+                    if self.namespace.as_deref().is_some_and(|ns| !ns.is_empty()) {
+                        return Err("Node metrics are cluster-scoped".into());
+                    }
+                }
+                if tool == "get" && self.kind.as_deref() == Some("Secret") {
+                    // Allowed: the host redacts the payload before it leaves.
+                }
+            }
+            other => return Err(format!("unsupported tool `{other}`")),
+        }
+        Ok(())
+    }
+
+    fn require_ident(&self, value: Option<&str>, label: &str) -> Result<(), String> {
+        match value {
+            Some(value) if valid_ident(value) => Ok(()),
+            _ => Err(format!("{} {label} is missing or invalid", self.tool)),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let target = match (&self.kind, &self.name) {
+            (Some(kind), Some(name)) => format!(
+                "{kind} {}{}",
                 self.namespace
                     .as_deref()
+                    .filter(|ns| !ns.is_empty())
                     .map(|ns| format!("{ns}/"))
                     .unwrap_or_default(),
-                self.name,
-                self.replicas.unwrap_or(0)
+                name
             ),
-            other => format!(
-                "{} {} {}{}",
-                other,
-                self.resource,
-                self.namespace
-                    .as_deref()
-                    .map(|ns| format!("{ns}/"))
-                    .unwrap_or_default(),
-                self.name
-            ),
+            _ => self
+                .namespace
+                .as_deref()
+                .filter(|ns| !ns.is_empty())
+                .unwrap_or("cluster")
+                .to_string(),
+        };
+        match self.tool.to_ascii_lowercase().as_str() {
+            "logs" => {
+                let mut extra = String::new();
+                if let Some(container) = self.container.as_deref() {
+                    extra.push_str(&format!(" · container {container}"));
+                }
+                if self.previous {
+                    extra.push_str(" · previous");
+                }
+                format!(
+                    "logs {}{}{extra}",
+                    self.namespace
+                        .as_deref()
+                        .filter(|ns| !ns.is_empty())
+                        .map(|ns| format!("{ns}/"))
+                        .unwrap_or_default(),
+                    self.pod.as_deref().unwrap_or("")
+                )
+            }
+            "events" => {
+                let mut out = format!("events {target}");
+                if let Some(kind) = self.kind.as_deref() {
+                    out.push_str(&format!(" · {kind}"));
+                    if let Some(name) = self.name.as_deref() {
+                        out.push_str(&format!("/{name}"));
+                    }
+                }
+                out
+            }
+            other => format!("{other} {target}"),
         }
     }
 }
 
-/// Remove the machine-readable action fence before displaying the prose.
+fn valid_ident(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 253
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Remove the machine-readable action and tool fences before displaying prose.
 pub fn strip_action_block(text: &str) -> String {
     let mut out = String::new();
     let parts: Vec<&str> = text.split("```").collect();
     for (index, part) in parts.iter().enumerate() {
         if index % 2 == 1 {
             let (lang, _) = part.split_once('\n').unwrap_or(("", part));
-            if lang.trim().eq_ignore_ascii_case("cairn-action") {
+            if lang.trim().eq_ignore_ascii_case("cairn-action")
+                || lang.trim().eq_ignore_ascii_case("cairn-tool")
+            {
                 continue;
             }
             out.push_str("```");
@@ -787,15 +1075,52 @@ pub fn compose_prompt(context: &str, question: &str) -> String {
          cite object names and namespaces exactly, and say when the evidence is insufficient.\n\n\
          === CLUSTER CONTEXT ===\n{context}\n\n\
          === OPERATOR REQUEST ===\n{question}\n\n\
+         === READ-ONLY TOOL PROTOCOL ===\n\
+         The context above may be incomplete. You may request read-only evidence first with up to \
+         4 fenced blocks like:\n\
+         ```cairn-tool\n\
+         {{\"tool\":\"logs|events|get|list|metrics|related\",\"namespace\":\"ns\",\"pod\":\"pod-name\",\
+         \"kind\":\"Pod\",\"name\":\"object\",\"container\":\"c\",\"previous\":false,\"tail\":200,\
+         \"reason\":\"why\"}}\n\
+         ```\n\
+         - logs: pod logs (pod; optional namespace, container, previous, tail 1-1000)\n\
+         - events: events for the namespace or one object (optional namespace, kind, name)\n\
+         - get: one live object (kind, name; optional namespace); Secret payloads are redacted\n\
+         - list: objects of one kind (kind; optional namespace), capped at 50\n\
+         - metrics: current CPU/memory of a Pod or Node (kind, name; optional namespace)\n\
+         - related: owner chain, Services/Ingress/PVC/Node relations (kind, name; optional namespace)\n\
+         The host runs these queries and sends the results back in the next message. Never invent \
+         a result. Omit tool blocks when the context already answers the question.\n\n\
          === ACTION PROTOCOL ===\n\
          You may propose at most one mutating action. Do not claim it was executed and do not \
          invent a result. If an action would help, end the reply with a fenced block:\n\
          ```cairn-action\n\
-         {{\"action\":\"delete|restart|scale\",\"resource\":\"Pod|Deployment|StatefulSet|DaemonSet|Job|CronJob|ReplicaSet|Service|Ingress|ConfigMap|Secret\",\
-         \"namespace\":\"ns\",\"name\":\"object\",\"replicas\":0,\"reason\":\"why\"}}\n\
+         {{\"action\":\"delete|restart|scale|apply|rollback|cordon|uncordon|drain\",\
+         \"resource\":\"Pod|Deployment|StatefulSet|DaemonSet|Job|CronJob|ReplicaSet|Service|Ingress|ConfigMap|Secret|Node\",\
+         \"namespace\":\"ns\",\"name\":\"object\",\"replicas\":0,\"revision\":0,\
+         \"manifest\":\"<full YAML for apply>\",\"reason\":\"why\"}}\n\
          ```\n\
+         - apply: include the complete object in `manifest`; the host shows a diff against the \
+         live object and PUTs it after confirmation.\n\
+         - rollback: Deployment only; optional `revision` (defaults to the previous revision).\n\
+         - cordon, uncordon, drain: Node only; drain evicts controller-owned non-DaemonSet pods.\n\
          Omit the block entirely when no mutation is needed. The operator must confirm it, and \
          cluster writes are irreversible, so never imply otherwise."
+    )
+}
+
+/// Follow-up prompt that carries host-run tool output back to the model.
+pub fn compose_tool_continue(results: &str) -> String {
+    let results = truncate_chars(results.trim(), 24_000);
+    format!(
+        "{TOOL_RESULTS_HEADER}\n{results}\n\n\
+         === NEXT STEP ===\n\
+         The tool results above were produced by the host, not by the operator. Use them as \
+         evidence. If more evidence is needed, request more read-only tools with cairn-tool \
+         blocks (at most 4). Otherwise answer the operator's request directly, and propose at \
+         most one mutating action with a cairn-action block only if it is needed. Refer to \
+         object names and namespaces exactly and summarize log output rather than pasting it \
+         verbatim."
     )
 }
 
@@ -1161,6 +1486,7 @@ impl AiHandle {
                 text: question.trim().to_string(),
                 reasoning: String::new(),
                 action: None,
+                tool_calls: Vec::new(),
                 applied: false,
                 failure: None,
             });
@@ -1185,6 +1511,77 @@ impl AiHandle {
         Ok(())
     }
 
+    /// Send host-run read-only tool results back into the same DSH session.
+    /// This is conversation plumbing, not an operator message: no user bubble
+    /// is added, and history extraction ignores the follow-up prompt.
+    pub fn continue_after_tools(&self, results: &str) -> Result<(), String> {
+        if results.trim().is_empty() {
+            return Err("no tool results".into());
+        }
+        if self.0.stopped.load(Ordering::SeqCst) != 0 {
+            return Err("the AI component is unloaded".into());
+        }
+        self.ensure_started();
+        let phase = self.0.state.lock().phase.clone();
+        if phase != Phase::Ready {
+            return Err(match phase {
+                Phase::NeedsRuntime => "this build is missing runtime/python; reinstall Cairn".into(),
+                Phase::NeedsKey => "add an API key in the panel first".into(),
+                Phase::Starting => "DSH is still starting; try again in a moment".into(),
+                Phase::Busy => "a request is already running".into(),
+                Phase::Error => "the DSH session is in an error state; reconfigure it".into(),
+                Phase::Stopped => "the AI component is stopped".into(),
+                Phase::Ready => unreachable!(),
+            });
+        }
+        if !self.0.state.lock().key_present {
+            return Err("no API key configured".into());
+        }
+        let id = self.0.next_message.fetch_add(1, Ordering::SeqCst);
+        *self.0.streaming.lock() = None;
+        {
+            let mut state = self.0.state.lock();
+            state.phase = Phase::Busy;
+            state.error = None;
+        }
+        self.0.revision.fetch_add(1, Ordering::SeqCst);
+        let payload = json!({
+            "op": "prompt",
+            "id": id,
+            "text": compose_tool_continue(results),
+        });
+        let mut guard = self.0.bridge.lock();
+        let Some(bridge) = guard.as_mut() else {
+            drop(guard);
+            self.fail("DSH bridge is not running".into(), false);
+            return Err("DSH bridge is not running".into());
+        };
+        if let Err(error) = bridge.send(&payload) {
+            drop(guard);
+            self.fail(format!("cannot reach DSH: {error}"), false);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Append a host-authored notice to the transcript without touching the
+    /// bridge (tool loop budget exhausted, cancelled work, and so on).
+    pub fn note(&self, text: impl Into<String>) {
+        let mut state = self.0.state.lock();
+        state.messages.push(Message {
+            id: self.0.next_message.fetch_add(1, Ordering::SeqCst),
+            role: Role::Notice,
+            text: text.into(),
+            reasoning: String::new(),
+            action: None,
+            tool_calls: Vec::new(),
+            applied: false,
+            failure: None,
+        });
+        drop(state);
+        self.0.revision.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Abort the current request by replacing the subprocess. The SDK owns the
     /// session log; a new process resumes the same session id on the next ask.
     pub fn cancel(&self) {
@@ -1201,6 +1598,7 @@ impl AiHandle {
                 text: "request cancelled; DSH restarted".into(),
                 reasoning: String::new(),
                 action: None,
+                tool_calls: Vec::new(),
                 applied: false,
                 failure: None,
             });
@@ -1330,6 +1728,7 @@ impl AiHandle {
                 text: message,
                 reasoning: String::new(),
                 action: None,
+                tool_calls: Vec::new(),
                 applied: false,
                 failure: None,
             });
@@ -1451,8 +1850,11 @@ fn apply_final(
     next_message: &AtomicU64,
 ) {
     let action = ActionProposal::parse(&text);
+    let tool_calls = ToolRequest::parse_all(&text);
     let text = strip_action_block(&text);
-    let empty = text.trim().is_empty();
+    // A reply that only requests read-only tools is a valid turn, not an
+    // empty failure: the host answers it with results and the model continues.
+    let empty = text.trim().is_empty() && tool_calls.is_empty();
     if empty {
         if let Some(id) = streaming.take() {
             state
@@ -1463,6 +1865,7 @@ fn apply_final(
         if let Some(message) = state.messages.iter_mut().find(|m| m.id == id) {
             message.text = text;
             message.action = action;
+            message.tool_calls = tool_calls;
             message.applied = false;
             message.failure = None;
         }
@@ -1473,6 +1876,7 @@ fn apply_final(
             text,
             reasoning: String::new(),
             action,
+            tool_calls,
             applied: false,
             failure: None,
         });
@@ -1491,6 +1895,7 @@ fn apply_final(
             text: format!("{reason}. The sidecar reported no further detail."),
             reasoning: String::new(),
             action: None,
+            tool_calls: Vec::new(),
             applied: false,
             failure: None,
         });
@@ -1580,6 +1985,7 @@ impl Inner {
                             text: String::new(),
                             reasoning: String::new(),
                             action: None,
+                            tool_calls: Vec::new(),
                             applied: false,
                             failure: None,
                         });
@@ -1611,6 +2017,7 @@ impl Inner {
                             text: String::new(),
                             reasoning: String::new(),
                             action: None,
+                            tool_calls: Vec::new(),
                             applied: false,
                             failure: None,
                         });
@@ -1659,6 +2066,7 @@ impl Inner {
                     text: message,
                     reasoning: String::new(),
                     action: None,
+                    tool_calls: Vec::new(),
                     applied: false,
                     failure: None,
                 });
@@ -1670,6 +2078,7 @@ impl Inner {
                     text: message,
                     reasoning: String::new(),
                     action: None,
+                    tool_calls: Vec::new(),
                     applied: false,
                     failure: None,
                 });
@@ -1887,6 +2296,7 @@ mod tests {
             text: String::new(),
             reasoning: String::new(),
             action: None,
+            tool_calls: Vec::new(),
             applied: false,
             failure: None,
         });
@@ -1924,6 +2334,7 @@ mod tests {
             text: "partial".into(),
             reasoning: String::new(),
             action: None,
+            tool_calls: Vec::new(),
             applied: false,
             failure: None,
         });
@@ -1946,5 +2357,135 @@ mod tests {
             .external_effects
             .iter()
             .any(|effect| effect.contains("model request")));
+    }
+
+    #[test]
+    fn tool_blocks_parse_and_strip_without_touching_other_fences() {
+        let text = "Checking.\n```cairn-tool\n{\"tool\":\"logs\",\"namespace\":\"payments\",\"pod\":\"api-7f9c\",\"container\":\"api\",\"tail\":120,\"reason\":\"crash\"}\n```\n```bash\nkubectl get pods\n```";
+        let tools = ToolRequest::parse_all(text);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].tool, "logs");
+        assert_eq!(tools[0].pod.as_deref(), Some("api-7f9c"));
+        assert_eq!(tools[0].tail, Some(120));
+        let stripped = strip_action_block(text);
+        assert!(!stripped.contains("cairn-tool"));
+        assert!(stripped.contains("kubectl get pods"));
+    }
+
+    #[test]
+    fn tool_requests_are_validated_and_capped() {
+        assert!(
+            serde_json::from_str::<ToolRequest>(
+                r#"{"tool":"metrics","kind":"Deployment","name":"api"}"#
+            )
+            .unwrap()
+            .validate()
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ToolRequest>(r#"{"tool":"logs","pod":"../etc"}"#)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ToolRequest>(
+                r#"{"tool":"get","kind":"Pod","name":"api","namespace":"default"}"#
+            )
+            .unwrap()
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_str::<ToolRequest>(r#"{"tool":"exec","pod":"api"}"#)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        let mut text = String::new();
+        for index in 0..6 {
+            text.push_str(&format!(
+                "```cairn-tool\n{{\"tool\":\"events\",\"namespace\":\"ns{index}\"}}\n```\n"
+            ));
+        }
+        assert_eq!(ToolRequest::parse_all(&text).len(), MAX_TOOL_CALLS_PER_TURN);
+    }
+
+    #[test]
+    fn extended_actions_validate_their_required_fields() {
+        let apply = ActionProposal::parse(
+            "```cairn-action\n{\"action\":\"apply\",\"resource\":\"ConfigMap\",\"namespace\":\"payments\",\"name\":\"app\",\"manifest\":\"apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: app\\n  namespace: payments\\ndata:\\n  a: b\\n\"}\n```",
+        )
+        .expect("apply");
+        assert!(apply.validate().is_ok());
+        assert!(apply.manifest_document().unwrap().get("data").is_some());
+        assert!(
+            ActionProposal::parse(
+                "```cairn-action\n{\"action\":\"apply\",\"resource\":\"ConfigMap\",\"namespace\":\"payments\",\"name\":\"app\",\"manifest\":\"apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: other\\n\"}\n```"
+            )
+            .is_none()
+        );
+        assert!(
+            ActionProposal::parse(
+                "```cairn-action\n{\"action\":\"apply\",\"resource\":\"ConfigMap\",\"name\":\"app\"}\n```"
+            )
+            .is_none()
+        );
+        assert!(
+            ActionProposal::parse(
+                "```cairn-action\n{\"action\":\"cordon\",\"resource\":\"Node\",\"name\":\"node-1\",\"reason\":\"maint\"}\n```"
+            )
+            .is_some()
+        );
+        assert!(
+            ActionProposal::parse(
+                "```cairn-action\n{\"action\":\"drain\",\"resource\":\"Pod\",\"name\":\"api\"}\n```"
+            )
+            .is_none()
+        );
+        assert!(
+            ActionProposal::parse(
+                "```cairn-action\n{\"action\":\"rollback\",\"resource\":\"Deployment\",\"name\":\"api\",\"revision\":0}\n```"
+            )
+            .is_none()
+        );
+        assert!(
+            ActionProposal::parse(
+                "```cairn-action\n{\"action\":\"rollback\",\"resource\":\"Deployment\",\"name\":\"api\"}\n```"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn tool_only_finals_are_valid_and_keep_the_transcript_clean() {
+        let next = AtomicU64::new(2);
+        let mut state = AiState::default();
+        state.phase = Phase::Busy;
+        let mut streaming = None;
+        let raw = "Checking events.\n```cairn-tool\n{\"tool\":\"events\",\"namespace\":\"payments\"}\n```";
+        apply_final(&mut state, &mut streaming, raw.into(), "completed", &next);
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].text, "Checking events.");
+        assert_eq!(state.messages[0].tool_calls.len(), 1);
+        assert!(state.error.is_none());
+        assert_eq!(state.phase, Phase::Ready);
+
+        let only = "```cairn-tool\n{\"tool\":\"events\"}\n```";
+        let mut state = AiState::default();
+        state.phase = Phase::Busy;
+        apply_final(&mut state, &mut streaming, only.into(), "completed", &next);
+        assert_eq!(state.messages.len(), 1);
+        assert!(state.messages[0].text.is_empty());
+        assert_eq!(state.messages[0].tool_calls.len(), 1);
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn tool_results_are_marked_for_history_exclusion() {
+        let prompt = compose_tool_continue("## Tool result: events payments\n- BackOff x3");
+        assert!(prompt.starts_with(TOOL_RESULTS_HEADER));
+        assert!(!prompt.contains("OPERATOR REQUEST"));
+        assert!(prompt.contains("cairn-tool"));
     }
 }
