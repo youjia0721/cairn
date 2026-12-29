@@ -7,9 +7,12 @@ with the Python payload and the DSH runtime inside it.
 
 - **Apple Silicon only**, macOS **14 or newer**. The DSH runtime wheel it bundles declares
   `macosx_14_0_arm64`, which sets the floor.
-- **Ad-hoc signed, not notarised.** Apple Silicon refuses to execute unsigned code, so the
-  bundle is signed locally on the runner — but not with an Apple Developer ID. Gatekeeper
-  therefore blocks an ordinary double-click on first launch.
+- **Signed, and notarised when the repository has Apple signing secrets.** With
+  `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD` and the notary credentials configured, the
+  bundle is signed with a Developer ID Application certificate and hardened runtime, the DMG is
+  notarised with `notarytool` and the ticket is stapled. Without those secrets the workflow
+  falls back to ad-hoc signing: Gatekeeper then blocks an ordinary double-click on first
+  launch and the manual steps below apply.
 - **Built by CI on a macOS 15 runner.** Compilation, packaging, ad-hoc signing, `codesign
   --verify --deep --strict`, the icon, the runtime import, the drag-to-install DMG and its
   `hdiutil verify` all happen in the workflow. It has not been launched on a physical Mac yet;
@@ -46,7 +49,8 @@ a broken download. Check the SHA-256 first, then use the command above.
 
 - **Native `.dylib` components.** The native loader is still Windows-only. `.wasm` is
   unaffected, and nothing in the shipped bundle uses a native module.
-- **Notarisation and automatic updates.** Both need an Apple Developer account.
+- **Silent automatic updates.** The in-app update check downloads the DMG and verifies its
+  SHA-256, then opens the image; the final drag into Applications stays manual on macOS.
 - **`Cmd` shortcuts and a full application menu.** The bindings are still `Ctrl+K` / `Ctrl+B`.
 
 ### Verification
