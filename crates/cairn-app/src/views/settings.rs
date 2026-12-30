@@ -39,11 +39,12 @@ pub struct SettingsView {
     debug_image: Entity<TextBox>,
     /// Image used for node-shell pods.
     node_shell_image: Entity<TextBox>,
-    /// Extra kubeconfig files, mirrored from the preferences store.
+    /// Extra kubeconfig files and folders, mirrored from the preferences store.
     files: Vec<String>,
+    dirs: Vec<String>,
     file_input: Entity<TextBox>,
-    /// One alias editor per discovered context, keyed by context name.
-    alias_inputs: Vec<(String, Entity<TextBox>)>,
+    /// Per-context preference editors, keyed by context name.
+    context_inputs: Vec<(String, ContextInputs)>,
     update_channel: crate::update::Channel,
     update_check_on_startup: bool,
     update_state: UpdateState,
@@ -74,17 +75,18 @@ impl SettingsView {
             input.set_text(crate::prefs::node_shell_image(), cx);
             input
         });
-        let alias_inputs = discovery
+        let context_inputs = discovery
             .contexts
             .iter()
             .map(|context| {
                 (
                     context.name.clone(),
-                    alias_input(workbench.clone(), &context.name, cx),
+                    context_inputs(workbench.clone(), &context.name, cx),
                 )
             })
             .collect();
         let docs = crate::prefs::kubeconfig_files();
+        let dirs = crate::prefs::kubeconfig_dirs();
         SettingsView {
             workbench,
             core,
@@ -94,8 +96,9 @@ impl SettingsView {
             debug_image,
             node_shell_image,
             files: docs,
+            dirs,
             file_input,
-            alias_inputs,
+            context_inputs,
             update_channel: crate::update::Channel::from_id(&crate::prefs::update_channel()),
             update_check_on_startup: crate::prefs::update_check_on_startup(),
             update_state: UpdateState::Idle,
@@ -500,55 +503,189 @@ impl SettingsView {
     /// before the refresh.
     fn set_files(&mut self, files: Vec<String>, cx: &mut gpui_kit::Context<Self>) {
         crate::prefs::set_kubeconfig_files(files);
+        self.refresh_discovery(cx);
+    }
+
+    fn set_dirs(&mut self, dirs: Vec<String>, cx: &mut gpui_kit::Context<Self>) {
+        crate::prefs::set_kubeconfig_dirs(dirs);
+        self.refresh_discovery(cx);
+    }
+
+    /// Re-read discovery after the source list changed and keep one editor set
+    /// per context that still exists.
+    fn refresh_discovery(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        crate::prefs::apply_kubeconfig_files();
         let discovery = cairn_kube::kubeconfig::discover_report();
         self.files = crate::prefs::kubeconfig_files();
+        self.dirs = crate::prefs::kubeconfig_dirs();
         self.contexts = discovery.contexts;
         self.errors = discovery.errors;
-        self.alias_inputs
+        self.context_inputs
             .retain(|(name, _)| self.contexts.iter().any(|context| &context.name == name));
         for context in &self.contexts {
             if !self
-                .alias_inputs
+                .context_inputs
                 .iter()
                 .any(|(name, _)| name == &context.name)
             {
-                let input = alias_input(self.workbench.clone(), &context.name, cx);
-                self.alias_inputs.push((context.name.clone(), input));
+                let inputs = context_inputs(self.workbench.clone(), &context.name, cx);
+                self.context_inputs.push((context.name.clone(), inputs));
             }
         }
         cx.notify();
     }
 }
 
-fn alias_input(
-    workbench: WeakEntity<Cairn>,
-    name: &str,
+/// One set of per-cluster preference editors for a context card. Empty text
+/// means "inherit" for the image and kubectl overrides.
+#[derive(Clone)]
+struct ContextInputs {
+    alias: Entity<TextBox>,
+    namespace: Entity<TextBox>,
+    debug_image: Entity<TextBox>,
+    node_shell_image: Entity<TextBox>,
+    kubectl: Entity<TextBox>,
+}
+
+fn pref_field(
+    value: &str,
+    placeholder: &str,
+    on_change: impl Fn(&str, &mut gpui_kit::App) + 'static,
     cx: &mut gpui_kit::Context<SettingsView>,
 ) -> Entity<TextBox> {
-    let name = name.to_string();
-    let alias = crate::prefs::cluster_alias(&name).unwrap_or_default();
-    cx.new(|cx| {
-        let mut input = TextBox::new("Optional alias", cx);
-        if !alias.is_empty() {
-            input.set_text(alias, cx);
+    let placeholder = placeholder.to_string();
+    let value = value.to_string();
+    let input = cx.new(|cx| {
+        let mut input = TextBox::new(placeholder, cx);
+        if !value.is_empty() {
+            input.set_text(value, cx);
         }
-        input.on_change({
-            let name = name.clone();
-            let workbench = workbench.clone();
-            move |value, _window, cx| {
-                let trimmed = value.trim();
-                crate::prefs::set_cluster_alias(
-                    &name,
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    },
-                );
-                let _ = workbench.update(cx, |_, cx| cx.notify());
-            }
-        })
-    })
+        input
+    });
+    input.update(cx, |input, _| {
+        input.set_on_change(Box::new(move |text: &str, _window, cx| {
+            on_change(text, cx);
+        }));
+    });
+    input
+}
+
+fn context_inputs(
+    workbench: WeakEntity<Cairn>,
+    context: &str,
+    cx: &mut gpui_kit::Context<SettingsView>,
+) -> ContextInputs {
+    let name = context.to_string();
+    let weak_alias = workbench.clone();
+    let alias = pref_field(
+        &crate::prefs::cluster_alias(context).unwrap_or_default(),
+        "Optional alias",
+        move |text, cx| {
+            let trimmed = text.trim();
+            crate::prefs::set_cluster_alias(
+                &name,
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                },
+            );
+            let _ = weak_alias.update(cx, |_, cx| cx.notify());
+        },
+        cx,
+    );
+
+    let name = context.to_string();
+    let weak_ns = workbench.clone();
+    let namespace = pref_field(
+        &crate::prefs::cluster_default_namespace(context).unwrap_or_default(),
+        "default namespace (all)",
+        move |text, cx| {
+            let trimmed = text.trim();
+            crate::prefs::set_cluster_default_namespace(
+                &name,
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                },
+            );
+            // Apply immediately when this cluster is the active one, and
+            // refresh the workspace filter label either way.
+            let _ = weak_ns.update(cx, |app, cx| app.cluster_pref_changed(&name, cx));
+        },
+        cx,
+    );
+
+    let global_debug = crate::prefs::debug_image();
+    let override_debug = crate::prefs::cluster_debug_image(context);
+    let initial_debug = if override_debug == global_debug {
+        String::new()
+    } else {
+        override_debug
+    };
+    let name = context.to_string();
+    let weak_debug = workbench.clone();
+    let debug_image = pref_field(
+        &initial_debug,
+        &format!("inherit: {global_debug}"),
+        move |text, cx| {
+            let trimmed = text.trim();
+            crate::prefs::set_cluster_debug_image(
+                &name,
+                if trimmed.is_empty() { None } else { Some(trimmed) },
+            );
+            let _ = weak_debug.update(cx, |_, cx| cx.notify());
+        },
+        cx,
+    );
+
+    let global_shell = crate::prefs::node_shell_image();
+    let override_shell = crate::prefs::cluster_node_shell_image(context);
+    let initial_shell = if override_shell == global_shell {
+        String::new()
+    } else {
+        override_shell
+    };
+    let name = context.to_string();
+    let weak_shell = workbench.clone();
+    let node_shell_image = pref_field(
+        &initial_shell,
+        &format!("inherit: {global_shell}"),
+        move |text, cx| {
+            let trimmed = text.trim();
+            crate::prefs::set_cluster_node_shell_image(
+                &name,
+                if trimmed.is_empty() { None } else { Some(trimmed) },
+            );
+            let _ = weak_shell.update(cx, |_, cx| cx.notify());
+        },
+        cx,
+    );
+
+    let name = context.to_string();
+    let weak_kubectl = workbench.clone();
+    let kubectl = pref_field(
+        &crate::prefs::cluster_kubectl(context).unwrap_or_default(),
+        "kubectl on PATH",
+        move |text, cx| {
+            let trimmed = text.trim();
+            crate::prefs::set_cluster_kubectl(
+                &name,
+                if trimmed.is_empty() { None } else { Some(trimmed) },
+            );
+            let _ = weak_kubectl.update(cx, |_, cx| cx.notify());
+        },
+        cx,
+    );
+
+    ContextInputs {
+        alias,
+        namespace,
+        debug_image,
+        node_shell_image,
+        kubectl,
+    }
 }
 
 impl Render for SettingsView {
@@ -847,87 +984,164 @@ impl Render for SettingsView {
                     .children(self.contexts.iter().map(|context| {
                         let weak = weak_cluster.clone();
                         let name = context.name.clone();
-                        let alias_input = self
-                            .alias_inputs
+                        let inputs = self
+                            .context_inputs
                             .iter()
-                            .find(|(context_name, _)| context_name == &name)
-                            .map(|(_, input)| input.clone());
+                            .find_map(|(context_name, inputs)| {
+                                (context_name == &name).then(|| inputs.clone())
+                            });
+                        let current_color = crate::prefs::cluster_color(&name);
+                        let swatches: Vec<AnyElement> = cairn_ui::theme::CLUSTER_COLOR_TOKENS
+                            .iter()
+                            .map(|token| {
+                                let token = *token;
+                                let selected = current_color.as_deref() == Some(token);
+                                let color = p.named(token).unwrap_or(p.text_faint);
+                                let weak = weak.clone();
+                                let ctx_name = name.clone();
+                                div()
+                                    .id(gpui_kit::SharedString::from(format!("ctx-color-{name}-{token}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if selected { p.text } else { p.border })
+                                    .hover(|s| s.opacity(0.85))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let weak = weak.clone();
+                                        let ctx_name = ctx_name.clone();
+                                        cx.defer(move |cx| {
+                                            let _ = weak.update(cx, |_, cx| {
+                                                let current = crate::prefs::cluster_color(&ctx_name);
+                                                let next = if current.as_deref() == Some(token) {
+                                                    None
+                                                } else {
+                                                    Some(token)
+                                                };
+                                                crate::prefs::set_cluster_color(&ctx_name, next);
+                                                cx.notify();
+                                            });
+                                        });
+                                    })
+                                    .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(color))
+                                    .into_any_element()
+                            })
+                            .collect();
                         div()
                             .id(gpui_kit::SharedString::from(format!("ctx-{name}")))
                             .flex()
-                            .items_center()
-                            .gap(px(8.0))
+                            .flex_col()
+                            .gap(px(6.0))
                             .p(px(8.0))
                             .rounded(px(RADIUS))
                             .bg(p.panel)
                             .border_1()
                             .border_color(p.border)
-                            .child(icon(IconName::Server, 12.0, p.text_muted))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .gap(px(1.0))
-                                    .child(div().text_size(px(11.5)).child(name.clone()))
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(IconName::Server, 12.0, p.text_muted))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(1.0))
+                                            .child(div().text_size(px(11.5)).child(name.clone()))
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .font_family(cairn_ui::theme::FONT_MONO)
+                                                    .text_color(p.text_faint)
+                                                    .truncate()
+                                                    .child(context.server.clone()),
+                                            ),
+                                    )
+                                    .when_some(inputs.as_ref().map(|inputs| inputs.alias.clone()), |el, input| {
+                                        el.child(div().w(px(120.0)).child(input))
+                                    })
+                                    .child(
+                                        div()
+                                            .id(gpui_kit::SharedString::from(format!("connect-{name}")))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .h(px(24.0))
+                                            .px(px(9.0))
+                                            .rounded(px(5.0))
+                                            .bg(p.accent_soft)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_mouse_down(MouseButton::Left, {
+                                                let weak = weak.clone();
+                                                let context = context.clone();
+                                                let name = name.clone();
+                                                move |_, _, cx| {
+                                                    let source = cairn_kube::ClusterSource::from_context(&context);
+                                                    // Connecting rebuilds the cluster fiber and
+                                                    // refreshes every pane, this view included.
+                                                    // Doing that inside this view's own mouse
+                                                    // handler destroys the entity that is still
+                                                    // being dispatched to, which is a hard
+                                                    // access violation in a release build. One
+                                                    // frame later the dispatch is over.
+                                                    let weak = weak.clone();
+                                                    let name = name.clone();
+                                                    cx.defer(move |cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            this.toast(
+                                                                format!("connecting to {name}…"),
+                                                                1,
+                                                                cx,
+                                                            );
+                                                            this.connect(source, cx);
+                                                        });
+                                                    });
+                                                }
+                                            })
+                                            .child(icon(IconName::Plug, 11.0, p.accent))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.accent)
+                                                    .child("Connect"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .child(
                                         div()
                                             .text_size(px(9.5))
-                                            .font_family(cairn_ui::theme::FONT_MONO)
                                             .text_color(p.text_faint)
-                                            .child(context.server.clone()),
-                                    ),
+                                            .child("Colour"),
+                                    )
+                                    .children(swatches)
+                                    .when_some(inputs.as_ref().map(|inputs| inputs.namespace.clone()), |el, input| {
+                                        el.child(div().w(px(132.0)).child(input))
+                                    }),
                             )
-                            .when_some(alias_input, |el, input| {
-                                el.child(div().w(px(130.0)).child(input))
+                            .when_some(inputs, |el, inputs| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().flex_1().min_w_0().child(inputs.debug_image))
+                                        .child(div().flex_1().min_w_0().child(inputs.node_shell_image))
+                                        .child(div().flex_1().min_w_0().child(inputs.kubectl)),
+                                )
                             })
-                            .child(
-                                div()
-                                    .id(gpui_kit::SharedString::from(format!("connect-{name}")))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .h(px(24.0))
-                                    .px(px(9.0))
-                                    .rounded(px(5.0))
-                                    .bg(p.accent_soft)
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.85))
-                                    .on_mouse_down(MouseButton::Left, {
-                                        let weak = weak.clone();
-                                        let context = context.clone();
-                                        let name = name.clone();
-                                        move |_, _, cx| {
-                                            let source = cairn_kube::ClusterSource::from_context(&context);
-                                            // Connecting rebuilds the cluster fiber and
-                                            // refreshes every pane, this view included.
-                                            // Doing that inside this view's own mouse
-                                            // handler destroys the entity that is still
-                                            // being dispatched to, which is a hard
-                                            // access violation in a release build. One
-                                            // frame later the dispatch is over.
-                                            let weak = weak.clone();
-                                            let name = name.clone();
-                                            cx.defer(move |cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    this.toast(
-                                                        format!("connecting to {name}…"),
-                                                        1,
-                                                        cx,
-                                                    );
-                                                    this.connect(source, cx);
-                                                });
-                                            });
-                                        }
-                                    })
-                                    .child(icon(IconName::Plug, 11.0, p.accent))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(p.accent)
-                                            .child("Connect"),
-                                    ),
-                            )
                             .into_any_element()
                     })),
             );
@@ -1139,6 +1353,119 @@ impl Render for SettingsView {
                     )),
             );
 
+        let weak_dirs = cx.entity().downgrade();
+        let files_section = files_section
+            .child(divider())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(section_title("Kubeconfig folders"))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(
+                                "Every file below these folders that parses as a kubeconfig is added \
+                                 to discovery. Files and folders are watched: edits refresh the context \
+                                 list and reconnect the active kubeconfig session.",
+                            ),
+                    )
+                    .children(self.dirs.iter().map(|dir| {
+                        let weak = weak_dirs.clone();
+                        let key = dir.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(RADIUS))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(icon(IconName::Folder, 11.0, p.text_faint))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(cairn_ui::theme::FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child(dir.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(gpui_kit::SharedString::from(format!("remove-kubeconfig-dir-{dir}")))
+                                    .flex()
+                                    .items_center()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let key = key.clone();
+                                        let _ = weak.update(cx, |this, cx| {
+                                            let dirs = this
+                                                .dirs
+                                                .iter()
+                                                .filter(|dir| **dir != key)
+                                                .cloned()
+                                                .collect();
+                                            this.set_dirs(dirs, cx);
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(p.text_faint)
+                                            .child("Remove"),
+                                    ),
+                            )
+                            .into_any_element()
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(button(
+                                "kubeconfig-folder-add",
+                                "Add folder…",
+                                false,
+                                {
+                                    let weak = weak_dirs.clone();
+                                    move |_, _window, cx| {
+                                        let receiver = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: false,
+                                            prompt: Some("Select a kubeconfig folder".into()),
+                                        });
+                                        let weak = weak.clone();
+                                        cx.spawn(async move |cx| {
+                                            if let Ok(Ok(Some(paths))) = receiver.await {
+                                                if let Some(path) = paths.first() {
+                                                    let path = path.display().to_string();
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        let mut dirs = this.dirs.clone();
+                                                        if !dirs.contains(&path) {
+                                                            dirs.push(path);
+                                                        }
+                                                        this.set_dirs(dirs, cx);
+                                                    });
+                                                }
+                                            }
+                                        })
+                                        .detach();
+                                    }
+                                },
+                            )),
+                    ),
+            );
         let weak_settings = cx.entity().downgrade();
         let weak_auto = cx.entity().downgrade();
         let auto = crate::prefs::prometheus_auto();

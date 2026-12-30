@@ -250,6 +250,10 @@ pub struct DetailView {
     editing: bool,
     edit_state: Option<Entity<EditorState>>,
     edit_error: Option<String>,
+    /// The YAML the edit started from; the review step diffs against it.
+    edit_original: Option<String>,
+    /// First Apply click reviews the diff; the second confirms the PUT.
+    confirm_apply: bool,
     applying: bool,
     /// Secret values stay masked until the operator asks for them.
     secret_revealed: bool,
@@ -354,6 +358,8 @@ impl DetailView {
             editing: false,
             edit_state: None,
             edit_error: None,
+            edit_original: None,
+            confirm_apply: false,
             applying: false,
             secret_revealed: false,
             scroll: ScrollHandle::new(),
@@ -461,7 +467,11 @@ impl DetailView {
         default_name: String,
         cx: &mut gpui_kit::Context<Self>,
     ) {
-        let image = crate::prefs::debug_image();
+        let cluster_key = self
+            .resource(cx)
+            .map(|(_, cluster)| cluster.info().name)
+            .unwrap_or_default();
+        let image = crate::prefs::cluster_debug_image(&cluster_key);
         let name_input = cx.new(|cx| {
             let mut input = TextBox::new("container name", cx);
             input.set_text(default_name, cx);
@@ -841,11 +851,13 @@ impl DetailView {
         let state = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("yaml")
-                .default_value(yaml)
+                .default_value(yaml.clone())
         });
         self.edit_state = Some(state);
         self.editing = true;
         self.edit_error = None;
+        self.edit_original = Some(yaml);
+        self.confirm_apply = false;
         self.applying = false;
         self.tab = 1;
         cx.notify();
@@ -855,6 +867,8 @@ impl DetailView {
         self.editing = false;
         self.edit_state = None;
         self.edit_error = None;
+        self.edit_original = None;
+        self.confirm_apply = false;
         self.applying = false;
         cx.notify();
     }
@@ -869,10 +883,15 @@ impl DetailView {
             .and_then(|(_, cluster)| cluster.client())
             .is_some();
         let notice = if live {
-            "Editing YAML · Apply sends a PUT to the API server (cannot be undone)"
+            "Editing YAML · Review diff first, then Confirm apply sends a PUT (cannot be undone)"
         } else {
-            "Editing YAML · DEMO: Apply only changes the local simulator"
+            "Editing YAML · DEMO: Review diff first, then Confirm apply changes the simulator"
         };
+        let confirm = self.confirm_apply;
+        let diff_text = confirm.then(|| {
+            let current = state.read(cx).value().to_string();
+            crate::diff::changed_lines(self.edit_original.as_deref().unwrap_or(""), &current, 90)
+        });
         div()
             .flex()
             .flex_col()
@@ -904,10 +923,32 @@ impl DetailView {
                     ))
                     .child(action_button(
                         "apply-yaml-edit",
-                        IconName::Save,
-                        if self.applying { "Applying…" } else { "Apply" },
-                        if self.applying { p.text_faint } else { p.success },
-                        cx.listener(|this, _, _, cx| this.apply_edit(cx)),
+                        if confirm { IconName::Check } else { IconName::Save },
+                        if self.applying {
+                            "Applying…"
+                        } else if confirm {
+                            "Confirm apply"
+                        } else {
+                            "Review diff"
+                        },
+                        if self.applying {
+                            p.text_faint
+                        } else if confirm {
+                            p.success
+                        } else {
+                            p.accent
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            if this.applying {
+                                return;
+                            }
+                            if !this.confirm_apply {
+                                this.confirm_apply = true;
+                                cx.notify();
+                                return;
+                            }
+                            this.apply_edit(cx);
+                        }),
                     )),
             )
             .when_some(self.edit_error.clone(), |el, error| {
@@ -919,6 +960,54 @@ impl DetailView {
                         .text_color(p.danger)
                         .bg(p.danger.opacity(0.12))
                         .child(error),
+                )
+            })
+            .when_some(diff_text, |el, diff| {
+                let lines: Vec<AnyElement> = diff
+                    .lines()
+                    .map(|line| {
+                        let color = if line.starts_with('+') {
+                            p.success
+                        } else if line.starts_with('-') {
+                            p.danger
+                        } else {
+                            p.text_muted
+                        };
+                        div()
+                            .text_size(px(9.5))
+                            .font_family(FONT_MONO)
+                            .text_color(color)
+                            .child(line.to_string())
+                            .into_any_element()
+                    })
+                    .collect();
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .mx(px(6.0))
+                        .mt(px(6.0))
+                        .p(px(7.0))
+                        .rounded(px(RADIUS))
+                        .border_1()
+                        .border_color(p.accent_soft)
+                        .bg(p.elevated)
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(p.text_faint)
+                                .child("Diff against the live object (green added, red removed)"),
+                        )
+                        .child(
+                            div()
+                                .id("yaml-edit-diff")
+                                .flex()
+                                .flex_col()
+                                .max_h(px(170.0))
+                                .overflow_y_scroll()
+                                .children(lines),
+                        ),
                 )
             })
             .child(
@@ -1004,6 +1093,8 @@ impl DetailView {
                             this.editing = false;
                             this.edit_state = None;
                             this.edit_error = None;
+                            this.edit_original = None;
+                            this.confirm_apply = false;
                             this.tab = 0;
                             let _ = workbench.update(cx, |wb, cx| {
                                 wb.toast("YAML applied", 1, cx);
@@ -1023,6 +1114,8 @@ impl DetailView {
                     store.upsert(parsed);
                     self.editing = false;
                     self.edit_state = None;
+                    self.edit_original = None;
+                    self.confirm_apply = false;
                     self.applying = false;
                     self.tab = 0;
                     let _ = workbench.update(cx, |wb, cx| {
@@ -1261,6 +1354,7 @@ impl Render for DetailView {
                 }
             }
             2 => self.events(&resource, &cluster, cx),
+            3 => self.relations(&resource, &cluster, cx),
             _ => self.details(&resource, &cluster, cx),
         };
 
@@ -1299,7 +1393,12 @@ impl Render for DetailView {
         };
         let tabs = segmented(
             cx,
-            &[("Details", "details"), ("YAML", "yaml"), ("Events", "events")],
+            &[
+                ("Details", "details"),
+                ("YAML", "yaml"),
+                ("Events", "events"),
+                ("Relations", "relations"),
+            ],
             self.tab,
             std::rc::Rc::new(cx.listener(|this, index: &usize, _, cx| {
                 this.tab = *index;
@@ -1678,9 +1777,15 @@ impl DetailView {
         let suspend_path = live_path(resource);
 
         let weak_logs = self.workbench.clone();
+        let weak_workload_logs = self.workbench.clone();
         let pod_namespace = resource.namespace.clone().unwrap_or_default();
         let pod_name = resource.name.clone();
         let is_pod = resource.kind == "Pod";
+        let is_workload = matches!(
+            resource.kind,
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "CronJob"
+        );
+        let workload_kind = resource.kind;
         let is_service = resource.kind == "Service";
         let is_node = resource.kind == "Node";
         let node_name = resource.name.clone();
@@ -2088,6 +2193,31 @@ impl DetailView {
                     },
                 ))
             })
+            .when(is_workload, |el| {
+                let namespace = pod_namespace.clone();
+                let name = pod_name.clone();
+                el.child(action_button(
+                    "open-workload-logs",
+                    IconName::ScrollText,
+                    "Logs",
+                    p.cyan,
+                    move |_, window, cx| {
+                        let namespace = namespace.clone();
+                        let name = name.clone();
+                        let _ = weak_workload_logs.update(cx, |this, cx| {
+                            this.open(
+                                TabKind::WorkloadLogs {
+                                    namespace,
+                                    kind: workload_kind,
+                                    name,
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+            })
             .when(is_pod, |el| {
                 let namespace = pod_namespace.clone();
                 let pod = pod_name.clone();
@@ -2252,6 +2382,259 @@ impl DetailView {
                     .font_family(FONT_MONO)
                     .text_color(p.text_faint)
                     .child(resource.uid.chars().take(8).collect::<String>()),
+            )
+            .into_any_element()
+    }
+
+    /// Relationship map: owners/dependencies on the left, dependents on the
+    /// right, a clickable card per node and edges painted on a canvas behind
+    /// them. Layout is column-based so it survives any drawer width.
+    fn relations(
+        &self,
+        resource: &Resource,
+        cluster: &cairn_kube::ClusterHandle,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let graph = crate::views::relations::build(resource, &cluster.store());
+        if graph.is_empty() {
+            return div()
+                .id("detail-relations")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .occlude()
+                .px(px(12.0))
+                .py(px(12.0))
+                .gap(px(6.0))
+                .child(section_title("Relationship map"))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child(
+                            "No owner, dependent, selector or volume reference for this object \
+                             exists in the current snapshot.",
+                        ),
+                )
+                .into_any_element();
+        }
+        let rows = graph.upstream.len().max(graph.downstream.len()).max(1);
+        let center_row = rows / 2;
+        let row_step = 58.0_f32;
+        let top = 14.0_f32;
+        let card_h = 46.0_f32;
+        let height = top + rows as f32 * row_step + 12.0;
+        let left_count = graph.upstream.len();
+        let right_count = graph.downstream.len();
+
+        let line_color = p.border;
+        let canvas = gpui_kit::canvas(
+            move |bounds, _window, _cx| {
+                let width = f32::from(bounds.size.width);
+                let mut segments: Vec<(f32, f32, f32, f32)> = Vec::new();
+                for index in 0..left_count {
+                    segments.push((
+                        width * 0.315,
+                        top + index as f32 * row_step + card_h / 2.0,
+                        width * 0.35,
+                        top + center_row as f32 * row_step + card_h / 2.0,
+                    ));
+                }
+                for index in 0..right_count {
+                    segments.push((
+                        width * 0.65,
+                        top + center_row as f32 * row_step + card_h / 2.0,
+                        width * 0.685,
+                        top + index as f32 * row_step + card_h / 2.0,
+                    ));
+                }
+                segments
+            },
+            move |_bounds, segments, window, _cx| {
+                let mut builder = gpui_kit::PathBuilder::stroke(px(1.0));
+                for (x1, y1, x2, y2) in segments {
+                    builder.move_to(gpui_kit::point(px(x1), px(y1)));
+                    builder.line_to(gpui_kit::point(px(x2), px(y2)));
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, line_color);
+                }
+            },
+        )
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h_full();
+
+        let node_card = |node: &crate::views::relations::RelNode,
+                         left_fraction: f32,
+                         row: usize,
+                         accent: gpui_kit::Rgba,
+                         weak: WeakEntity<Cairn>,
+                         cx: &mut gpui_kit::Context<Self>| {
+            let uid = node.uid.clone();
+            let clickable = !uid.is_empty();
+            div()
+                .id(gpui_kit::SharedString::from(format!(
+                    "rel-{}-{uid}",
+                    node.edge
+                )))
+                .absolute()
+                .left(relative(left_fraction))
+                .top(px(top + row as f32 * row_step))
+                .w(relative(0.30))
+                .h(px(card_h))
+                .occlude()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(1.0))
+                .px(px(7.0))
+                .rounded(px(6.0))
+                .bg(p.elevated)
+                .border_1()
+                .border_color(if clickable { p.border } else { p.border_soft })
+                .when(clickable, |el| el.cursor_pointer().hover(|s| s.bg(p.hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if uid.is_empty() {
+                            return;
+                        }
+                        let uid = uid.clone();
+                        let workbench = this.workbench.clone();
+                        // Opening another object replaces this drawer entity;
+                        // defer so the current dispatch finishes first.
+                        cx.defer(move |cx| {
+                            let _ = workbench.update(cx, |this, cx| this.select(Some(uid), cx));
+                        });
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(8.0))
+                        .text_color(accent)
+                        .child(node.edge.to_uppercase()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(10.0))
+                        .font_family(FONT_MONO)
+                        .text_color(p.text)
+                        .child(format!("{} {}", node.kind, node.name)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(8.5))
+                        .text_color(p.text_faint)
+                        .child(node.detail.clone()),
+                )
+                .into_any_element()
+        };
+
+        let weak = self.workbench.clone();
+        let upstream: Vec<AnyElement> = graph
+            .upstream
+            .iter()
+            .enumerate()
+            .map(|(index, node)| node_card(node, 0.015, index, p.cyan, weak.clone(), cx))
+            .collect();
+        let downstream: Vec<AnyElement> = graph
+            .downstream
+            .iter()
+            .enumerate()
+            .map(|(index, node)| node_card(node, 0.685, index, p.purple, weak.clone(), cx))
+            .collect();
+        let center = div()
+            .id("rel-focus")
+            .absolute()
+            .left(relative(0.35))
+            .top(px(top + center_row as f32 * row_step))
+            .w(relative(0.30))
+            .h(px(card_h))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(1.0))
+            .px(px(7.0))
+            .rounded(px(6.0))
+            .bg(p.accent_soft)
+            .border_1()
+            .border_color(p.accent)
+            .child(
+                div()
+                    .text_size(px(8.0))
+                    .text_color(p.accent)
+                    .child("SELECTED"),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.0))
+                    .font_family(FONT_MONO)
+                    .text_color(p.text)
+                    .child(format!("{} {}", resource.kind, resource.name)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(8.5))
+                    .text_color(p.text_muted)
+                    .child(graph.focus_detail.clone()),
+            );
+
+        div()
+            .id("detail-relations")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .occlude()
+            .overflow_y_scroll()
+            .px(px(12.0))
+            .py(px(10.0))
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(section_title("Relationship map"))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(p.text_faint)
+                            .child("click a node to open it · derived from ownerReferences, selectors and volume references"),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(height))
+                    .child(canvas)
+                    .children(upstream)
+                    .child(center)
+                    .children(downstream),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(9.0))
+                    .text_color(p.text_faint)
+                    .child("← dependencies / owners")
+                    .child("dependents / selected objects →"),
             )
             .into_any_element()
     }

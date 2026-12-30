@@ -7,6 +7,7 @@
 
 mod ai_tools;
 mod app;
+mod diff;
 mod port_forward;
 mod prefs;
 mod startup;

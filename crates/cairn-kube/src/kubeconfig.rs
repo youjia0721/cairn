@@ -336,17 +336,165 @@ pub fn extra_files() -> Vec<PathBuf> {
     extras().read().clone()
 }
 
+/// Folders the operator added in Settings. Every parseable kubeconfig file
+/// below them is treated as an additional source, in sorted path order.
+static EXTRA_DIRS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+
+fn extra_dirs_cell() -> &'static RwLock<Vec<PathBuf>> {
+    EXTRA_DIRS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+pub fn set_extra_dirs(dirs: Vec<PathBuf>) {
+    let mut unique: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if seen.insert(dir.clone()) {
+            unique.push(dir);
+        }
+    }
+    *extra_dirs_cell().write() = unique;
+}
+
+pub fn extra_dirs() -> Vec<PathBuf> {
+    extra_dirs_cell().read().clone()
+}
+
+/// Walk a folder for files that parse as kubeconfig with at least one
+/// context. Hidden directories and symlink loops are skipped; depth is
+/// bounded so pointing at a home directory cannot stall discovery.
+pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    walk_dir(dir, 0, &mut found);
+    found.sort();
+    found
+}
+
+fn walk_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            walk_dir(&path, depth + 1, out);
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.len() > 1024 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !text.contains("apiVersion") || !text.contains("contexts") {
+            continue;
+        }
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        let (contexts, _) = parse_report(&text, base);
+        if !contexts.is_empty() {
+            out.push(path);
+        }
+    }
+}
+
 /// The kubeconfig files this machine has, in precedence order: files the
-/// operator named, then `KUBECONFIG`, then the default location.
+/// operator named, then files found in operator folders, then `KUBECONFIG`,
+/// then the default location. Duplicate paths keep their first position.
 pub fn candidates() -> Vec<PathBuf> {
     let mut files = extra_files();
+    for dir in extra_dirs() {
+        files.extend(scan_dir(&dir));
+    }
     if let Ok(env) = std::env::var("KUBECONFIG") {
         files.extend(config_paths(&env));
     }
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         files.push(PathBuf::from(home).join(".kube").join("config"));
     }
-    files
+    let mut unique = Vec::with_capacity(files.len());
+    let mut seen = BTreeSet::new();
+    for file in files {
+        if seen.insert(file.clone()) {
+            unique.push(file);
+        }
+    }
+    unique
+}
+
+/// A fingerprint of every file discovery watches: the candidates and every
+/// regular file below the operator folders (so a newly added or removed file
+/// changes the value even before discovery parses it). Used by the background
+/// watcher to decide whether to reload contexts.
+pub fn watch_fingerprint() -> u64 {
+    let mut paths: Vec<PathBuf> = candidates();
+    for dir in extra_dirs() {
+        collect_all_files(&dir, 0, &mut paths);
+    }
+    paths.sort();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for path in paths {
+        mix(path.to_string_lossy().as_bytes());
+        let metadata = std::fs::metadata(&path).ok();
+        let len = metadata.as_ref().map(|m| m.len()).unwrap_or(u64::MAX);
+        let modified = metadata
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        mix(&len.to_le_bytes());
+        mix(&modified.to_le_bytes());
+    }
+    hash
+}
+
+fn collect_all_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_all_files(&path, depth + 1, out);
+        } else if file_type.is_file() {
+            out.push(path);
+        }
+    }
 }
 
 /// Split a `KUBECONFIG` value with the platform's own separator.
@@ -1054,5 +1202,74 @@ users:
     #[test]
     fn an_empty_kubeconfig_variable_contributes_nothing() {
         assert!(config_paths("").is_empty());
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cairn-kubeconfig-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn context_yaml(name: &str, server: &str) -> String {
+        format!(
+            "apiVersion: v1\nkind: Config\nclusters:\n- name: {name}\n  cluster:\n    server: {server}\ncontexts:\n- name: {name}\n  context:\n    cluster: {name}\n    user: u\nusers:\n- name: u\n  user:\n    token: t\n"
+        )
+    }
+
+    #[test]
+    fn a_folder_is_scanned_for_parseable_kubeconfigs_only() {
+        let dir = temp_dir("scan");
+        let nested = dir.join("team-a");
+        std::fs::create_dir_all(&nested).expect("nested");
+        std::fs::write(nested.join("cluster.kubeconfig"), context_yaml("alpha", "https://alpha.example:6443")).unwrap();
+        std::fs::write(dir.join("beta.yaml"), context_yaml("beta", "https://beta.example:6443")).unwrap();
+        // Not a kubeconfig: must be ignored rather than reported as a broken file.
+        std::fs::write(dir.join("deployment.yaml"), "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n").unwrap();
+        let found = scan_dir(&dir);
+        assert_eq!(found.len(), 2, "found: {found:?}");
+        assert!(found.iter().any(|p| p.ends_with("alpha") || p.ends_with("cluster.kubeconfig")) || found.iter().any(|p| p.file_name().unwrap() == "cluster.kubeconfig"));
+        assert!(found.iter().any(|p| p.file_name().unwrap() == "beta.yaml"));
+        assert!(!found.iter().any(|p| p.file_name().unwrap() == "deployment.yaml"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidates_include_operator_folders_and_deduplicate() {
+        let dir = temp_dir("candidates");
+        let file = dir.join("one.yaml");
+        std::fs::write(&file, context_yaml("one", "https://one.example:6443")).unwrap();
+        let before = extra_files();
+        let before_dirs = extra_dirs();
+        set_extra_files(vec![file.clone()]);
+        set_extra_dirs(vec![dir.clone()]);
+        let listed = candidates();
+        let count = listed.iter().filter(|path| **path == file).count();
+        assert_eq!(count, 1, "a file named directly and inside a folder is listed once");
+        assert!(listed.contains(&file));
+        set_extra_files(before);
+        set_extra_dirs(before_dirs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_fingerprint_changes_when_a_watched_file_changes() {
+        let dir = temp_dir("fingerprint");
+        let file = dir.join("live.yaml");
+        std::fs::write(&file, context_yaml("live", "https://one.example:6443")).unwrap();
+        let before = extra_dirs();
+        set_extra_dirs(vec![dir.clone()]);
+        let first = watch_fingerprint();
+        std::fs::write(&file, context_yaml("live", "https://two.example:6443")).unwrap();
+        let second = watch_fingerprint();
+        assert_ne!(first, second);
+        set_extra_dirs(before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

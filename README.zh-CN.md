@@ -136,8 +136,14 @@ Key 不在这个文件里。
 - 每种资源独立 Kubernetes watch，带 `resourceVersion` 游标；`410 Gone` 自动重新 list，服务器或
   代理不支持 watch 时如实降级为轮询。Store 按身份、类型、命名空间、owner 和 node 建索引，
   列表和关系查询不再每次重绘都扫描整个快照。
+- kubeconfig **文件与目录**：设置里既可以添加单个文件，也可以添加目录（目录下每个能解析出至少
+  一个 context 的 kubeconfig 文件都会被收录）。后台会轮询被监视的文件与目录：发生变化时刷新
+  context 列表，当前 kubeconfig 会话对应的 context 仍存在则用新凭据自动重连。
 - 多集群热栏：每个会话是一个根上下文，有自己的 fiber、标签页、抽屉与 AI 会话。
-  一键切换，不重连。扩展面板可以固定到同一栏，从任何分区直接打开。
+  一键切换，不重连。扩展面板可以固定到同一栏，从任何分区直接打开。**按集群设置**位于设置页
+  每个 context 的卡片上：别名与七种身份颜色之一（显示在会话标签、顶栏集群胶囊和状态栏）、
+  连接或挂载会话时自动应用的默认 namespace、按集群覆盖的 debug 与 node-shell 镜像，以及
+  端口转发和 Prometheus 自动发现使用的 `kubectl` 路径（留空即继承全局设置）。
 - 一键 **DEMO / LIVE**。顶栏徽标始终标明当前是哪一个，Cairn 不会把模拟数据当作真实数据展示。
 
 **浏览与操作**
@@ -147,6 +153,11 @@ Key 不在这个文件里。
   YAML 编辑器改为代码编辑器，编辑时实时高亮、显示行号，支持 `Ctrl+F` 搜索和原生复制粘贴。
   Delete 与 Rollback 按钮点击后进入进行中状态，并等待资源状态反映操作结果后恢复；删除完成后自动关闭抽屉。
 - Pod 日志默认定位到最新一行；过滤词在行内高亮，其余文本保持可读。
+  工作负载抽屉打开**合并日志**：Deployment、StatefulSet、DaemonSet、ReplicaSet、Job 或
+  CronJob 的所有 Pod 通过 `ownerReferences` 解析（包括 Deployment → ReplicaSet → Pod 与
+  CronJob → Job → Pod），按各 Pod 的默认容器拉取日志并按时间戳交错合并，每行带 `[pod]`
+  前缀。Pod 日志与合并日志都可以把当前可见（过滤后）的行导出为带时间戳的 `.log` 文件到
+  「下载」目录（`CAIRN_EXPORT_DIR` 可覆盖目录），并提示保存路径。
   Tab 栏左右箭头只在页签超出宽度时亮起，可按页左右滚动。
 - Pod、Service、EndpointSlice 在列表和抽屉中展示监听端口。抽屉标题栏或端口行旁的 Forward 会在侧边栏内展开本地端口输入框；启动后注册为会话级转发、在该对象下方列出活动转发，并在监听就绪后自动用默认浏览器打开本地地址。每条转发是由工作区持有的组件 fiber，显示 ready/重试状态、按上限退避重连，停止、切换/停用集群或关闭会话都走同一个卸载逆操作。Network 二级菜单中的 Port forwards 页面集中列出当前会话的转发并提供 Open/Stop；模拟集群拒绝启动，缺少 `kubectl` 时会明确报错，而不是看起来像按钮没反应。
 - 展开的指标折线图每个指标独立保存时间区间（30m/1h/3h/8h/12h）；存在 Prometheus provider 时按所选区间查询历史，否则沿用内存中的实时样本。每个 container 的 CPU/内存卡片也可展开，并查询该容器的历史；requests、limits、capacity 阈值用与图例同色的虚线表示。Pod 的 CPU/内存迷你图与展开按钮靠右对齐；抽屉文字进入同一选区，可用 Ctrl/Cmd+C 复制。
@@ -168,8 +179,11 @@ Key 不在这个文件里。
   Node 图叠加该节点全部 Pod 的 requests/limits 累加值以及 capacity。Prometheus 速率查询统一使用 1 分钟窗口。没有采集到数据时显示 `—`，
   不伪造 0。
 - 详情抽屉：元数据、标签、容器、conditions、rollout、routing、事件与高亮 YAML。
-  **编辑后 Apply** 在 LIVE 上走真实 `PUT`。值可一键复制，`kubectl apply` 留下的
-  last-applied 配置会单独展示。拖动左侧边缘可以改变宽度，宽度会跨重启保留。
+  **编辑后 Apply** 改为两步写入：先点 **Review diff** 显示编辑内容与实时对象的 unified diff（改动行带上下文），
+  再点 **Confirm apply** 才会在 LIVE 上发送真实 `PUT`（DEMO 下只更新模拟器）。值可一键复制，`kubectl apply` 留下的
+  last-applied 配置会单独展示。**Relations** 页签渲染可点击的关系图：左侧是 owner 链与依赖，
+  右侧是拥有的 Pod、选中它的 Service、Ingress 后端与卷引用，卡片之间绘制连线，点击节点打开对应对象。
+  拖动左侧边缘可以改变宽度，宽度会跨重启保留。
 - Pod 的每个容器一张卡片：状态、重启、镜像、端口、挂载、探针、requests/limits、
   实时 CPU/内存与 sparkline。
 - 用量数据默认来自 `metrics.k8s.io`，也可以来自 Prometheus：设置里填端点，或自动发现
@@ -335,7 +349,7 @@ Cairn 宁愿说「未实现」，也不伪造结果：
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-工作区共 308 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
+工作区共 320 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
 reconciliation 不动点、hot swap 回滚）、Kubernetes 客户端对本地 HTTP 服务器的行为
 （list 解析、CRD discovery、指标折算、凭据与 401 路径）、组件边界（key 命名、schema 校验、
 能力拒绝、原生与 WASM 加载器、信任策略）、AI sidecar 协议，以及 UI 的纯函数。

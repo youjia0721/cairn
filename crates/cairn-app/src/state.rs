@@ -86,6 +86,12 @@ pub enum TabKind {
         pod: String,
         container: Option<String>,
     },
+    /// Combined, timestamp-interleaved logs of every pod of one workload.
+    WorkloadLogs {
+        namespace: String,
+        kind: &'static str,
+        name: String,
+    },
     Terminal {
         target: TerminalTarget,
     },
@@ -119,6 +125,11 @@ impl TabKind {
                 format!("res:{kind}:{}", namespace.clone().unwrap_or_default())
             }
             TabKind::Logs { namespace, pod, .. } => format!("logs:{namespace}:{pod}"),
+            TabKind::WorkloadLogs {
+                namespace,
+                kind,
+                name,
+            } => format!("wlogs:{kind}:{namespace}:{name}"),
             TabKind::Terminal { target } => target.key(),
             TabKind::Create => "create".into(),
             TabKind::PortForwards => "port-forwards".into(),
@@ -180,6 +191,19 @@ impl TabKind {
                 container: None,
             });
         }
+        if let Some(rest) = spec.strip_prefix("wlogs:") {
+            let (kind, rest) = rest.split_once(':')?;
+            let (namespace, name) = rest.split_once('/')?;
+            if namespace.is_empty() || name.is_empty() {
+                return None;
+            }
+            let kind = crate::state::canonical_kind(kind)?;
+            return Some(TabKind::WorkloadLogs {
+                namespace: namespace.to_string(),
+                kind,
+                name: name.to_string(),
+            });
+        }
         if let Some(rest) = spec.strip_prefix("term-node:") {
             let node = rest.trim();
             if node.is_empty() {
@@ -226,6 +250,7 @@ impl TabKind {
             TabKind::Catalog => "Catalog".into(),
             TabKind::Resources { kind, .. } => plural(kind),
             TabKind::Logs { pod, .. } => format!("Logs · {pod}"),
+            TabKind::WorkloadLogs { kind, name, .. } => format!("Logs · {kind} {name}"),
             TabKind::Terminal { target } => target.title(),
             TabKind::Create => "Create resource".into(),
             TabKind::PortForwards => "Port forwards".into(),
@@ -612,10 +637,12 @@ impl Workspace {
             ));
         }
         let info = cluster.info();
+        let kubectl = crate::prefs::cluster_kubectl(&info.name);
         let (fiber, status) = port_forward::start_component(
             &self.ctx,
             &info.name,
             info.kubeconfig.as_deref(),
+            kubectl.as_deref(),
             namespace,
             target,
             local_port,
@@ -704,6 +731,7 @@ pub fn base_entries(
     };
     let live = matches!(source, ClusterSource::Kubeconfig { .. });
     let explicit = !url.trim().is_empty();
+    let pref_key = crate::prefs::source_key(source);
     let mut prometheus = Entry::new(
         "prometheus",
         prometheus_component(),
@@ -713,6 +741,11 @@ pub fn base_entries(
             token: std::env::var("CAIRN_PROMETHEUS_TOKEN").ok(),
             context,
             kubeconfig,
+            kubectl: if live {
+                crate::prefs::cluster_kubectl(&pref_key)
+            } else {
+                None
+            },
         }),
     );
     // The component stays in the configuration (so the inspector can show it)
@@ -742,6 +775,8 @@ pub struct PrometheusConfig {
     /// source was not a kubeconfig and discovery cannot run.
     pub context: String,
     pub kubeconfig: Option<String>,
+    /// Per-cluster kubectl override for the discovery port-forward child.
+    pub kubectl: Option<String>,
 }
 
 static PROMETHEUS: OnceLock<Component> = OnceLock::new();
@@ -939,6 +974,7 @@ fn run_discovery(
             }
         };
         let mut forward = match cairn_kube::prometheus::LocalForward::start(
+            config.kubectl.as_deref(),
             config.kubeconfig.as_deref(),
             &config.context,
             &found.namespace,
@@ -1064,12 +1100,14 @@ impl Workspace {
                 ),
                 _ => (String::new(), None),
             };
+            let pref_key = crate::prefs::source_key(&self.cluster_source);
             entry.config = ConfigValue::new(PrometheusConfig {
                 url: url.clone(),
                 auto,
                 token: std::env::var("CAIRN_PROMETHEUS_TOKEN").ok(),
                 context,
                 kubeconfig,
+                kubectl: crate::prefs::cluster_kubectl(&pref_key),
             });
             entry.disabled = url.trim().is_empty() && !(auto && live);
             self.loader.render(&self.entries);

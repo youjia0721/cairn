@@ -436,6 +436,7 @@ pub struct LocalForward {
 
 impl LocalForward {
     pub fn start(
+        kubectl: Option<&str>,
         kubeconfig: Option<&str>,
         context: &str,
         namespace: &str,
@@ -443,7 +444,11 @@ impl LocalForward {
         remote_port: u16,
     ) -> Result<LocalForward, String> {
         let local_port = free_local_port()?;
-        let mut command = Command::new("kubectl");
+        let program = kubectl
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .unwrap_or("kubectl");
+        let mut command = Command::new(program);
         if let Some(kubeconfig) = kubeconfig {
             command.args(["--kubeconfig", kubeconfig]);
         }
