@@ -138,6 +138,8 @@ pub struct Cairn {
     sessions: Vec<SessionSlot>,
     active_session: usize,
     _ticker: gpui_kit::Task<()>,
+    /// Background kubeconfig watcher; cancelled when the window closes.
+    _kube_watch: gpui_kit::Task<()>,
 }
 
 /// Width of the resource-category rail. It expands to show labels next to the
@@ -349,6 +351,9 @@ enum MenuAction {
 /// handle are created only when the operator first switches to them.
 struct SessionSlot {
     title: String,
+    /// Preference key for this session's cluster (kubeconfig context name or
+    /// `cairn-demo`); colours and aliases are looked up by it.
+    key: String,
     workspace: Option<Workspace>,
     lazy: Option<cairn_kube::ClusterSource>,
     detail: Option<Entity<views::detail::DetailView>>,
@@ -471,6 +476,7 @@ impl Cairn {
                 .filter(|context| context.name != session_title)
                 .map(|context| SessionSlot {
                     title: context.name.clone(),
+                    key: context.name.clone(),
                     workspace: None,
                     lazy: Some(cairn_kube::ClusterSource::from_context(context)),
                     detail: None,
@@ -486,6 +492,7 @@ impl Cairn {
         };
         let mut sessions = vec![SessionSlot {
             title: session_title.clone(),
+            key: session_title.clone(),
             workspace: None,
             lazy: None,
             detail: None,
@@ -496,6 +503,7 @@ impl Cairn {
             last_status: 0,
         }];
         sessions.extend(lazy_sessions);
+        let initial_source = source.clone();
         let workspace = Workspace::new(source);
         let palette_input = cx.new(|cx| TextBox::new("Type a command, resource or object…", cx));
         let menu_query = cx.new(|cx| TextBox::new("Search clusters or namespaces…", cx));
@@ -551,6 +559,35 @@ impl Cairn {
             }
         });
 
+        let kube_weak = cx.entity().downgrade();
+        let kube_watch = cx.spawn(async move |_, cx| {
+            if std::env::var("CAIRN_NO_KUBECONFIG_WATCH").is_ok() {
+                return;
+            }
+            let mut last = cx
+                .background_executor()
+                .spawn(async { cairn_kube::kubeconfig::watch_fingerprint() })
+                .await;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(2))
+                    .await;
+                let next = cx
+                    .background_executor()
+                    .spawn(async { cairn_kube::kubeconfig::watch_fingerprint() })
+                    .await;
+                if next == last {
+                    continue;
+                }
+                last = next;
+                if kube_weak
+                    .update(cx, |this, cx| this.kubeconfig_changed(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut view = Cairn {
             workspace,
             focus,
@@ -582,7 +619,9 @@ impl Cairn {
             sessions,
             active_session: 0,
             _ticker: ticker,
+            _kube_watch: kube_watch,
         };
+        view.apply_source_defaults(&initial_source);
         // The palette owns a list, so it owns the arrow keys and Enter. Wiring
         // these on the field (rather than on the overlay) keeps focus in the
         // input while the selection moves.
@@ -1034,7 +1073,13 @@ impl Cairn {
             None => match self.sessions[index].lazy.take() {
                 Some(source) => {
                     crate::startup::note(format!("mount session {}", source.label()));
-                    Workspace::new(source)
+                    let mut workspace = Workspace::new(source.clone());
+                    if let Some(namespace) = crate::prefs::cluster_default_namespace(
+                        &crate::prefs::source_key(&source),
+                    ) {
+                        workspace.set_namespaces(std::collections::BTreeSet::from([namespace]));
+                    }
+                    workspace
                 }
                 None => return,
             },
@@ -1085,6 +1130,7 @@ impl Cairn {
         let title = self.unique_session_title(&source.label(), false);
         self.sessions.push(SessionSlot {
             title,
+            key: source.label(),
             workspace: None,
             lazy: Some(source),
             detail: None,
@@ -1154,6 +1200,7 @@ impl Cairn {
     pub fn connect(&mut self, source: cairn_kube::ClusterSource, cx: &mut Context<Self>) {
         let label = source.label();
         crate::startup::note(format!("connect to {label}"));
+        self.apply_source_defaults(&source);
         self.workspace.set_cluster_source(source);
         let title = self.unique_session_title(&label, true);
         self.sessions[self.active_session].title = title;
@@ -1220,6 +1267,84 @@ impl Cairn {
             )
         };
         self.toast(message, if found == 0 { 2 } else { 1 }, cx);
+        cx.notify();
+    }
+
+    /// Apply a cluster's default-namespace preference to the active workspace.
+    fn apply_source_defaults(&mut self, source: &cairn_kube::ClusterSource) {
+        let key = crate::prefs::source_key(source);
+        if let Some(namespace) = crate::prefs::cluster_default_namespace(&key) {
+            self.workspace
+                .set_namespaces(std::collections::BTreeSet::from([namespace]));
+        }
+    }
+
+    /// Called by the background kubeconfig watcher when a watched file or
+    /// folder changed. Contexts are re-discovered; an active kubeconfig
+    /// session whose context still exists reconnects with the new credentials.
+    fn kubeconfig_changed(&mut self, cx: &mut Context<Self>) {
+        let discovery = cairn_kube::kubeconfig::discover_report();
+        for error in &discovery.errors {
+            crate::startup::note(format!("kubeconfig: {error}"));
+        }
+        self.contexts = discovery.contexts;
+        match self.workspace.cluster_source.clone() {
+            cairn_kube::ClusterSource::Kubeconfig { context, .. } => {
+                if let Some(found) = self
+                    .contexts
+                    .iter()
+                    .find(|candidate| candidate.name == context)
+                    .cloned()
+                {
+                    self.toast(
+                        format!("kubeconfig changed · reconnecting to {context}"),
+                        1,
+                        cx,
+                    );
+                    self.connect(cairn_kube::ClusterSource::from_context(&found), cx);
+                } else {
+                    self.toast(
+                        format!("kubeconfig changed · context {context} is no longer listed"),
+                        2,
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
+            _ => {
+                self.toast(
+                    format!(
+                        "kubeconfig changed · {} context(s) available",
+                        self.contexts.len()
+                    ),
+                    1,
+                    cx,
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// Settings changed a per-cluster preference. A default namespace applies
+    /// to the live workspace immediately; colours and image overrides are read
+    /// on the next paint.
+    pub fn cluster_pref_changed(&mut self, context: &str, cx: &mut Context<Self>) {
+        if self
+            .workspace
+            .cluster()
+            .is_some_and(|cluster| cluster.info().name == context)
+        {
+            match crate::prefs::cluster_default_namespace(context) {
+                Some(namespace) => {
+                    self.workspace
+                        .set_namespaces(std::collections::BTreeSet::from([namespace]));
+                }
+                None => {
+                    self.workspace
+                        .set_namespaces(std::collections::BTreeSet::new());
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -2646,6 +2771,7 @@ impl Cairn {
         let name = info.map(|i| i.name.clone()).unwrap_or_else(|| "disconnected".into());
         let alias = crate::prefs::cluster_alias(&name);
         let display_name = alias.clone().unwrap_or_else(|| name.clone());
+        let identity = crate::prefs::cluster_color(&name).and_then(|token| p.named(&token));
         let server = info.map(|i| i.server.clone()).unwrap_or_default();
         let namespace = namespace_label.to_string();
         // The header has to fit every control without overlapping at narrow
@@ -2765,6 +2891,15 @@ impl Cairn {
                                 },
                                 7.0,
                             ))
+                            .when_some(identity, |el, color| {
+                                el.child(
+                                    div()
+                                        .w(px(3.0))
+                                        .h(px(14.0))
+                                        .rounded(px(2.0))
+                                        .bg(color),
+                                )
+                            })
                             .child(
                                 div()
                                     .min_w_0()
@@ -3721,7 +3856,9 @@ impl Cairn {
                 let active = index == self.active_session;
                 let weak_switch = cx.entity().downgrade();
                 let weak_close = cx.entity().downgrade();
-                let title = slot.title.clone();
+                let title = crate::prefs::cluster_alias(&slot.key).unwrap_or_else(|| slot.title.clone());
+                let identity = crate::prefs::cluster_color(&slot.key)
+                    .and_then(|token| p.named(&token));
                 div()
                     .id(SharedString::from(format!("session-{index}")))
                     .flex()
@@ -3737,7 +3874,10 @@ impl Cairn {
                         let _ =
                             weak_switch.update(cx, |this, cx| this.switch_session(index, cx));
                     })
-                    .child(dot(if active { p.success } else { p.text_faint }, 5.0))
+                    .child(dot(
+                        identity.unwrap_or(if active { p.success } else { p.text_faint }),
+                        5.0,
+                    ))
                     .child(
                         div()
                             .text_size(px(10.5))
@@ -4535,7 +4675,7 @@ fn kind_icon(kind: &TabKind) -> IconName {
         TabKind::Overview => IconName::Gauge,
         TabKind::Catalog => IconName::Blocks,
         TabKind::Resources { kind, .. } => icon_for_kind(kind),
-        TabKind::Logs { .. } => IconName::ScrollText,
+        TabKind::Logs { .. } | TabKind::WorkloadLogs { .. } => IconName::ScrollText,
         TabKind::Terminal { .. } => IconName::SquareTerminal,
         TabKind::Create => IconName::FilePlus,
         TabKind::PortForwards => IconName::PlugZap,
@@ -4559,7 +4699,7 @@ fn kind_color_for(kind: &TabKind, p: cairn_ui::Palette) -> gpui_kit::Rgba {
             "Service" | "Ingress" => p.cyan,
             _ => p.text_muted,
         },
-        TabKind::Logs { .. } | TabKind::Terminal { .. } => p.cyan,
+        TabKind::Logs { .. } | TabKind::WorkloadLogs { .. } | TabKind::Terminal { .. } => p.cyan,
         TabKind::Create => p.success,
         TabKind::PortForwards => p.cyan,
         TabKind::Events => p.warning,

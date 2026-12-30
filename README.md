@@ -166,9 +166,19 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   polling fallback for servers or proxies that cannot sustain a watch. The store indexes objects
   by identity, kind, namespace, owner and node, so list and relationship queries do not scan the
   whole snapshot on every repaint.
+- Kubeconfig files **and folders**: Settings can add individual files or folders (every file
+  below a folder that parses as a kubeconfig with at least one context is picked up). Watched
+  files and folders are polled in the background: when they change, the context list refreshes
+  and an active kubeconfig session whose context still exists reconnects with the new
+  credentials.
 - Multi-cluster hotbar: each session is a root context with its own fibers, tabs, drawer and AI
   conversation. Switching is one click and does not reconnect. Extension panels can be pinned
-  to the same bar and opened from any section.
+  to the same bar and opened from any section. **Per-cluster settings** live in Settings beside
+  each context: an alias and one of seven identity colours (shown on the session chip, the
+  top-bar cluster pill and the status bar), a default namespace applied when the cluster is
+  connected or a session is mounted, per-cluster debug and node-shell image overrides, and a
+  `kubectl` path override used by port-forwarding and Prometheus auto-discovery (all inherit the
+  global setting when left empty).
 - A one-step **DEMO / LIVE** switch. The chip always says which one you are looking at; Cairn
   never presents simulated data as real.
 
@@ -180,7 +190,13 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   clipboard operations. Delete and rollback buttons show an in-progress state and wait for the
   store to reflect the result; a completed delete closes the drawer.
 - Pod logs open on the newest line. The filter highlights every match in place, with the rest of the
-  line left readable. The tab strip has left/right arrows that light up only when the open tabs
+  line left readable. A workload's drawer opens **combined workload logs** for every Pod of a
+  Deployment, StatefulSet, DaemonSet, ReplicaSet, Job or CronJob: pods are resolved through
+  `ownerReferences` (including Deployment → ReplicaSet → Pod and CronJob → Job → Pod), each Pod's
+  default container is queried and the lines are merged by timestamp with a `[pod]` prefix. Both
+  the pod pane and the combined pane export the currently visible (filtered) lines to a
+  timestamped `.log` file in Downloads (`CAIRN_EXPORT_DIR` overrides the folder) and report the
+  saved path. The tab strip has left/right arrows that light up only when the open tabs
   overflow; they scroll the strip a page at a time.
 - Pods, Services and EndpointSlices show their listening ports in both the table and the drawer.
   Forward in the drawer header or beside a port opens an inline local-port prompt there; starting
@@ -221,9 +237,14 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   limits; node charts overlay the sum of their pods' requests and limits plus node capacity. Prometheus rate queries use a one-minute window. Missing measurements show
   `—` instead of a fake zero.
 - Detail drawer with metadata, labels, containers, conditions, rollout, routing, events and
-  highlighted YAML. **Edit then Apply** issues a real `PUT` on LIVE. Values copy in one click,
-  and the last configuration sent by `kubectl apply` appears as a separate section when present.
-  Drag its left edge to resize; the width is remembered across restarts.
+  highlighted YAML. **Edit then Apply** is a two-step write: **Review diff** shows a unified diff
+  of the edited YAML against the live object (changed lines with context), and only **Confirm
+  apply** sends the real `PUT` on LIVE (or updates the simulator on DEMO). Values copy in one
+  click, and the last configuration sent by `kubectl apply` appears as a separate section when
+  present. A **Relations** tab renders a clickable relationship map around the object — owner
+  chain and dependencies on the left, owned Pods, selecting Services, Ingress backends and
+  volume references on the right — with edges painted between the cards and a click opening the
+  related object. Drag its left edge to resize; the width is remembered across restarts.
 - Per-container cards for pods: state, restarts, image, ports, mounts, probes, requests/limits,
   live CPU and memory with a sparkline.
 - Dedicated views for the kinds people actually open: Job/CronJob, Service, Ingress, RBAC,
@@ -427,7 +448,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-308 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+320 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and

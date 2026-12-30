@@ -8,6 +8,7 @@ pub mod detail;
 pub mod extensions;
 pub mod helm;
 pub mod logs;
+pub mod relations;
 pub mod overview;
 pub mod portforward;
 pub mod resources;
@@ -115,18 +116,19 @@ pub fn create(
             container,
         } => {
             let seed = seed.clone();
-            cx.new(|cx| {
-                logs::LogsView::new(
-                    workbench,
-                    core,
-                    namespace.clone(),
-                    pod.clone(),
-                    container.clone(),
-                    seed,
-                    cx,
-                )
-            })
-            .into()
+            let source = logs::LogSource::pod(namespace.clone(), pod.clone(), container.clone());
+            cx.new(|cx| logs::LogsView::new(workbench, core, source, seed, cx))
+                .into()
+        }
+        TabKind::WorkloadLogs {
+            namespace,
+            kind,
+            name,
+        } => {
+            let seed = seed.clone();
+            let source = logs::LogSource::workload(namespace.clone(), kind, name.clone());
+            cx.new(|cx| logs::LogsView::new(workbench, core, source, seed, cx))
+                .into()
         }
         TabKind::Helm => cx.new(|cx| helm::HelmView::new(workbench, core, cx)).into(),
         TabKind::Create => {

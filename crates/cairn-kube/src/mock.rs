@@ -266,6 +266,10 @@ fn seed(store: &Store, rng: &mut Rng) {
         let selector = json!({"app": app.name});
         let template_labels = json!({"app": app.name, "version": app.image.rsplit(':').next().unwrap_or("latest")});
 
+        // The pods and the current ReplicaSet must share one UID: the garbage
+        // collector's ownerReferences link is the only relation workload logs
+        // and the relationship map can trust, even in the simulator.
+        let rs_uid = rng.uid();
         let mut pod_statuses: Vec<String> = Vec::new();
         for i in 0..app.replicas {
             let healthy = rng.chance(88);
@@ -323,7 +327,7 @@ fn seed(store: &Store, rng: &mut Rng) {
                             "apiVersion": "apps/v1",
                             "kind": "ReplicaSet",
                             "name": rs_name,
-                            "uid": rng.uid(),
+                            "uid": rs_uid.clone(),
                             "controller": true,
                         }],
                         "resourceVersion": rng.range(10000, 900000).to_string(),
@@ -485,7 +489,7 @@ fn seed(store: &Store, rng: &mut Rng) {
                 "metadata": {
                     "name": rs_name,
                     "namespace": app.namespace,
-                    "uid": rng.uid(),
+                    "uid": rs_uid.clone(),
                     "creationTimestamp": ts(created),
                     "labels": {"app": app.name},
                     "annotations": {"deployment.kubernetes.io/revision": "3"},

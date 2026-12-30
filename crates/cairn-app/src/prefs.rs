@@ -27,6 +27,11 @@ struct Prefs {
     /// order. Paths are kept verbatim so a relative path means the same thing
     /// it did when it was added.
     kubeconfig_files: Vec<String>,
+    /// Extra kubeconfig folders scanned for parseable kubeconfig files.
+    kubeconfig_dirs: Vec<String>,
+    /// Per-cluster overrides keyed by kubeconfig context name (or
+    /// `cairn-demo` for the simulator).
+    cluster_prefs: BTreeMap<String, ClusterPrefs>,
     /// Extension panels pinned to the hotbar, keyed `extension/panel`.
     pinned: BTreeSet<String>,
     /// Width of the detail drawer in logical pixels; 0 means half the content area.
@@ -58,6 +63,8 @@ impl Default for Prefs {
             // URL, a cluster running the Prometheus Operator should just work.
             prometheus_auto: true,
             kubeconfig_files: Vec::new(),
+            kubeconfig_dirs: Vec::new(),
+            cluster_prefs: BTreeMap::new(),
             pinned: BTreeSet::new(),
             detail_width: DEFAULT_DETAIL_WIDTH,
             ai_width: DEFAULT_AI_WIDTH,
@@ -144,6 +151,45 @@ fn decode(text: &str) -> Prefs {
                 .collect()
         })
         .unwrap_or_default();
+    prefs.kubeconfig_dirs = value
+        .get("kubeconfig_dirs")
+        .and_then(|dirs| dirs.as_array())
+        .map(|dirs| {
+            dirs.iter()
+                .filter_map(|dir| dir.as_str())
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(clusters) = value.get("cluster_prefs").and_then(|c| c.as_object()) {
+        for (context, entry) in clusters {
+            let Some(entry) = entry.as_object() else {
+                continue;
+            };
+            let field = |name: &str| {
+                entry
+                    .get(name)
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            };
+            let prefs_for = ClusterPrefs {
+                color: field("color").filter(|token| {
+                    cairn_ui::theme::CLUSTER_COLOR_TOKENS.contains(&token.as_str())
+                }),
+                default_namespace: field("default_namespace"),
+                debug_image: field("debug_image"),
+                node_shell_image: field("node_shell_image"),
+                kubectl_path: field("kubectl_path"),
+            };
+            if prefs_for != ClusterPrefs::default() {
+                prefs.cluster_prefs.insert(context.clone(), prefs_for);
+            }
+        }
+    }
     prefs.detail_width = value
         .get("detail_width")
         .and_then(|width| width.as_f64())
@@ -309,6 +355,39 @@ fn encode(prefs: &Prefs) -> String {
             ),
         );
     }
+    if !prefs.kubeconfig_dirs.is_empty() {
+        document.insert(
+            "kubeconfig_dirs".into(),
+            serde_json::Value::Array(
+                prefs
+                    .kubeconfig_dirs
+                    .iter()
+                    .map(|dir| serde_json::Value::String(dir.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if !prefs.cluster_prefs.is_empty() {
+        let mut clusters = serde_json::Map::new();
+        for (context, entry) in &prefs.cluster_prefs {
+            let mut object = serde_json::Map::new();
+            for (key, value) in [
+                ("color", &entry.color),
+                ("default_namespace", &entry.default_namespace),
+                ("debug_image", &entry.debug_image),
+                ("node_shell_image", &entry.node_shell_image),
+                ("kubectl_path", &entry.kubectl_path),
+            ] {
+                if let Some(value) = value {
+                    object.insert(key.into(), serde_json::Value::String(value.clone()));
+                }
+            }
+            if !object.is_empty() {
+                clusters.insert(context.clone(), serde_json::Value::Object(object));
+            }
+        }
+        document.insert("cluster_prefs".into(), serde_json::Value::Object(clusters));
+    }
     document.insert("ai_width".into(), serde_json::json!(prefs.ai_width));
     document.insert(
         "detail_width".into(),
@@ -447,6 +526,155 @@ pub fn apply_kubeconfig_files() {
         .map(PathBuf::from)
         .collect();
     cairn_kube::kubeconfig::set_extra_files(files);
+    let dirs = kubeconfig_dirs()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    cairn_kube::kubeconfig::set_extra_dirs(dirs);
+}
+
+pub fn kubeconfig_dirs() -> Vec<String> {
+    store()
+        .lock()
+        .map(|prefs| prefs.kubeconfig_dirs.clone())
+        .unwrap_or_default()
+}
+
+pub fn set_kubeconfig_dirs(dirs: Vec<String>) {
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    prefs.kubeconfig_dirs = dirs;
+    save(&prefs);
+}
+
+/// Per-cluster overrides keyed by kubeconfig context name (or `cairn-demo`).
+/// Every field is optional: unset means "inherit the global setting".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClusterPrefs {
+    pub color: Option<String>,
+    pub default_namespace: Option<String>,
+    pub debug_image: Option<String>,
+    pub node_shell_image: Option<String>,
+    pub kubectl_path: Option<String>,
+}
+
+/// The preference key for a cluster source.
+pub fn source_key(source: &cairn_kube::ClusterSource) -> String {
+    match source {
+        cairn_kube::ClusterSource::Kubeconfig { context, .. } => context.clone(),
+        cairn_kube::ClusterSource::Demo => "cairn-demo".to_string(),
+        cairn_kube::ClusterSource::Url { server } => server.clone(),
+        cairn_kube::ClusterSource::None => String::new(),
+    }
+}
+
+fn update_cluster_prefs(context: &str, change: impl FnOnce(&mut ClusterPrefs)) {
+    if context.is_empty() {
+        return;
+    }
+    let Ok(mut prefs) = store().lock() else {
+        return;
+    };
+    let entry = prefs.cluster_prefs.entry(context.to_string()).or_default();
+    change(entry);
+    if *entry == ClusterPrefs::default() {
+        prefs.cluster_prefs.remove(context);
+    }
+    save(&prefs);
+}
+
+fn clean(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+pub fn cluster_color(context: &str) -> Option<String> {
+    store()
+        .lock()
+        .ok()
+        .and_then(|prefs| prefs.cluster_prefs.get(context).and_then(|p| p.color.clone()))
+}
+
+pub fn set_cluster_color(context: &str, color: Option<&str>) {
+    let color = clean(color).filter(|token| {
+        cairn_ui::theme::CLUSTER_COLOR_TOKENS.contains(&token.as_str())
+    });
+    update_cluster_prefs(context, |entry| entry.color = color);
+}
+
+pub fn cluster_default_namespace(context: &str) -> Option<String> {
+    store()
+        .lock()
+        .ok()
+        .and_then(|prefs| {
+            prefs
+                .cluster_prefs
+                .get(context)
+                .and_then(|p| p.default_namespace.clone())
+        })
+}
+
+pub fn set_cluster_default_namespace(context: &str, namespace: Option<&str>) {
+    let namespace = clean(namespace);
+    update_cluster_prefs(context, |entry| entry.default_namespace = namespace);
+}
+
+pub fn cluster_debug_image(context: &str) -> String {
+    store()
+        .lock()
+        .ok()
+        .and_then(|prefs| {
+            prefs
+                .cluster_prefs
+                .get(context)
+                .and_then(|p| p.debug_image.clone())
+                .or_else(|| Some(prefs.debug_image.clone()))
+        })
+        .unwrap_or_else(|| DEFAULT_DEBUG_IMAGE.to_string())
+}
+
+pub fn set_cluster_debug_image(context: &str, image: Option<&str>) {
+    let image = clean(image);
+    update_cluster_prefs(context, |entry| entry.debug_image = image);
+}
+
+pub fn cluster_node_shell_image(context: &str) -> String {
+    store()
+        .lock()
+        .ok()
+        .and_then(|prefs| {
+            prefs
+                .cluster_prefs
+                .get(context)
+                .and_then(|p| p.node_shell_image.clone())
+                .or_else(|| Some(prefs.node_shell_image.clone()))
+        })
+        .unwrap_or_else(|| DEFAULT_NODE_SHELL_IMAGE.to_string())
+}
+
+pub fn set_cluster_node_shell_image(context: &str, image: Option<&str>) {
+    let image = clean(image);
+    update_cluster_prefs(context, |entry| entry.node_shell_image = image);
+}
+
+pub fn cluster_kubectl(context: &str) -> Option<String> {
+    store()
+        .lock()
+        .ok()
+        .and_then(|prefs| {
+            prefs
+                .cluster_prefs
+                .get(context)
+                .and_then(|p| p.kubectl_path.clone())
+        })
+}
+
+pub fn set_cluster_kubectl(context: &str, path: Option<&str>) {
+    let path = clean(path);
+    update_cluster_prefs(context, |entry| entry.kubectl_path = path);
 }
 
 pub fn detail_width() -> f32 {
@@ -718,6 +946,24 @@ mod tests {
         assert_eq!(again.detail_width, 580.0);
         assert_eq!(again.ai_width, 520.0);
         assert_eq!(again.column_widths["Pod"]["Name"], 280.0);
+    }
+
+    #[test]
+    fn cluster_preferences_round_trip_and_reject_unknown_colours() {
+        let prefs = decode(
+            r#"{"kubeconfig_dirs":["C:/kube/configs"],"cluster_prefs":{"prod":{"color":"purple","default_namespace":"payments","debug_image":"busybox:1.37","node_shell_image":"nicolaka/netshoot:v1","kubectl_path":"C:/bin/kubectl.exe"},"empty":{}}}"#,
+        );
+        assert_eq!(prefs.kubeconfig_dirs, vec!["C:/kube/configs".to_string()]);
+        let prod = prefs.cluster_prefs.get("prod").expect("prod prefs");
+        assert_eq!(prod.color.as_deref(), Some("purple"));
+        assert_eq!(prod.default_namespace.as_deref(), Some("payments"));
+        assert_eq!(prod.kubectl_path.as_deref(), Some("C:/bin/kubectl.exe"));
+        assert!(!prefs.cluster_prefs.contains_key("empty"));
+        let again = decode(&encode(&prefs));
+        assert_eq!(again.kubeconfig_dirs, prefs.kubeconfig_dirs);
+        assert_eq!(again.cluster_prefs.get("prod"), Some(prod));
+        let unknown = decode(r#"{"cluster_prefs":{"prod":{"color":"chartreuse"}}}"#);
+        assert_eq!(unknown.cluster_prefs.get("prod").and_then(|p| p.color.as_deref()), None);
     }
 
     #[test]

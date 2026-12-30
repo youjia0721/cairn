@@ -54,6 +54,8 @@ pub struct ForwardSnapshot {
 struct ForwardConfig {
     context: String,
     kubeconfig: Option<String>,
+    /// Program to run (`kubectl` unless a per-cluster override is set).
+    kubectl: Option<String>,
     namespace: String,
     target: String,
     local_port: u16,
@@ -305,6 +307,7 @@ pub(crate) fn start_component(
     ctx: &CoreContext,
     context: &str,
     kubeconfig: Option<&str>,
+    kubectl: Option<&str>,
     namespace: &str,
     target: &str,
     local_port: u16,
@@ -318,6 +321,7 @@ pub(crate) fn start_component(
     let config = ForwardConfig {
         context: context.to_string(),
         kubeconfig: kubeconfig.map(str::to_string),
+        kubectl: kubectl.map(str::to_string),
         namespace: namespace.to_string(),
         target: target.to_string(),
         local_port,
@@ -379,7 +383,13 @@ pub(crate) fn retire_now(forward: Forward) {
 }
 
 fn forward_command(spec: &ForwardConfig) -> Command {
-    let mut command = Command::new("kubectl");
+    let program = spec
+        .kubectl
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or("kubectl");
+    let mut command = Command::new(program);
     if let Some(kubeconfig) = &spec.kubeconfig {
         command.args(["--kubeconfig", kubeconfig]);
     }

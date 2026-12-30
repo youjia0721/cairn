@@ -158,6 +158,28 @@ const fn rgba_black(alpha: f32) -> Rgba {
     }
 }
 
+/// Identity colours an operator may assign to a cluster. The names are stored
+/// in preferences; the actual hue comes from the active palette so they stay
+/// readable in both light and dark themes.
+pub const CLUSTER_COLOR_TOKENS: &[&str] = &[
+    "accent", "success", "warning", "danger", "purple", "cyan", "orange",
+];
+
+impl Palette {
+    pub fn named(&self, token: &str) -> Option<Rgba> {
+        match token {
+            "accent" | "blue" => Some(self.accent),
+            "success" | "green" => Some(self.success),
+            "warning" | "yellow" => Some(self.warning),
+            "danger" | "red" => Some(self.danger),
+            "purple" => Some(self.purple),
+            "cyan" => Some(self.cyan),
+            "orange" => Some(self.orange),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Dark,

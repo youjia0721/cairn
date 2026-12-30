@@ -32,6 +32,7 @@ use gpui_kit::{
 };
 
 use crate::app::Cairn;
+use crate::diff::unified_diff;
 
 pub struct AssistantView {
     workbench: WeakEntity<Cairn>,
@@ -2682,70 +2683,6 @@ impl AssistantView {
     }
 }
 
-/// A line-based diff between the live object and a proposed `apply` manifest.
-/// Unchanged lines are prefixed with a space, removals with `-`, additions
-/// with `+`. The LCS table is bounded so a pathological manifest cannot make
-/// one render frame expensive.
-fn unified_diff(before: &str, after: &str, max_lines: usize) -> String {
-    let a: Vec<&str> = before.lines().collect();
-    let b: Vec<&str> = after.lines().collect();
-    let (n, m) = (a.len(), b.len());
-    if n.saturating_mul(m) > 4_000_000 {
-        return format!(
-            "object too large to diff line by line ({} → {} lines)",
-            n, m
-        );
-    }
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            lines.push(format!(" {}", a[i]));
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            lines.push(format!("-{}", a[i]));
-            i += 1;
-        } else {
-            lines.push(format!("+{}", b[j]));
-            j += 1;
-        }
-    }
-    while i < n {
-        lines.push(format!("-{}", a[i]));
-        i += 1;
-    }
-    while j < m {
-        lines.push(format!("+{}", b[j]));
-        j += 1;
-    }
-    if lines.iter().all(|line| line.starts_with(' ')) {
-        return "no visible changes".into();
-    }
-    let total = lines.len();
-    let mut out = String::new();
-    for line in lines.iter().take(max_lines) {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(line);
-    }
-    if total > max_lines {
-        out.push_str(&format!("\n… {} more diff lines", total - max_lines));
-    }
-    out
-}
-
 /// The mention index is "Kind name" (and "namespace/name"). A query with a
 /// space is therefore a real search, not the end of the token: every term must
 /// match one of the composite forms.
@@ -3141,7 +3078,7 @@ fn action_card(
 
 #[cfg(test)]
 mod tests {
-    use super::{mention_matches, mention_query, remove_mention_token, unified_diff};
+    use super::{mention_matches, mention_query, remove_mention_token};
 
     #[test]
     fn mention_query_only_opens_on_a_word_boundary() {
@@ -3173,18 +3110,4 @@ mod tests {
         assert_eq!(remove_mention_token("no mention"), "no mention");
     }
 
-    #[test]
-    fn unified_diff_marks_changed_lines_and_caps_output() {
-        let before = "kind: ConfigMap\ndata:\n  a: one\n  b: two\n";
-        let after = "kind: ConfigMap\ndata:\n  a: one\n  b: three\n  c: four\n";
-        let diff = unified_diff(before, after, 60);
-        assert!(diff.contains(" kind: ConfigMap"));
-        assert!(diff.contains("-  b: two"));
-        assert!(diff.contains("+  b: three"));
-        assert!(diff.contains("+  c: four"));
-        assert_eq!(unified_diff(before, before, 60), "no visible changes");
-        let capped = unified_diff(&"a\n".repeat(20), &"b\n".repeat(20), 5);
-        assert_eq!(capped.lines().count(), 6);
-        assert!(capped.contains("more diff lines"));
-    }
 }

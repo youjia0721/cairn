@@ -107,6 +107,9 @@ pub struct TerminalView {
     cleanup: Option<NodeShellCleanup>,
     /// Signals a background node-shell startup to stop waiting.
     cancelled: Arc<AtomicBool>,
+    /// Node-shell image resolved for this cluster (per-cluster override or
+    /// the global default) at pane creation.
+    node_shell_image: String,
     /// Every container the pod currently declares, for the header switch.
     containers: Vec<String>,
     /// Bumped whenever the target container changes, so a late connection for
@@ -166,6 +169,11 @@ impl TerminalView {
             .as_ref()
             .and_then(|cluster| cluster.client());
         let has_node = node.is_some();
+        let node_shell_image = seed
+            .cluster
+            .as_ref()
+            .map(|cluster| crate::prefs::cluster_node_shell_image(&cluster.info().name))
+            .unwrap_or_else(crate::prefs::node_shell_image);
         let live = seed.is_live() && client.is_some();
         let parser = Parser::new(24, 80, SCROLLBACK);
         let view = TerminalView {
@@ -177,6 +185,7 @@ impl TerminalView {
             node,
             cleanup: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            node_shell_image,
             containers,
             generation: 0,
             transport: "websocket",
@@ -232,6 +241,7 @@ impl TerminalView {
         self.state = State::Connecting;
         let generation = self.generation;
         let node = self.node.clone();
+        let node_shell_image = self.node_shell_image.clone();
         let cancelled = self.cancelled.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -244,6 +254,7 @@ impl TerminalView {
                             &namespace,
                             &pod,
                             &node,
+                            &node_shell_image,
                             cols,
                             rows,
                             &cancelled,
@@ -748,6 +759,7 @@ fn open_node_shell(
     namespace: &str,
     pod: &str,
     node: &str,
+    image: &str,
     cols: u16,
     rows: u16,
     cancelled: &AtomicBool,
@@ -761,8 +773,7 @@ fn open_node_shell(
     if cancelled.load(Ordering::SeqCst) {
         return Err("node shell cancelled".into());
     }
-    let image = crate::prefs::node_shell_image();
-    let body = debug::node_shell_pod(node, namespace, pod, &image)?;
+    let body = debug::node_shell_pod(node, namespace, pod, image)?;
     client
         .create_pod(namespace, &body)
         .map_err(|error| format!("cannot create the node shell pod: {error}"))?;
