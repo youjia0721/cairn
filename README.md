@@ -266,7 +266,7 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   instead of drawing a reassuring empty chart.
 - Writes that mean something: delete (asks twice), scale via the `/scale` subresource — the
   Scale action opens a config card where the operator sets a target replica count and confirms
-  it as an explicit scale out or scale in (0 scales in completely) — restart
+  it: above the current count scales out, below scales in (0 scales in completely) — restart
   via a `restartedAt` annotation, and Deployment rollback from the ReplicaSet history — the same
   whole-template replacement as `kubectl rollout undo`.
 - **Create** any object from a YAML template (`Ctrl+K → New resource`).

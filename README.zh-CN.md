@@ -201,7 +201,7 @@ Key 不在这个文件里。
   可在本地解码；TLS PEM 会解析出 subject、issuer、SAN、序列号与有效期，并标出过期证书）、
   PVC/PV、HPA、Node。
 - 有意义的写操作：删除（二次确认）、经 `/scale` 子资源扩缩容——Scale 动作会打开配置卡，
-  由操作者设定目标副本数后以明确的 Scale Out / Scale In 确认执行（0 表示完全缩容到零）、
+  由操作者设定目标副本数后确认执行——高于当前数即扩容、低于即缩容（0 表示完全缩容到零）、
   用 `restartedAt` 注解重启，
   以及从 ReplicaSet 历史回滚 Deployment——与 `kubectl rollout undo` 一样整份替换 template。
 - **Create**：从 YAML 模板创建任意对象（`Ctrl+K → New resource`）。

@@ -3524,10 +3524,12 @@ impl DetailView {
         );
         let p = palette(cx);
         let error = self.scale_error.clone();
-        let target = parse_scale_target(input.read(cx).text()).unwrap_or(current);
+        let parsed = parse_scale_target(input.read(cx).text());
+        let target = parsed.clone().unwrap_or(current);
         let direction = scale_direction(current, target);
         let delta_chip = |id: &'static str,
                           delta: i64,
+                          label: &str,
                           cx: &mut gpui_kit::Context<DetailView>|
          -> AnyElement {
             div()
@@ -3551,7 +3553,7 @@ impl DetailView {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| this.bump_scale_target(delta, cx)),
                 )
-                .child(format!("{delta:+}"))
+                .child(label.to_string())
                 .into_any_element()
         };
         let mut panel = div()
@@ -3617,27 +3619,31 @@ impl DetailView {
                             .text_color(p.text_muted)
                             .child("Target"),
                     )
-                    // Stepper: minus, the field itself, plus.
-                    .child(delta_chip("scale-step-down", -1, cx))
+                    // Stepper: minus, the field itself, plus. Each click
+                    // moves the target by one.
+                    .child(delta_chip("scale-step-down", -1, "-", cx))
                     .child(div().w(px(56.0)).child(input))
-                    .child(delta_chip("scale-step-up", 1, cx))
+                    .child(delta_chip("scale-step-up", 1, "+", cx))
                     .child(div().flex_1())
                     // Quick deltas for setting the scale in/out quantity.
-                    .child(delta_chip("scale-delta-out10", 10, cx))
-                    .child(delta_chip("scale-delta-out5", 5, cx))
-                    .child(delta_chip("scale-delta-out1", 1, cx))
-                    .child(delta_chip("scale-delta-in1", -1, cx))
-                    .child(delta_chip("scale-delta-in5", -5, cx))
-                    .child(delta_chip("scale-delta-in10", -10, cx)),
+                    .child(delta_chip("scale-delta-out10", 10, "+10", cx))
+                    .child(delta_chip("scale-delta-out5", 5, "+5", cx))
+                    .child(delta_chip("scale-delta-out1", 1, "+1", cx))
+                    .child(delta_chip("scale-delta-in1", -1, "-1", cx))
+                    .child(delta_chip("scale-delta-in5", -5, "-5", cx))
+                    .child(delta_chip("scale-delta-in10", -10, "-10", cx)),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    // One Confirm button: the direction (out or in) is implied
+                    // by the target, so it is clickable only when the target
+                    // actually moves the workload.
                     .child(
                         div()
-                            .id("scale-out")
+                            .id("scale-confirm")
                             .occlude()
                             .flex()
                             .items_center()
@@ -3646,24 +3652,26 @@ impl DetailView {
                             .px(px(9.0))
                             .rounded(px(4.0))
                             .border_1()
-                            .border_color(if direction == Some(true) {
-                                p.success
+                            .border_color(if direction.is_some() {
+                                p.accent
                             } else {
                                 p.border
                             })
                             .cursor_pointer()
-                            .when(direction == Some(true), |el| {
+                            .when(direction.is_some(), |el| {
                                 el.hover(|style| style.bg(p.hover))
                             })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.confirm_scale(cx)),
-                            )
+                            .when(direction.is_some(), |el| {
+                                el.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.confirm_scale(cx)),
+                                )
+                            })
                             .child(icon(
-                                IconName::Plus,
+                                IconName::Check,
                                 11.0,
-                                if direction == Some(true) {
-                                    p.success
+                                if direction.is_some() {
+                                    p.accent
                                 } else {
                                     p.text_faint
                                 },
@@ -3671,56 +3679,12 @@ impl DetailView {
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(if direction == Some(true) {
+                                    .text_color(if direction.is_some() {
                                         p.text
                                     } else {
                                         p.text_faint
                                     })
-                                    .child(format!("Scale Out → {target}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("scale-in")
-                            .occlude()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .h(px(24.0))
-                            .px(px(9.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(if direction == Some(false) {
-                                p.warning
-                            } else {
-                                p.border
-                            })
-                            .cursor_pointer()
-                            .when(direction == Some(false), |el| {
-                                el.hover(|style| style.bg(p.hover))
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.confirm_scale(cx)),
-                            )
-                            .child(icon(
-                                IconName::Minus,
-                                11.0,
-                                if direction == Some(false) {
-                                    p.warning
-                                } else {
-                                    p.text_faint
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(if direction == Some(false) {
-                                        p.text
-                                    } else {
-                                        p.text_faint
-                                    })
-                                    .child(format!("Scale In → {target}")),
+                                    .child("Confirm"),
                             ),
                     )
                     .child(div().flex_1())
@@ -3749,6 +3713,9 @@ impl DetailView {
                             ),
                     ),
             );
+        // The trailing line explains the disabled Confirm: a field that does
+        // not parse reports the reason; an equal target says there is nothing
+        // to apply; otherwise the card states what out and in mean.
         if let Some(error) = error {
             panel = panel.child(
                 div()
@@ -3756,12 +3723,26 @@ impl DetailView {
                     .text_color(p.danger)
                     .child(error),
             );
+        } else if let Err(message) = parsed {
+            panel = panel.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(p.danger)
+                    .child(message.to_string()),
+            );
+        } else if direction.is_none() {
+            panel = panel.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(p.text_faint)
+                    .child(format!("Confirm is disabled: {current} replicas is the current count.")),
+            );
         } else {
             panel = panel.child(
                 div()
                     .text_size(px(9.0))
                     .text_color(p.text_faint)
-                    .child("Scale out adds replicas; scale in removes them — 0 scales the workload in completely."),
+                    .child("Confirm applies the target — above the current count scales out, below scales in; 0 scales in completely."),
             );
         }
         Some(panel.into_any_element())
