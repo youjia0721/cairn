@@ -38,7 +38,9 @@ actions!(
         RefreshCluster,
         FocusSearch,
         ToggleSidebar,
-        OpenSettings
+        OpenSettings,
+        DetailBack,
+        DetailForward
     ]
 );
 
@@ -104,6 +106,9 @@ pub struct Cairn {
     /// Whether the pointer is over the cluster pill; drives the full-name hover.
     cluster_hover: bool,
     detail: Option<Entity<views::detail::DetailView>>,
+    /// Browser-like detail navigation history for the active session.
+    detail_history: Vec<DetailHistoryEntry>,
+    detail_history_pos: usize,
     /// Width of the drawer, remembered across runs. Dragging the left edge
     /// changes it; the content area takes the space back.
     detail_width: f32,
@@ -343,6 +348,15 @@ enum MenuAction {
     NewSession(String),
 }
 
+/// One entry in the detail drawer's navigation history. The tab is stored so
+/// Back/Forward restores the page the operator was looking at (for example
+/// Relations after following a link in the relationship map).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetailHistoryEntry {
+    uid: String,
+    tab: usize,
+}
+
 /// One cluster session. Exactly one slot — the active one — has `workspace:
 /// None`, because its workspace is mounted in `Cairn::workspace`. Visited
 /// sessions keep their parked workspace alive (fibers, watches, tabs) so
@@ -357,6 +371,8 @@ struct SessionSlot {
     workspace: Option<Workspace>,
     lazy: Option<cairn_kube::ClusterSource>,
     detail: Option<Entity<views::detail::DetailView>>,
+    detail_history: Vec<DetailHistoryEntry>,
+    detail_history_pos: usize,
     ai_view: Option<Entity<views::assistant::AssistantView>>,
     ai_open: bool,
     /// Which navigator group was open in this session, so switching back lands
@@ -480,6 +496,8 @@ impl Cairn {
                     workspace: None,
                     lazy: Some(cairn_kube::ClusterSource::from_context(context)),
                     detail: None,
+                    detail_history: Vec::new(),
+                    detail_history_pos: 0,
                     ai_view: None,
                     ai_open: false,
                     section: Section::Cluster,
@@ -496,6 +514,8 @@ impl Cairn {
             workspace: None,
             lazy: None,
             detail: None,
+            detail_history: Vec::new(),
+            detail_history_pos: 0,
             ai_view: None,
             ai_open: false,
             section: Section::Cluster,
@@ -517,6 +537,8 @@ impl Cairn {
             KeyBinding::new("f5", RefreshCluster, None),
             KeyBinding::new("ctrl-b", ToggleSidebar, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("alt-left", DetailBack, None),
+            KeyBinding::new("alt-right", DetailForward, None),
         ]);
 
         let focus = cx.focus_handle();
@@ -600,6 +622,8 @@ impl Cairn {
             menu: Menu::None,
             cluster_hover: false,
             detail: None,
+            detail_history: Vec::new(),
+            detail_history_pos: 0,
             detail_width: crate::prefs::detail_width(),
             drawer_drag: None,
             ai_width: crate::prefs::ai_width(),
@@ -1045,14 +1069,97 @@ impl Cairn {
 
     pub fn select(&mut self, uid: Option<String>, cx: &mut Context<Self>) {
         match uid {
-            Some(uid) => {
-                let weak = cx.entity().downgrade();
-                let ctx = self.workspace.ctx.clone();
-                let view = cx.new(|cx| views::detail::DetailView::new(weak, ctx, uid, cx));
-                self.detail = Some(view);
+            Some(uid) => self.open_detail(uid, 0, cx),
+            None => {
+                self.detail = None;
+                self.detail_history.clear();
+                self.detail_history_pos = 0;
+                cx.notify();
             }
-            None => self.detail = None,
         }
+    }
+
+    /// Open an object reached from the Relations tab: it lands on Relations
+    /// and the previous drawer (with its tab) becomes the Back target.
+    pub fn select_related(&mut self, uid: String, cx: &mut Context<Self>) {
+        self.open_detail(uid, 3, cx);
+    }
+
+    /// Open `uid` as a new history entry at `tab`, truncating any forward
+    /// entries the way a browser does.
+    fn open_detail(&mut self, uid: String, tab: usize, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        let ctx = self.workspace.ctx.clone();
+        if let Some(view) = &self.detail {
+            let current_tab = view.read(cx).tab();
+            if let Some(entry) = self.detail_history.get_mut(self.detail_history_pos) {
+                entry.tab = current_tab;
+            }
+            self.detail_history.truncate(self.detail_history_pos + 1);
+            self.detail_history.push(DetailHistoryEntry {
+                uid: uid.clone(),
+                tab,
+            });
+            self.detail_history_pos = self.detail_history.len() - 1;
+        } else {
+            self.detail_history.clear();
+            self.detail_history.push(DetailHistoryEntry {
+                uid: uid.clone(),
+                tab,
+            });
+            self.detail_history_pos = 0;
+        }
+        let view = cx.new(|cx| views::detail::DetailView::new(weak, ctx, uid, tab, cx));
+        self.detail = Some(view);
+        cx.notify();
+    }
+
+    pub fn can_detail_back(&self) -> bool {
+        self.detail_history_pos > 0 && self.detail_history_pos < self.detail_history.len()
+    }
+
+    pub fn can_detail_forward(&self) -> bool {
+        self.detail_history_pos + 1 < self.detail_history.len()
+    }
+
+    pub fn detail_back(&mut self, cx: &mut Context<Self>) {
+        if !self.can_detail_back() {
+            return;
+        }
+        self.remember_current_tab(cx);
+        self.detail_history_pos -= 1;
+        self.open_history_entry(cx);
+    }
+
+    pub fn detail_forward(&mut self, cx: &mut Context<Self>) {
+        if !self.can_detail_forward() {
+            return;
+        }
+        self.remember_current_tab(cx);
+        self.detail_history_pos += 1;
+        self.open_history_entry(cx);
+    }
+
+    fn remember_current_tab(&mut self, cx: &App) {
+        let Some(view) = &self.detail else {
+            return;
+        };
+        let current_tab = view.read(cx).tab();
+        if let Some(entry) = self.detail_history.get_mut(self.detail_history_pos) {
+            entry.tab = current_tab;
+        }
+    }
+
+    fn open_history_entry(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.detail_history.get(self.detail_history_pos).cloned() else {
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        let ctx = self.workspace.ctx.clone();
+        let view = cx.new(|cx| {
+            views::detail::DetailView::new(weak, ctx, entry.uid, entry.tab, cx)
+        });
+        self.detail = Some(view);
         cx.notify();
     }
 
@@ -1094,6 +1201,8 @@ impl Cairn {
         self.sessions[old].last_version = self.last_version;
         self.sessions[old].last_status = self.last_status;
         self.sessions[old].detail = old_detail;
+        self.sessions[old].detail_history = std::mem::take(&mut self.detail_history);
+        self.sessions[old].detail_history_pos = self.detail_history_pos;
         self.sessions[old].ai_view = old_ai;
         self.sessions[old].ai_open = self.ai_open;
         self.sessions[old].section = self.section;
@@ -1101,6 +1210,8 @@ impl Cairn {
         self.last_version = self.sessions[index].last_version;
         self.last_status = self.sessions[index].last_status;
         self.detail = self.sessions[index].detail.take();
+        self.detail_history = std::mem::take(&mut self.sessions[index].detail_history);
+        self.detail_history_pos = self.sessions[index].detail_history_pos;
         self.ai_view = self.sessions[index].ai_view.take();
         self.ai_open = self.sessions[index].ai_open;
         self.section = self.sessions[index].section;
@@ -1134,6 +1245,8 @@ impl Cairn {
             workspace: None,
             lazy: Some(source),
             detail: None,
+            detail_history: Vec::new(),
+            detail_history_pos: 0,
             ai_view: None,
             ai_open: false,
             section: Section::Cluster,
@@ -2656,6 +2769,12 @@ impl Render for Cairn {
                     .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                         this.sidebar_open = !this.sidebar_open;
                         cx.notify();
+                    }))
+                    .on_action(cx.listener(|this, _: &DetailBack, _, cx| {
+                        this.detail_back(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &DetailForward, _, cx| {
+                        this.detail_forward(cx);
                     }))
             .child(
                 div()

@@ -190,14 +190,18 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   clipboard operations. Delete and rollback buttons show an in-progress state and wait for the
   store to reflect the result; a completed delete closes the drawer.
 - Pod logs open on the newest line. The filter highlights every match in place, with the rest of the
-  line left readable. A workload's drawer opens **combined workload logs** for every Pod of a
-  Deployment, StatefulSet, DaemonSet, ReplicaSet, Job or CronJob: pods are resolved through
-  `ownerReferences` (including Deployment → ReplicaSet → Pod and CronJob → Job → Pod), each Pod's
-  default container is queried and the lines are merged by timestamp with a `[pod]` prefix. Both
-  the pod pane and the combined pane export the currently visible (filtered) lines to a
-  timestamped `.log` file in Downloads (`CAIRN_EXPORT_DIR` overrides the folder) and report the
-  saved path. The tab strip has left/right arrows that light up only when the open tabs
-  overflow; they scroll the strip a page at a time.
+  line left readable. **Container** chips choose one container or **All** containers: each
+  container is queried separately and the streams are merged by timestamp (prefixed
+  `[container]` when more than one is shown). A workload's drawer opens **combined workload
+  logs** for every Pod of a Deployment, StatefulSet, DaemonSet, ReplicaSet, Job or CronJob: pods
+  are resolved through `ownerReferences` (including Deployment → ReplicaSet → Pod and
+  CronJob → Job → Pod). Its scope bar selects one or more Pods (or **All**) and a container from
+  the workload's container union (or **All containers**); multi-container Pods are prefixed
+  `[pod/container]` and single-container Pods `[pod]`, merged by timestamp. Both the pod pane
+  and the combined pane export the currently visible (filtered) lines to a timestamped `.log`
+  file in Downloads (`CAIRN_EXPORT_DIR` overrides the folder) and report the saved path. The tab
+  strip has left/right arrows that light up only when the open tabs overflow; they scroll the
+  strip a page at a time.
 - Pods, Services and EndpointSlices show their listening ports in both the table and the drawer.
   Forward in the drawer header or beside a port opens an inline local-port prompt there; starting
   it registers a session forward owned by the workspace, shows active forwards under the object,
@@ -228,8 +232,11 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   probe and DSH bridge likewise start when the assistant is first used. Context aliases,
   collapsible left rail, a themed custom title bar and automatic or manual UI scale (75%–200%)
   are stored in the window preferences.
-- Pod and Node tables and drawers show CPU in millicores (always suffixed `m`, never an unlabelled
-  core fraction), memory in MiB/GiB, and network receive/transmit rates from Prometheus. Drawer
+- Pod list **CPU** and **Memory** cells show `actual / requests / limits` (for example
+  `305m / 226m / 1000m` and `256 MiB / 512 MiB / 1.0 GiB`), and only the actual value when the
+  Pod declares neither requests nor limits. Pod and Node tables and drawers show CPU in
+  millicores (always suffixed `m`, never an unlabelled core fraction), memory in MiB/GiB, and
+  network receive/transmit rates from Prometheus. Drawer
   charts mark requests and limits for pods, and capacity, total requests and total limits for
   nodes. Each CPU, memory and network row has an expand control that opens a line chart over the
   last 30m, 1h, 3h, 8h or 12h (default 1h), refreshed every 30 seconds from a per-object history
@@ -244,7 +251,9 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   present. A **Relations** tab renders a clickable relationship map around the object — owner
   chain and dependencies on the left, owned Pods, selecting Services, Ingress backends and
   volume references on the right — with edges painted between the cards and a click opening the
-  related object. Drag its left edge to resize; the width is remembered across restarts.
+  related object on its own **Relations** tab. The drawer header's **Back** / **Forward** arrows
+  (also `Alt+Left` / `Alt+Right`) walk visited objects like a browser and restore the tab each
+  was left on. Drag its left edge to resize; the width is remembered across restarts.
 - Per-container cards for pods: state, restarts, image, ports, mounts, probes, requests/limits,
   live CPU and memory with a sparkline.
 - Dedicated views for the kinds people actually open: Job/CronJob, Service, Ingress, RBAC,
@@ -448,7 +457,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-320 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+323 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and

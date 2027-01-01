@@ -333,13 +333,14 @@ impl DetailView {
         workbench: WeakEntity<Cairn>,
         core: CoreContext,
         uid: String,
+        tab: usize,
         _cx: &mut gpui_kit::Context<Self>,
     ) -> DetailView {
         DetailView {
             workbench,
             core,
             uid,
-            tab: 0,
+            tab: tab.min(3),
             confirm_delete: false,
             pending_action: None,
             // Debug hook: open a CPU chart for screenshots without a click.
@@ -836,6 +837,11 @@ impl DetailView {
         &self.uid
     }
 
+    /// The visible drawer tab (0 Details, 1 YAML, 2 Events, 3 Relations).
+    pub fn tab(&self) -> usize {
+        self.tab
+    }
+
     fn resource(&self, cx: &App) -> Option<(Resource, cairn_kube::ClusterHandle)> {        let wb = self.workbench.upgrade()?;
         let cluster = wb.read(cx).cluster()?;
         let resource = cluster.store().get(&self.uid)?;
@@ -1229,6 +1235,57 @@ pub fn panel(entity: Entity<DetailView>, cx: &App) -> impl IntoElement {
         .child(entity)
 }
 
+/// Browser-style history arrow in the drawer header. Disabled arrows are
+/// dim and inert; both actions defer so the entity that was clicked can finish
+/// its dispatch before the drawer entity is replaced.
+fn history_button(
+    id: &'static str,
+    name: IconName,
+    enabled: bool,
+    _tooltip: &'static str,
+    forward: bool,
+    p: cairn_ui::theme::Palette,
+    cx: &mut gpui_kit::Context<DetailView>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(22.0))
+        .h(px(22.0))
+        .rounded(px(5.0))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        let workbench = this.workbench.clone();
+                        cx.defer(move |cx| {
+                            let _ = workbench.update(cx, |workbench, cx| {
+                                if forward {
+                                    workbench.detail_forward(cx);
+                                } else {
+                                    workbench.detail_back(cx);
+                                }
+                            });
+                        });
+                    }),
+                )
+        })
+        .child(icon(
+            name,
+            14.0,
+            if enabled {
+                p.text_muted
+            } else {
+                p.text_faint.opacity(0.45)
+            },
+        ))
+        .into_any_element()
+}
+
 impl Render for DetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let p = palette(cx);
@@ -1252,6 +1309,17 @@ impl Render for DetailView {
         let namespace = resource.namespace.clone();
         let weak = self.workbench.clone();
 
+        let (can_back, can_forward) = self
+            .workbench
+            .upgrade()
+            .map(|workbench| {
+                let workbench = workbench.read(cx);
+                (
+                    workbench.can_detail_back(),
+                    workbench.can_detail_forward(),
+                )
+            })
+            .unwrap_or((false, false));
         let header = div()
             .flex()
             .flex_col()
@@ -1265,6 +1333,24 @@ impl Render for DetailView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .child(history_button(
+                        "detail-back",
+                        IconName::ChevronLeft,
+                        can_back,
+                        "Back",
+                        false,
+                        p,
+                        cx,
+                    ))
+                    .child(history_button(
+                        "detail-forward",
+                        IconName::ChevronRight,
+                        can_forward,
+                        "Forward",
+                        true,
+                        p,
+                        cx,
+                    ))
                     .child(icon(kind_icon(&resource), 15.0, p.accent))
                     .child(
                         div()
@@ -2452,11 +2538,15 @@ impl DetailView {
                 }
                 segments
             },
-            move |_bounds, segments, window, _cx| {
+            move |bounds, segments, window, _cx| {
+                // Segment coordinates are relative to the graph container;
+                // the paint bounds are in window coordinates, so the origin
+                // must be added or the edges land away from the cards.
+                let origin = bounds.origin;
                 let mut builder = gpui_kit::PathBuilder::stroke(px(1.0));
                 for (x1, y1, x2, y2) in segments {
-                    builder.move_to(gpui_kit::point(px(x1), px(y1)));
-                    builder.line_to(gpui_kit::point(px(x2), px(y2)));
+                    builder.move_to(gpui_kit::point(origin.x + px(x1), origin.y + px(y1)));
+                    builder.line_to(gpui_kit::point(origin.x + px(x2), origin.y + px(y2)));
                 }
                 if let Ok(path) = builder.build() {
                     window.paint_path(path, line_color);
@@ -2509,7 +2599,9 @@ impl DetailView {
                         // Opening another object replaces this drawer entity;
                         // defer so the current dispatch finishes first.
                         cx.defer(move |cx| {
-                            let _ = workbench.update(cx, |this, cx| this.select(Some(uid), cx));
+                            let _ = workbench.update(cx, |this, cx| {
+                                this.select_related(uid, cx)
+                            });
                         });
                     }),
                 )
