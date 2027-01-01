@@ -270,6 +270,10 @@ pub struct DetailView {
     /// local port, and cleared once the forward has been started.
     forward_prompt: Option<ForwardPrompt>,
     forward_error: Option<String>,
+    /// Inline scale prompt: the operator sets a target replica count and
+    /// confirms it as an explicit scale out or scale in.
+    scale_prompt: Option<ScalePrompt>,
+    scale_error: Option<String>,
     forward_ticker_running: bool,
     debug_prompt: Option<DebugPrompt>,
     debug_error: Option<String>,
@@ -286,6 +290,15 @@ struct ForwardPrompt {
     remote_port: u16,
     local_port: Entity<TextBox>,
     open_after: bool,
+}
+
+/// Inline prompt for scaling a workload. `current` is the replica count the
+/// card was opened with; the target lives in the text box so the operator can
+/// type it or reach it with the stepper and delta chips.
+struct ScalePrompt {
+    uid: String,
+    current: i64,
+    target: Entity<TextBox>,
 }
 
 /// Inline prompt for starting a debug session from a pod drawer.
@@ -372,6 +385,8 @@ impl DetailView {
             forward_prompt: None,
             forward_error: None,
             forward_ticker_running: false,
+            scale_prompt: None,
+            scale_error: None,
             debug_prompt: None,
             debug_error: None,
             debug_busy: false,
@@ -830,6 +845,121 @@ impl DetailView {
             Err(error) => self.forward_error = Some(error),
         }
         cx.notify();
+    }
+
+    /// Open the inline scale card. Nothing is applied until the operator
+    /// confirms an explicit scale out or scale in from it.
+    fn open_scale_prompt(
+        &mut self,
+        uid: String,
+        current: i64,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let detail = cx.entity().downgrade();
+        let target = cx.new(|cx| {
+            let mut input = TextBox::new("replicas", cx).monospace(true);
+            input.set_text(current.to_string(), cx);
+            input.on_change(move |_, _, cx| {
+                let _ = detail.update(cx, |_, cx| cx.notify());
+            })
+        });
+        self.scale_prompt = Some(ScalePrompt { uid, current, target });
+        self.scale_error = None;
+        cx.notify();
+    }
+
+    fn cancel_scale_prompt(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.scale_prompt = None;
+        self.scale_error = None;
+        cx.notify();
+    }
+
+    /// Nudge the target field by a delta chip (`-10 -5 -1 +1 +5 +10`).
+    fn bump_scale_target(&mut self, delta: i64, cx: &mut gpui_kit::Context<Self>) {
+        let Some(prompt) = self.scale_prompt.as_ref() else {
+            return;
+        };
+        let text = prompt.target.read(cx).text().trim().to_string();
+        let target = bumped_target(&text, prompt.current, delta);
+        prompt.target.update(cx, |input, cx| {
+            input.set_text(target.to_string(), cx);
+        });
+        self.scale_error = None;
+        cx.notify();
+    }
+
+    /// Confirm the card: parse the target, refuse a no-op, then apply it as a
+    /// scale out or a scale in.
+    fn confirm_scale(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let Some(prompt) = self.scale_prompt.as_ref() else {
+            return;
+        };
+        let uid = prompt.uid.clone();
+        let current = prompt.current;
+        let target = match parse_scale_target(prompt.target.read(cx).text()) {
+            Ok(target) => target,
+            Err(message) => {
+                self.scale_error = Some(message.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(direction) = scale_direction(current, target) else {
+            self.scale_error = Some(format!("{current} replicas is the current count"));
+            cx.notify();
+            return;
+        };
+        self.scale_prompt = None;
+        self.scale_error = None;
+        self.execute_scale(&uid, target, direction, cx);
+    }
+
+    /// Apply a replica target. LIVE goes through the `/scale` subresource
+    /// merge patch, DEMO simulates the same fields in the store — including
+    /// scale in, which may take the workload back to 0.
+    fn execute_scale(
+        &self,
+        uid: &str,
+        target: i64,
+        scale_out: bool,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let Some((resource, cluster)) = self.resource(cx) else {
+            return;
+        };
+        if resource.uid != uid {
+            return;
+        }
+        let verb = if scale_out { "scaled out to" } else { "scaled in to" };
+        let store = cluster.store();
+        let weak = self.workbench.clone();
+        let live = cluster.client().zip(live_path(&resource).map(|path| scale_path(&path)));
+        if let Some((client, path)) = live {
+            let _ = weak.update(cx, |_, cx| {
+                cx.spawn(async move |workbench, cx| {
+                    let patch = serde_json::json!({"spec": {"replicas": target}});
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { client.merge_patch(&path, &patch) })
+                        .await;
+                    let _ = workbench.update(cx, |this, cx| match result {
+                        Ok(_) => this.toast(format!("{verb} {target}"), 1, cx),
+                        Err(error) => this.toast(format!("scale failed: {error}"), 2, cx),
+                    });
+                })
+                .detach();
+            });
+        } else if let Some(resource) = store.get(uid) {
+            let mut value = resource.raw.as_ref().clone();
+            value["spec"]["replicas"] = serde_json::json!(target);
+            value["status"]["replicas"] = serde_json::json!(target);
+            value["status"]["readyReplicas"] = serde_json::json!(target);
+            value["status"]["availableReplicas"] = serde_json::json!(target);
+            if let Some(next) = Resource::parse(resource.kind, value) {
+                store.upsert(next);
+            }
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        }
     }
 
     /// The object this drawer is showing. The AI panel attaches it as context.
@@ -1445,6 +1575,7 @@ impl Render for DetailView {
         };
 
         let forward_panel = self.forward_panel(cx);
+        let scale_panel = self.scale_panel(cx);
         let debug_panel = self.debug_panel(cx);
         let cleanup_hint = if self.debug_prompt.is_none() {
             if let Some(error) = self.debug_cleanup_error.clone() {
@@ -1498,6 +1629,7 @@ impl Render for DetailView {
             .flex_col()
             .size_full()
             .child(header)
+            .when_some(scale_panel, |el, panel| el.child(panel))
             .when_some(forward_panel, |el, panel| el.child(panel))
             .when_some(debug_panel, |el, panel| el.child(panel))
             .when_some(cleanup_hint, |el, hint| el.child(hint))
@@ -1781,11 +1913,11 @@ impl DetailView {
         let edit_yaml = resource.yaml();
         let detail_edit = detail_entity.clone();
 
-        let weak_scale = self.workbench.clone();
+        // Scale opens the inline config card: the operator picks the target
+        // replica count and confirms a scale out or scale in there.
+        let scale_entity = detail_entity.clone();
         let store_scale = cluster.store();
-        let scale_client = cluster.client();
         let scale_uid = resource.uid.clone();
-        let scale_path = live_path(resource).map(|path| scale_path(&path));
         let scalable = matches!(
             resource.kind,
             "Deployment" | "StatefulSet" | "ReplicaSet"
@@ -1991,46 +2123,20 @@ impl DetailView {
             .when(scalable, |el| {
                 el.child(action_button(
                     "scale",
-                    IconName::Plus,
-                    "Scale +1",
+                    IconName::Scale,
+                    "Scale",
                     p.text_muted,
                     move |_, _, cx| {
-                        let target = store_scale
+                        let Some(current) = store_scale
                             .get(&scale_uid)
                             .and_then(|resource| jint(&resource.raw, "spec.replicas"))
-                            .unwrap_or(1)
-                            + 1;
-                        if let (Some(client), Some(path)) =
-                            (scale_client.clone(), scale_path.clone())
-                        {
-                            let weak = weak_scale.clone();
-                            let _ = weak_scale.update(cx, |_, cx| {
-                                cx.spawn(async move |workbench, cx| {
-                                    let patch = serde_json::json!({"spec": {"replicas": target}});
-                                    let result = cx
-                                        .background_executor()
-                                        .spawn(async move { client.merge_patch(&path, &patch) })
-                                        .await;
-                                    let _ = workbench.update(cx, |this, cx| match result {
-                                        Ok(_) => this.toast(format!("scaled to {target}"), 1, cx),
-                                        Err(error) => {
-                                            this.toast(format!("scale failed: {error}"), 2, cx)
-                                        }
-                                    });
-                                })
-                                .detach();
-                            });
-                        } else if let Some(resource) = store_scale.get(&scale_uid) {
-                            let mut value = resource.raw.as_ref().clone();
-                            value["spec"]["replicas"] = serde_json::json!(target);
-                            value["status"]["replicas"] = serde_json::json!(target);
-                            value["status"]["readyReplicas"] = serde_json::json!(target);
-                            value["status"]["availableReplicas"] = serde_json::json!(target);
-                            if let Some(next) = Resource::parse(resource.kind, value) {
-                                store_scale.upsert(next);
-                            }
-                            let _ = weak_scale.update(cx, |_, cx| cx.notify());
-                        }
+                            .or(Some(1))
+                        else {
+                            return;
+                        };
+                        let _ = scale_entity.update(cx, |this, cx| {
+                            this.open_scale_prompt(scale_uid.clone(), current, cx)
+                        });
                     },
                 ))
             })
@@ -3398,6 +3504,266 @@ impl DetailView {
                     .text_color(p.text_faint)
                     .child("Runs through kubectl on a child-process fiber; traffic already sent is not rolled back."),
             );
+        Some(panel.into_any_element())
+    }
+
+    /// The inline scale card: set a target replica count with the stepper or
+    /// the delta chips, then confirm it as an explicit scale out or scale in.
+    fn scale_panel(&mut self, cx: &mut gpui_kit::Context<Self>) -> Option<AnyElement> {
+        let prompt = self.scale_prompt.as_ref()?;
+        if prompt.uid != self.uid {
+            return None;
+        }
+        let current = prompt.current;
+        let input = prompt.target.clone();
+        let (resource, _) = self.resource(cx)?;
+        let label = format!(
+            "{}/{}",
+            resource.namespace.clone().unwrap_or_default(),
+            resource.name
+        );
+        let p = palette(cx);
+        let error = self.scale_error.clone();
+        let target = parse_scale_target(input.read(cx).text()).unwrap_or(current);
+        let direction = scale_direction(current, target);
+        let delta_chip = |id: &'static str,
+                          delta: i64,
+                          cx: &mut gpui_kit::Context<DetailView>|
+         -> AnyElement {
+            div()
+                .id(id)
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .min_w(px(22.0))
+                .h(px(20.0))
+                .px(px(4.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(p.border)
+                .font_family(FONT_MONO)
+                .text_size(px(9.5))
+                .text_color(p.text_muted)
+                .cursor_pointer()
+                .hover(|style| style.bg(p.hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.bump_scale_target(delta, cx)),
+                )
+                .child(format!("{delta:+}"))
+                .into_any_element()
+        };
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .mx(px(12.0))
+            .mb(px(8.0))
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.accent)
+            .bg(p.panel)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(IconName::Scale, 12.0, p.accent))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Scale replicas"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_family(FONT_MONO)
+                            .text_color(p.text_faint)
+                            .child(label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child("Current"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_family(FONT_MONO)
+                            .text_color(p.text)
+                            .child(format!("{current} replicas")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child("Target"),
+                    )
+                    // Stepper: minus, the field itself, plus.
+                    .child(delta_chip("scale-step-down", -1, cx))
+                    .child(div().w(px(56.0)).child(input))
+                    .child(delta_chip("scale-step-up", 1, cx))
+                    .child(div().flex_1())
+                    // Quick deltas for setting the scale in/out quantity.
+                    .child(delta_chip("scale-delta-out10", 10, cx))
+                    .child(delta_chip("scale-delta-out5", 5, cx))
+                    .child(delta_chip("scale-delta-out1", 1, cx))
+                    .child(delta_chip("scale-delta-in1", -1, cx))
+                    .child(delta_chip("scale-delta-in5", -5, cx))
+                    .child(delta_chip("scale-delta-in10", -10, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("scale-out")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if direction == Some(true) {
+                                p.success
+                            } else {
+                                p.border
+                            })
+                            .cursor_pointer()
+                            .when(direction == Some(true), |el| {
+                                el.hover(|style| style.bg(p.hover))
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.confirm_scale(cx)),
+                            )
+                            .child(icon(
+                                IconName::Plus,
+                                11.0,
+                                if direction == Some(true) {
+                                    p.success
+                                } else {
+                                    p.text_faint
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if direction == Some(true) {
+                                        p.text
+                                    } else {
+                                        p.text_faint
+                                    })
+                                    .child(format!("Scale Out → {target}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("scale-in")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if direction == Some(false) {
+                                p.warning
+                            } else {
+                                p.border
+                            })
+                            .cursor_pointer()
+                            .when(direction == Some(false), |el| {
+                                el.hover(|style| style.bg(p.hover))
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.confirm_scale(cx)),
+                            )
+                            .child(icon(
+                                IconName::Minus,
+                                11.0,
+                                if direction == Some(false) {
+                                    p.warning
+                                } else {
+                                    p.text_faint
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if direction == Some(false) {
+                                        p.text
+                                    } else {
+                                        p.text_faint
+                                    })
+                                    .child(format!("Scale In → {target}")),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("scale-cancel")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.cancel_scale_prompt(cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child("Cancel"),
+                            ),
+                    ),
+            );
+        if let Some(error) = error {
+            panel = panel.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(p.danger)
+                    .child(error),
+            );
+        } else {
+            panel = panel.child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(p.text_faint)
+                    .child("Scale out adds replicas; scale in removes them — 0 scales the workload in completely."),
+            );
+        }
         Some(panel.into_any_element())
     }
 
@@ -6728,6 +7094,34 @@ fn scale_path(object_path: &str) -> String {
     format!("{object_path}/scale")
 }
 
+/// Parse the operator's target input. The bounds match the AI tool's scale
+/// action, so the card and the assistant agree on what a replica count is.
+fn parse_scale_target(text: &str) -> Result<i64, &'static str> {
+    let Ok(value) = text.trim().parse::<i64>() else {
+        return Err("target must be a whole number of replicas");
+    };
+    if !(0..=1000).contains(&value) {
+        return Err("target must be between 0 and 1000");
+    }
+    Ok(value)
+}
+
+/// Base a delta-chip bump on whatever the operator typed; unreadable input
+/// restarts from the count the card was opened with.
+fn bumped_target(text: &str, current: i64, delta: i64) -> i64 {
+    let base = text.trim().parse::<i64>().unwrap_or(current);
+    (base + delta).clamp(0, 1000)
+}
+
+/// `Some(true)` is a scale out, `Some(false)` a scale in, `None` a no-op.
+fn scale_direction(current: i64, target: i64) -> Option<bool> {
+    match target.cmp(&current) {
+        std::cmp::Ordering::Greater => Some(true),
+        std::cmp::Ordering::Less => Some(false),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
 fn short_uid(uid: &str) -> String {
     if uid.chars().count() > 20 {
         let head: String = uid.chars().take(8).collect();
@@ -6969,6 +7363,43 @@ mod yaml_tests {
     #[test]
     fn a_non_object_document_is_rejected() {
         assert!(parse_manifest("- one\n- two\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::{bumped_target, parse_scale_target, scale_direction};
+
+    #[test]
+    fn a_typed_target_is_accepted_in_both_directions() {
+        assert_eq!(parse_scale_target("12"), Ok(12));
+        assert_eq!(parse_scale_target(" 3 "), Ok(3));
+        assert_eq!(parse_scale_target("0"), Ok(0));
+    }
+
+    #[test]
+    fn an_unreadable_or_out_of_range_target_is_rejected_not_silently_applied() {
+        assert!(parse_scale_target("").is_err());
+        assert!(parse_scale_target("abc").is_err());
+        assert!(parse_scale_target("-1").is_err());
+        assert!(parse_scale_target("1001").is_err());
+    }
+
+    #[test]
+    fn delta_chips_restart_from_current_when_the_field_is_unreadable() {
+        assert_eq!(bumped_target("7", 3, 1), 8);
+        assert_eq!(bumped_target("7", 3, -10), 0);
+        assert_eq!(bumped_target("1", 3, 10), 11);
+        assert_eq!(bumped_target("abc", 3, -1), 2);
+        assert_eq!(bumped_target("", 0, -1), 0);
+        assert_eq!(bumped_target("999", 3, 5), 1000);
+    }
+
+    #[test]
+    fn the_direction_tells_scale_out_from_scale_in_from_a_no_op() {
+        assert_eq!(scale_direction(3, 5), Some(true));
+        assert_eq!(scale_direction(3, 0), Some(false));
+        assert_eq!(scale_direction(3, 3), None);
     }
 }
 

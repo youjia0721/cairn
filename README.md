@@ -264,7 +264,9 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   automatic discovery of a `prometheus-k8s` / `prometheus-operated` / `prometheus-server`
   service that Cairn forwards locally with `kubectl`. When nothing answers, the cards say so
   instead of drawing a reassuring empty chart.
-- Writes that mean something: delete (asks twice), scale via the `/scale` subresource, restart
+- Writes that mean something: delete (asks twice), scale via the `/scale` subresource — the
+  Scale action opens a config card where the operator sets a target replica count and confirms
+  it as an explicit scale out or scale in (0 scales in completely) — restart
   via a `restartedAt` annotation, and Deployment rollback from the ReplicaSet history — the same
   whole-template replacement as `kubectl rollout undo`.
 - **Create** any object from a YAML template (`Ctrl+K → New resource`).
@@ -458,7 +460,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-324 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+333 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and
