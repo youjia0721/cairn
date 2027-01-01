@@ -183,31 +183,77 @@ fn format_mem_cell(v: &Value) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-/// Sum of memory limits declared by the pod's containers, when every container
-/// that declares one uses a parseable quantity.
-fn pod_memory_limit_mib(v: &Value) -> Option<i64> {
+/// CPU quantity for the pod table's `actual / requests / limits` cell.
+/// Millicores throughout keeps the three values directly comparable and
+/// matches the table convention (always suffixed `m`).
+fn format_cpu_quantity(millis: i64) -> String {
+    format!("{millis}m")
+}
+
+/// Sum a container resource field across the pod's regular containers. Returns
+/// None when no container declares a parseable value, so an unset request is
+/// distinguishable from a zero request.
+fn pod_resource_total(
+    v: &Value,
+    field: &str,
+    parse: fn(&str) -> Option<i64>,
+) -> Option<i64> {
     let mut total = 0i64;
+    let mut any = false;
     for container in jarr(v, "spec.containers") {
-        let Some(raw) = path_get(container, "resources.limits.memory").and_then(|value| value.as_str())
+        let Some(raw) = path_get(container, &format!("resources.{field}"))
+            .and_then(|value| value.as_str())
         else {
             continue;
         };
-        total += crate::metrics::parse_memory_mib(raw)?;
+        if let Some(value) = parse(raw) {
+            total += value;
+            any = true;
+        }
     }
-    (total > 0).then_some(total)
+    any.then_some(total)
 }
 
+/// CPU cell: `actual / requests / limits`, or only the actual value when the
+/// pod declares neither requests nor limits.
+fn pod_cpu_cell(v: &Value) -> String {
+    let Some(usage) = jint(v, "metrics.cpu_millis") else {
+        return "—".into();
+    };
+    let request = pod_resource_total(v, "requests.cpu", crate::metrics::parse_cpu_millis);
+    let limit = pod_resource_total(v, "limits.cpu", crate::metrics::parse_cpu_millis);
+    if request.is_none() && limit.is_none() {
+        return format_cpu_quantity(usage);
+    }
+    format!(
+        "{} / {} / {}",
+        format_cpu_quantity(usage),
+        request
+            .map(format_cpu_quantity)
+            .unwrap_or_else(|| "—".into()),
+        limit
+            .map(format_cpu_quantity)
+            .unwrap_or_else(|| "—".into())
+    )
+}
+
+/// Memory cell: `actual / requests / limits`, or only the actual value when
+/// the pod declares neither requests nor limits.
 fn pod_memory_cell(v: &Value) -> String {
     let Some(usage) = jint(v, "metrics.memory_mib") else {
         return "—".into();
     };
-    match pod_memory_limit_mib(v) {
-        Some(limit) => {
-            let percent = (usage as f64 / limit as f64 * 100.0).round() as i64;
-            format!("{} / {} ({percent}%)", format_mem(usage), format_mem(limit))
-        }
-        None => format_mem(usage),
+    let request = pod_resource_total(v, "requests.memory", crate::metrics::parse_memory_mib);
+    let limit = pod_resource_total(v, "limits.memory", crate::metrics::parse_memory_mib);
+    if request.is_none() && limit.is_none() {
+        return format_mem(usage);
     }
+    format!(
+        "{} / {} / {}",
+        format_mem(usage),
+        request.map(format_mem).unwrap_or_else(|| "—".into()),
+        limit.map(format_mem).unwrap_or_else(|| "—".into())
+    )
 }
 
 fn net_rx(v: &Value) -> String {
@@ -594,8 +640,8 @@ static POD_COLUMNS: &[Column] = &[
     Column::text("Ready", 110.0, pod_ready),
     Column::text("Status", 130.0, pod_status),
     Column::numeric("Restarts", 72.0, |v| pod_restarts(v).to_string(), pod_restarts),
-    Column::numeric("CPU", 96.0, format_cpu_cell, pod_cpu),
-    Column::numeric("Memory", 180.0, pod_memory_cell, pod_mem),
+    Column::numeric("CPU", 146.0, pod_cpu_cell, pod_cpu),
+    Column::numeric("Memory", 204.0, pod_memory_cell, pod_mem),
     Column::numeric("Net In", 92.0, net_rx, |v| {
         jint(v, "metrics.network_rx_bps").unwrap_or(0)
     }),
@@ -1299,20 +1345,42 @@ mod display_tests {
     }
 
     #[test]
-    fn pod_memory_shows_usage_against_limit() {
+    fn pod_cells_show_actual_requests_and_limits() {
         let pod = json!({
+            "spec": { "containers": [
+                { "resources": {
+                    "requests": { "cpu": "250m", "memory": "256Mi" },
+                    "limits": { "cpu": "1", "memory": "1Gi" }
+                } },
+                { "resources": {
+                    "requests": { "cpu": "250m", "memory": "256Mi" },
+                    "limits": { "cpu": "1000m", "memory": "512Mi" }
+                } }
+            ] },
+            "metrics": { "cpu_millis": 350, "memory_mib": 256 }
+        });
+        assert_eq!(pod_cpu_cell(&pod), "350m / 500m / 2000m");
+        assert_eq!(pod_memory_cell(&pod), "256 MiB / 512 MiB / 1.5 GiB");
+
+        let no_requests = json!({
             "spec": { "containers": [ { "resources": { "limits": { "memory": "1Gi" } } } ] },
             "metrics": { "memory_mib": 256 }
         });
-        assert_eq!(pod_memory_cell(&pod), "256 MiB / 1.0 GiB (25%)");
-        let no_limit = json!({ "metrics": { "memory_mib": 256 }, "spec": { "containers": [] } });
-        assert_eq!(pod_memory_cell(&no_limit), "256 MiB");
+        assert_eq!(pod_memory_cell(&no_requests), "256 MiB / — / 1.0 GiB");
+
+        let no_bounds = json!({
+            "metrics": { "cpu_millis": 1500, "memory_mib": 256 },
+            "spec": { "containers": [ { "name": "app" } ] }
+        });
+        assert_eq!(pod_cpu_cell(&no_bounds), "1500m");
+        assert_eq!(pod_memory_cell(&no_bounds), "256 MiB");
     }
 
     #[test]
     fn missing_metrics_are_a_dash_not_zero() {
         assert_eq!(format_cpu_cell(&json!({})), "—");
         assert_eq!(format_mem_cell(&json!({})), "—");
+        assert_eq!(pod_cpu_cell(&json!({})), "—");
         assert_eq!(pod_memory_cell(&json!({})), "—");
         assert_eq!(net_rx(&json!({})), "—");
         assert_eq!(net_tx(&json!({})), "—");

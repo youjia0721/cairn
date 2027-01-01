@@ -153,12 +153,14 @@ Key 不在这个文件里。
   YAML 编辑器改为代码编辑器，编辑时实时高亮、显示行号，支持 `Ctrl+F` 搜索和原生复制粘贴。
   Delete 与 Rollback 按钮点击后进入进行中状态，并等待资源状态反映操作结果后恢复；删除完成后自动关闭抽屉。
 - Pod 日志默认定位到最新一行；过滤词在行内高亮，其余文本保持可读。
-  工作负载抽屉打开**合并日志**：Deployment、StatefulSet、DaemonSet、ReplicaSet、Job 或
-  CronJob 的所有 Pod 通过 `ownerReferences` 解析（包括 Deployment → ReplicaSet → Pod 与
-  CronJob → Job → Pod），按各 Pod 的默认容器拉取日志并按时间戳交错合并，每行带 `[pod]`
-  前缀。Pod 日志与合并日志都可以把当前可见（过滤后）的行导出为带时间戳的 `.log` 文件到
-  「下载」目录（`CAIRN_EXPORT_DIR` 可覆盖目录），并提示保存路径。
-  Tab 栏左右箭头只在页签超出宽度时亮起，可按页左右滚动。
+  **Container** 选择条可以指定单个容器或 **All**（全选）：每个容器分别请求日志后按时间戳合并，
+  多容器时每行带 `[container]` 前缀。工作负载抽屉打开**合并日志**：Deployment、StatefulSet、
+  DaemonSet、ReplicaSet、Job 或 CronJob 的所有 Pod 通过 `ownerReferences` 解析（包括
+  Deployment → ReplicaSet → Pod 与 CronJob → Job → Pod）。作用域栏可以勾选一个或多个 Pod
+  （或 **All**）以及工作负载全部容器中的某一个（或 **All containers**）；多容器 Pod 的行带
+  `[pod/container]` 前缀，单容器 Pod 带 `[pod]` 前缀，按时间戳交错合并。Pod 日志与合并日志都可以
+  把当前可见（过滤后）的行导出为带时间戳的 `.log` 文件到「下载」目录（`CAIRN_EXPORT_DIR` 可覆盖
+  目录），并提示保存路径。Tab 栏左右箭头只在页签超出宽度时亮起，可按页左右滚动。
 - Pod、Service、EndpointSlice 在列表和抽屉中展示监听端口。抽屉标题栏或端口行旁的 Forward 会在侧边栏内展开本地端口输入框；启动后注册为会话级转发、在该对象下方列出活动转发，并在监听就绪后自动用默认浏览器打开本地地址。每条转发是由工作区持有的组件 fiber，显示 ready/重试状态、按上限退避重连，停止、切换/停用集群或关闭会话都走同一个卸载逆操作。Network 二级菜单中的 Port forwards 页面集中列出当前会话的转发并提供 Open/Stop；模拟集群拒绝启动，缺少 `kubectl` 时会明确报错，而不是看起来像按钮没反应。
 - 展开的指标折线图每个指标独立保存时间区间（30m/1h/3h/8h/12h）；存在 Prometheus provider 时按所选区间查询历史，否则沿用内存中的实时样本。每个 container 的 CPU/内存卡片也可展开，并查询该容器的历史；requests、limits、capacity 阈值用与图例同色的虚线表示。Pod 的 CPU/内存迷你图与展开按钮靠右对齐；抽屉文字进入同一选区，可用 Ctrl/Cmd+C 复制。
 - 资源表：按资源类型展示有意义的列，支持排序、过滤、命名空间筛选与跨重启保留的列偏好。
@@ -171,7 +173,9 @@ Key 不在这个文件里。
   上下文会列为会话，但工作区、集群 worker 与 AI 句柄只在首次切换过去时才创建；AI 的 Python
   探测与 DSH 子进程也只在第一次使用助手时才启动。支持上下文别名、可收起/展开的左侧资源栏、
   跟随主题的自定义标题栏，以及自动或手动 UI 缩放（75%–200%），偏好跨重启保留。
-- Pod 与 Node 的列表和抽屉统一用毫核展示 CPU（始终带 `m`，不会出现没有单位的核心小数），
+- Pod 列表的 **CPU** 与 **Memory** 列按 `实际值 / requests / limits` 展示（例如
+  `305m / 226m / 1000m`、`256 MiB / 512 MiB / 1.0 GiB`），没有配置 requests 与 limits 时只显示实际值。
+  Pod 与 Node 的列表和抽屉统一用毫核展示 CPU（始终带 `m`，不会出现没有单位的核心小数），
   内存用 MiB/GiB，并展示 Prometheus 的网络收发速率；抽屉图表标注 Pod 的 requests/limits 位置，
   以及 Node 的 capacity、总 requests 和总 limits 位置。CPU、内存和网络每一行右侧都有展开按钮，
   可查看最近 30 分钟、1 小时、3 小时、8 小时或 12 小时的折线图（默认 1 小时），每 30 秒刷新；
@@ -182,7 +186,9 @@ Key 不在这个文件里。
   **编辑后 Apply** 改为两步写入：先点 **Review diff** 显示编辑内容与实时对象的 unified diff（改动行带上下文），
   再点 **Confirm apply** 才会在 LIVE 上发送真实 `PUT`（DEMO 下只更新模拟器）。值可一键复制，`kubectl apply` 留下的
   last-applied 配置会单独展示。**Relations** 页签渲染可点击的关系图：左侧是 owner 链与依赖，
-  右侧是拥有的 Pod、选中它的 Service、Ingress 后端与卷引用，卡片之间绘制连线，点击节点打开对应对象。
+  右侧是拥有的 Pod、选中它的 Service、Ingress 后端与卷引用，卡片之间绘制连线，点击节点会在新抽屉中
+  直接打开该对象的 **Relations** 页签。抽屉标题栏的 **Back** / **Forward** 箭头（也可用
+  `Alt+Left` / `Alt+Right`）像浏览器一样在访问过的对象间前进后退，并恢复离开时所在的页签。
   拖动左侧边缘可以改变宽度，宽度会跨重启保留。
 - Pod 的每个容器一张卡片：状态、重启、镜像、端口、挂载、探针、requests/limits、
   实时 CPU/内存与 sparkline。
@@ -349,7 +355,7 @@ Cairn 宁愿说「未实现」，也不伪造结果：
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-工作区共 320 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
+工作区共 323 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
 reconciliation 不动点、hot swap 回滚）、Kubernetes 客户端对本地 HTTP 服务器的行为
 （list 解析、CRD discovery、指标折算、凭据与 401 路径）、组件边界（key 命名、schema 校验、
 能力拒绝、原生与 WASM 加载器、信任策略）、AI sidecar 协议，以及 UI 的纯函数。
