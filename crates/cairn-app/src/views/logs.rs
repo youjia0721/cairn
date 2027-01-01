@@ -16,8 +16,9 @@ use cairn_ui::theme::{FONT_MONO, palette};
 use cairn_ui::widget::code::{LogLevel, LogLine, log_view};
 use cairn_ui::widget::{badge, dot, icon, icon_button};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Entity, FocusHandle, MouseButton, Render, ScrollStrategy,
-    SharedString, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
+    AnyElement, App, ClipboardItem, Entity, FocusHandle, MouseButton, MouseDownEvent, Pixels,
+    Point, Render, ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity, Window,
+    div, point, prelude::*,
 };
 use gpui_kit::assets::IconName;
 
@@ -65,17 +66,31 @@ pub struct LogTarget {
     pub label: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeMenuKind {
+    Pods,
+    Containers,
+}
+
+#[derive(Clone, Debug)]
+struct ScopeMenuState {
+    kind: ScopeMenuKind,
+    /// Window-space position of the click that opened the menu.
+    position: Point<Pixels>,
+}
+
 pub struct LogsView {
     workbench: WeakEntity<Cairn>,
     #[allow(dead_code)]
     core: CoreContext,
     namespace: String,
     pod: String,
-    /// `None` reads every container (one request per container, merged).
-    container: Option<String>,
     /// Container choices: the pod's containers, or the union across a
     /// workload's pods.
     containers: Vec<String>,
+    /// `None` selects every container; `Some(set)` limits the pane to the
+    /// selected container names (each selected container is its own stream).
+    container_filter: Option<BTreeSet<String>>,
     /// `(kind, name)` when this pane merges every pod of a workload.
     workload: Option<(String, String)>,
     /// Total pods behind the current combined view, for the header.
@@ -85,6 +100,12 @@ pub struct LogsView {
     /// `None` includes every pod; `Some(set)` limits the combined view to the
     /// selected pod names.
     pod_filter: Option<BTreeSet<String>>,
+    /// Filter text typed into the open scope dropdowns.
+    pod_menu_query: String,
+    container_menu_query: String,
+    pod_menu_filter: Entity<cairn_ui::widget::TextBox>,
+    container_menu_filter: Entity<cairn_ui::widget::TextBox>,
+    scope_menu: Option<ScopeMenuState>,
     following: bool,
     previous: bool,
     live: bool,
@@ -128,6 +149,34 @@ impl LogsView {
                 });
             }));
         });
+        let pod_menu_filter =
+            cx.new(|cx| cairn_ui::widget::TextBox::new("Filter pods…", cx));
+        let weak = cx.entity().downgrade();
+        pod_menu_filter.update(cx, |text_box, _| {
+            text_box.set_on_change(Box::new(move |text: &str, _, cx| {
+                let query = text.to_string();
+                let _ = weak.update(cx, |this, cx| {
+                    if this.pod_menu_query != query {
+                        this.pod_menu_query = query;
+                        cx.notify();
+                    }
+                });
+            }));
+        });
+        let container_menu_filter =
+            cx.new(|cx| cairn_ui::widget::TextBox::new("Filter containers…", cx));
+        let weak = cx.entity().downgrade();
+        container_menu_filter.update(cx, |text_box, _| {
+            text_box.set_on_change(Box::new(move |text: &str, _, cx| {
+                let query = text.to_string();
+                let _ = weak.update(cx, |this, cx| {
+                    if this.container_menu_query != query {
+                        this.container_menu_query = query;
+                        cx.notify();
+                    }
+                });
+            }));
+        });
         // Both values come from the coeffects injected by `open`. Reading the
         // workbench entity here would be a double-lease panic.
         let LogSource {
@@ -147,19 +196,28 @@ impl LogsView {
         } else {
             (seed.pod_containers(&namespace, &pod), Vec::new(), 0)
         };
-        let container = if workload.is_none() { container } else { None };
+        let container_filter = if workload.is_none() {
+            container.map(|name| BTreeSet::from([name]))
+        } else {
+            None
+        };
         let live = seed.is_live();
         let mut view = LogsView {
             workbench,
             core,
             namespace,
             pod,
-            container,
             containers,
+            container_filter,
             workload,
             workload_pods,
             workload_pod_names,
             pod_filter: None,
+            pod_menu_query: String::new(),
+            container_menu_query: String::new(),
+            pod_menu_filter,
+            container_menu_filter,
+            scope_menu: None,
             following: true,
             previous: false,
             live,
@@ -227,7 +285,7 @@ impl LogsView {
                 self.containers = union;
             }
             let targets =
-                workload_targets(&pods, self.pod_filter.as_ref(), self.container.as_deref());
+                workload_targets(&pods, self.pod_filter.as_ref(), self.container_filter.as_ref());
             if pods.is_empty() {
                 self.loading = false;
                 self.lines.clear();
@@ -301,7 +359,7 @@ impl LogsView {
                 self.containers = known;
             }
         }
-        let targets = pod_targets(&pod, &self.containers, self.container.as_deref());
+        let targets = pod_targets(&pod, &self.containers, self.container_filter.as_ref());
         let multi = targets.len() > 1;
         self.loading = true;
         self.error = None;
@@ -370,19 +428,25 @@ impl LogsView {
         .detach();
     }
 
-    /// Change the container scope. `None` means every container of the pod
-    /// (or of every selected pod in a workload), fetched one request each and
-    /// merged by timestamp.
-    fn select_container(&mut self, name: Option<String>, cx: &mut gpui_kit::Context<Self>) {
-        if self.container == name {
-            return;
-        }
-        self.container = name;
-        self.reload(cx);
-    }
-
     fn select_all_pods(&mut self, cx: &mut gpui_kit::Context<Self>) {
         if self.pod_filter.take().is_some() {
+            self.reload(cx);
+        }
+    }
+
+    fn clear_pods(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let already_empty = matches!(&self.pod_filter, Some(set) if set.is_empty());
+        if !already_empty {
+            self.pod_filter = Some(BTreeSet::new());
+            self.reload(cx);
+        }
+    }
+
+    fn invert_pods(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let options = self.workload_pod_names.clone();
+        let next = inverted_selection(&options, self.pod_filter.as_ref());
+        if next != self.pod_filter {
+            self.pod_filter = next;
             self.reload(cx);
         }
     }
@@ -394,17 +458,72 @@ impl LogsView {
         if self.workload.is_none() {
             return;
         }
-        let all = self.workload_pod_names.clone();
-        let mut next: BTreeSet<String> = match &self.pod_filter {
-            None => all.iter().cloned().collect(),
-            Some(set) => set.clone(),
-        };
-        if !next.remove(pod) {
-            next.insert(pod.to_string());
+        let options = self.workload_pod_names.clone();
+        let next = toggled_selection(&options, self.pod_filter.as_ref(), pod);
+        if next != self.pod_filter {
+            self.pod_filter = next;
+            self.reload(cx);
         }
-        let covers_all = !all.is_empty() && all.iter().all(|name| next.contains(name));
-        self.pod_filter = if covers_all { None } else { Some(next) };
-        self.reload(cx);
+    }
+
+    fn select_all_containers(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.container_filter.take().is_some() {
+            self.reload(cx);
+        }
+    }
+
+    fn clear_containers(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let already_empty = matches!(&self.container_filter, Some(set) if set.is_empty());
+        if !already_empty {
+            self.container_filter = Some(BTreeSet::new());
+            self.reload(cx);
+        }
+    }
+
+    fn invert_containers(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let options = self.containers.clone();
+        let next = inverted_selection(&options, self.container_filter.as_ref());
+        if next != self.container_filter {
+            self.container_filter = next;
+            self.reload(cx);
+        }
+    }
+
+    fn toggle_container(&mut self, name: &str, cx: &mut gpui_kit::Context<Self>) {
+        let options = self.containers.clone();
+        let next = toggled_selection(&options, self.container_filter.as_ref(), name);
+        if next != self.container_filter {
+            self.container_filter = next;
+            self.reload(cx);
+        }
+    }
+
+    fn open_scope_menu(
+        &mut self,
+        kind: ScopeMenuKind,
+        position: Point<Pixels>,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        self.scope_menu = Some(ScopeMenuState { kind, position });
+        match kind {
+            ScopeMenuKind::Pods => {
+                self.pod_menu_query.clear();
+                self.pod_menu_filter
+                    .update(cx, |input, cx| input.set_text("", cx));
+            }
+            ScopeMenuKind::Containers => {
+                self.container_menu_query.clear();
+                self.container_menu_filter
+                    .update(cx, |input, cx| input.set_text("", cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_scope_menu(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.scope_menu.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn toggle_previous(&mut self, cx: &mut gpui_kit::Context<Self>) {
@@ -455,7 +574,7 @@ impl LogsView {
             if target != self.shown || self.lines.is_empty() {
                 self.shown = target;
                 let targets =
-                    workload_targets(&pods, self.pod_filter.as_ref(), self.container.as_deref());
+                    workload_targets(&pods, self.pod_filter.as_ref(), self.container_filter.as_ref());
                 if targets.is_empty() {
                     self.lines.clear();
                     return;
@@ -496,7 +615,7 @@ impl LogsView {
         };
         if target != self.shown || self.lines.is_empty() {
             self.shown = target;
-            let targets = pod_targets(&self.pod, &self.containers, self.container.as_deref());
+            let targets = pod_targets(&self.pod, &self.containers, self.container_filter.as_ref());
             if targets.len() > 1 {
                 let per = (target / targets.len()).max(8);
                 let mut entries: Vec<(String, LogLine)> = Vec::new();
@@ -534,7 +653,7 @@ impl LogsView {
 }
 
 impl Render for LogsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         // The first fetch is a request to the API server, and it resolves the
         // cluster through the workbench. It must wait until this pane is a real
         // entity in a frame, not run inside `Cairn::open`'s constructor.
@@ -636,7 +755,33 @@ impl Render for LogsView {
                     ),
             );
         }
-        root.child(body).into_any_element()
+        root = root.child(body);
+        if self.scope_menu.is_some() {
+            // A window-sized click catcher sits behind the open dropdown.
+            // `on_mouse_down_out` on an anchored popup compares against its
+            // pre-offset bounds in this GPUI version, which closes the menu
+            // on the first click inside it; an explicit backdrop is exact.
+            let viewport = window.viewport_size();
+            let backdrop = gpui_kit::anchored()
+                .position(point(px(0.0), px(0.0)))
+                .child(
+                    div()
+                        .id("logs-scope-backdrop")
+                        .occlude()
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.close_scope_menu(cx)),
+                        ),
+                )
+                .into_any_element();
+            root = root.child(backdrop);
+            if let Some(menu) = self.scope_menu_overlay(&p, cx) {
+                root = root.child(menu);
+            }
+        }
+        root.into_any_element()
     }
 }
 
@@ -656,22 +801,18 @@ impl LogsView {
             Some((kind, name)) => format!("{kind} · {name}"),
             None => self.pod.clone(),
         };
-        let container_label = self
-            .container
-            .clone()
-            .unwrap_or_else(|| "all containers".to_string());
+        let container_label = scope_selection_label(
+            &self.containers,
+            self.container_filter.as_ref(),
+            "all containers",
+            "no containers",
+            "containers",
+        );
         let subtitle = match &workload {
             Some(_) => {
                 let total = self.workload_pod_names.len();
-                let selected = match &self.pod_filter {
-                    None => total,
-                    Some(set) => self
-                        .workload_pod_names
-                        .iter()
-                        .filter(|name| set.contains(*name))
-                        .count(),
-                };
-                let pods = if selected == total {
+                let selected = selection_count(&self.workload_pod_names, self.pod_filter.as_ref());
+                let pods = if selected == total && total > 0 {
                     format!("{total} pod{}", if total == 1 { "" } else { "s" })
                 } else {
                     format!("{selected} of {total} pods")
@@ -773,10 +914,10 @@ impl LogsView {
             .into_any_element()
     }
 
-    /// Pod and container selectors for this log pane. A single pod shows its
-    /// containers; a workload shows its pods (multi-select) plus the container
-    /// union. `All` choices are explicit; lines are merged by timestamp and
-    /// prefixed when more than one stream is shown.
+    /// Dropdown triggers for the pane scope. A single pod shows its container
+    /// dropdown; a workload shows a Pod dropdown (multi-select) and a container
+    /// dropdown for the workload's container union. The menus themselves are
+    /// rendered by `scope_menu_overlay`.
     fn scope_bar(
         &self,
         p: &cairn_ui::theme::Palette,
@@ -787,77 +928,213 @@ impl LogsView {
         if !show_pods && !show_containers {
             return None;
         }
+        let open = self.scope_menu.as_ref().map(|menu| menu.kind);
         let mut row = div()
             .id("logs-scope")
             .flex()
             .items_center()
-            .gap(px(5.0))
-            .h(px(27.0))
+            .gap(px(8.0))
+            .h(px(32.0))
             .px(px(12.0))
             .flex_shrink_0()
             .border_b_1()
-            .border_color(p.border_soft)
-            .overflow_x_scroll();
+            .border_color(p.border_soft);
         if show_pods {
-            let total = self.workload_pod_names.len();
-            row = row.child(scope_label("pods", p));
-            row = row.child(scope_chip(
-                "logs-pods-all".into(),
-                format!("All ({total})"),
-                self.pod_filter.is_none(),
+            row = row.child(scope_trigger(
+                "logs-scope-pods",
+                "Pods",
+                &scope_count_label(&self.workload_pod_names, self.pod_filter.as_ref()),
+                open == Some(ScopeMenuKind::Pods),
                 p,
+                ScopeMenuKind::Pods,
                 cx,
-                |this, cx| this.select_all_pods(cx),
             ));
-            for name in &self.workload_pod_names {
-                let selected = match &self.pod_filter {
-                    None => true,
-                    Some(set) => set.contains(name),
-                };
-                let target = name.clone();
-                row = row.child(scope_chip(
-                    format!("logs-pod-{name}"),
-                    name.clone(),
-                    selected,
-                    p,
-                    cx,
-                    move |this, cx| this.toggle_pod(&target, cx),
-                ));
-            }
         }
         if show_containers {
-            if show_pods {
-                row = row.child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(12.0))
-                        .mx(px(2.0))
-                        .bg(p.border),
-                );
-            }
-            row = row.child(scope_label("container", p));
-            row = row.child(scope_chip(
-                "logs-container-all".into(),
-                "All".into(),
-                self.container.is_none(),
+            row = row.child(scope_trigger(
+                "logs-scope-containers",
+                "Containers",
+                &scope_count_label(&self.containers, self.container_filter.as_ref()),
+                open == Some(ScopeMenuKind::Containers),
+                p,
+                ScopeMenuKind::Containers,
+                cx,
+            ));
+        }
+        Some(row.into_any_element())
+    }
+
+    /// The open scope dropdown: a filter box, All / None / Invert actions and
+    /// a scrolling list of checkbox items. Selecting an item keeps the menu
+    /// open so several options can be toggled in one go.
+    fn scope_menu_overlay(
+        &self,
+        p: &cairn_ui::theme::Palette,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> Option<AnyElement> {
+        let state = self.scope_menu.clone()?;
+        let (title, options, query, input, selected, is_pods) = match state.kind {
+            ScopeMenuKind::Pods => (
+                "Pods",
+                self.workload_pod_names.clone(),
+                self.pod_menu_query.clone(),
+                self.pod_menu_filter.clone(),
+                self.pod_filter.clone(),
+                true,
+            ),
+            ScopeMenuKind::Containers => (
+                "Containers",
+                self.containers.clone(),
+                self.container_menu_query.clone(),
+                self.container_menu_filter.clone(),
+                self.container_filter.clone(),
+                false,
+            ),
+        };
+        let visible = filter_scope_options(&options, &query);
+        let total = options.len();
+        let selected_count = selection_count(&options, selected.as_ref());
+        let all_selected = total > 0 && selected_count == total;
+        let none_selected = selected_count == 0;
+        let prefix = if is_pods { "logs-pods-menu" } else { "logs-containers-menu" };
+
+        let menu = div()
+            .id("logs-scope-menu")
+            .occlude()
+            .w(px(286.0))
+            .p(px(6.0))
+            .rounded(px(8.0))
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(p.text_faint)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.0))
+                            .text_color(p.text_faint)
+                            .child(format!("{selected_count} of {total} selected")),
+                    ),
+            )
+            .child(div().w_full().child(input));
+
+        let all_id = format!("{prefix}-all");
+        let none_id = format!("{prefix}-none");
+        let invert_id = format!("{prefix}-invert");
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(scope_menu_action(
+                all_id,
+                "All",
+                all_selected,
                 p,
                 cx,
-                |this, cx| this.select_container(None, cx),
+                move |this, cx| {
+                    if is_pods {
+                        this.select_all_pods(cx);
+                    } else {
+                        this.select_all_containers(cx);
+                    }
+                },
+            ))
+            .child(scope_menu_action(
+                none_id,
+                "None",
+                none_selected,
+                p,
+                cx,
+                move |this, cx| {
+                    if is_pods {
+                        this.clear_pods(cx);
+                    } else {
+                        this.clear_containers(cx);
+                    }
+                },
+            ))
+            .child(scope_menu_action(
+                invert_id,
+                "Invert",
+                false,
+                p,
+                cx,
+                move |this, cx| {
+                    if is_pods {
+                        this.invert_pods(cx);
+                    } else {
+                        this.invert_containers(cx);
+                    }
+                },
             ));
-            for name in &self.containers {
-                let selected = self.container.as_deref() == Some(name.as_str());
+
+        let mut list = div()
+            .id("logs-scope-menu-list")
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .max_h(px(220.0))
+            .overflow_y_scroll();
+        if visible.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .text_size(px(9.5))
+                    .text_color(p.text_faint)
+                    .child(if options.is_empty() {
+                        "No options"
+                    } else {
+                        "No matches"
+                    }),
+            );
+        } else {
+            for name in visible {
+                let checked = match &selected {
+                    None => true,
+                    Some(set) => set.contains(&name),
+                };
                 let target = name.clone();
-                row = row.child(scope_chip(
-                    format!("logs-container-{name}"),
-                    name.clone(),
-                    selected,
+                let id = format!("{prefix}-item-{name}");
+                list = list.child(scope_check_item(
+                    id,
+                    name,
+                    checked,
                     p,
                     cx,
-                    move |this, cx| this.select_container(Some(target.clone()), cx),
+                    move |this, cx| {
+                        if is_pods {
+                            this.toggle_pod(&target, cx);
+                        } else {
+                            this.toggle_container(&target, cx);
+                        }
+                    },
                 ));
             }
         }
-        Some(row.into_any_element())
+
+        Some(
+            gpui_kit::anchored()
+                .position(state.position)
+                .snap_to_window()
+                .child(menu.child(actions).child(list))
+                .into_any_element(),
+        )
     }
 
     fn status_bar(
@@ -944,6 +1221,12 @@ impl LogsView {
                 .is_some_and(|selected| selected.is_empty())
             {
                 "No pods selected. Pick one or more pods above, or All."
+            } else if self
+                .container_filter
+                .as_ref()
+                .is_some_and(|selected| selected.is_empty())
+            {
+                "No containers selected. Pick one or more containers above, or All."
             } else if self.live {
                 "No log lines returned for this selection. The container may be idle, or the API may have denied pods/log."
             } else {
@@ -953,19 +1236,59 @@ impl LogsView {
     }
 }
 
-fn scope_label(text: &str, p: &cairn_ui::theme::Palette) -> AnyElement {
+fn scope_trigger(
+    id: &'static str,
+    label: &'static str,
+    value: &str,
+    active: bool,
+    p: &cairn_ui::theme::Palette,
+    kind: ScopeMenuKind,
+    cx: &mut gpui_kit::Context<LogsView>,
+) -> AnyElement {
     div()
-        .flex_shrink_0()
-        .text_size(px(9.0))
-        .text_color(p.text_faint)
-        .child(text.to_string())
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(if active { p.accent.opacity(0.55) } else { p.border })
+        .bg(if active { p.accent_soft } else { p.panel })
+        .cursor_pointer()
+        .hover(|s| s.bg(p.hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.open_scope_menu(kind, event.position, cx);
+            }),
+        )
+        .child(
+            div()
+                .text_size(px(9.0))
+                .text_color(p.text_faint)
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(9.5))
+                .text_color(if active { p.accent } else { p.text })
+                .child(value.to_string()),
+        )
+        .child(icon(
+            IconName::ChevronDown,
+            10.0,
+            if active { p.accent } else { p.text_faint },
+        ))
         .into_any_element()
 }
 
-fn scope_chip(
+fn scope_menu_action(
     id: String,
-    text: String,
-    selected: bool,
+    label: &'static str,
+    active: bool,
     p: &cairn_ui::theme::Palette,
     cx: &mut gpui_kit::Context<LogsView>,
     on_click: impl Fn(&mut LogsView, &mut gpui_kit::Context<LogsView>) + 'static,
@@ -973,19 +1296,18 @@ fn scope_chip(
     div()
         .id(SharedString::from(id))
         .flex()
-        .flex_shrink_0()
         .items_center()
-        .h(px(19.0))
-        .px(px(6.0))
+        .h(px(20.0))
+        .px(px(7.0))
         .rounded(px(4.0))
         .border_1()
-        .border_color(if selected {
+        .border_color(if active {
             p.accent.opacity(0.45)
         } else {
             p.border
         })
-        .when(selected, |el| el.bg(p.accent_soft))
-        .when(!selected, |el| el.hover(|s| s.bg(p.hover)))
+        .when(active, |el| el.bg(p.accent_soft))
+        .hover(|s| s.bg(p.hover))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -993,10 +1315,59 @@ fn scope_chip(
         )
         .child(
             div()
-                .font_family(FONT_MONO)
                 .text_size(px(9.0))
-                .text_color(if selected { p.accent } else { p.text_muted })
-                .child(text),
+                .text_color(if active { p.accent } else { p.text_muted })
+                .child(label),
+        )
+        .into_any_element()
+}
+
+fn scope_check_item(
+    id: String,
+    label: String,
+    checked: bool,
+    p: &cairn_ui::theme::Palette,
+    cx: &mut gpui_kit::Context<LogsView>,
+    on_click: impl Fn(&mut LogsView, &mut gpui_kit::Context<LogsView>) + 'static,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(p.hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| on_click(this, cx)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(13.0))
+                .h(px(13.0))
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(if checked { p.accent } else { p.border })
+                .when(checked, |el| {
+                    el.bg(p.accent)
+                        .child(icon(IconName::Check, 9.0, p.bg))
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(FONT_MONO)
+                .text_size(px(9.5))
+                .text_color(if checked { p.text } else { p.text_muted })
+                .child(label),
         )
         .into_any_element()
 }
@@ -1185,14 +1556,14 @@ pub fn workload_container_union(pods: &[Resource]) -> Vec<String> {
 }
 
 /// Requests for a combined workload view: one entry per selected pod and
-/// container. `selected` limits the pods (None means every pod); `container`
-/// limits the container (None means every container of each pod). When a pod
-/// has several containers and all of them are included, its lines are labelled
-/// `pod/container` so the merged view stays readable.
+/// selected container. `selected_pods` limits the pods (None means every pod);
+/// `selected_containers` limits the containers (None means every container of
+/// each pod). When a pod has more than one selected container its lines are
+/// labelled `pod/container` so the merged view stays readable.
 pub fn workload_targets(
     pods: &[Resource],
-    selected: Option<&BTreeSet<String>>,
-    container: Option<&str>,
+    selected_pods: Option<&BTreeSet<String>>,
+    selected_containers: Option<&BTreeSet<String>>,
 ) -> Vec<LogTarget> {
     let mut targets = Vec::new();
     let mut pods_seen = 0usize;
@@ -1200,7 +1571,7 @@ pub fn workload_targets(
         if targets.len() >= MAX_WORKLOAD_TARGETS {
             break;
         }
-        if let Some(selected) = selected {
+        if let Some(selected) = selected_pods {
             if !selected.contains(&pod.name) {
                 continue;
             }
@@ -1209,78 +1580,198 @@ pub fn workload_targets(
             break;
         }
         pods_seen += 1;
-        let names = containers_of(pod);
-        match container {
-            Some(wanted) => {
-                if names.iter().any(|name| name == wanted) {
-                    targets.push(LogTarget {
-                        pod: pod.name.clone(),
-                        container: Some(wanted.to_string()),
-                        label: pod.name.clone(),
-                    });
-                }
+        let all_names = containers_of(pod);
+        if all_names.is_empty() {
+            if selected_containers.is_none() {
+                targets.push(LogTarget {
+                    pod: pod.name.clone(),
+                    container: default_container(pod),
+                    label: pod.name.clone(),
+                });
             }
-            None => {
-                if names.is_empty() {
-                    targets.push(LogTarget {
-                        pod: pod.name.clone(),
-                        container: default_container(pod),
-                        label: pod.name.clone(),
-                    });
-                } else {
-                    let multi = names.len() > 1;
-                    for name in &names {
-                        let label = if multi {
-                            format!("{}/{}", pod.name, name)
-                        } else {
-                            pod.name.clone()
-                        };
-                        targets.push(LogTarget {
-                            pod: pod.name.clone(),
-                            container: Some(name.clone()),
-                            label,
-                        });
-                    }
-                }
-            }
+            continue;
+        }
+        let chosen: Vec<String> = match selected_containers {
+            None => all_names.clone(),
+            Some(selected) => all_names
+                .iter()
+                .filter(|name| selected.contains(*name))
+                .cloned()
+                .collect(),
+        };
+        let multi = chosen.len() > 1;
+        for name in chosen {
+            let label = if multi {
+                format!("{}/{}", pod.name, name)
+            } else {
+                pod.name.clone()
+            };
+            targets.push(LogTarget {
+                pod: pod.name.clone(),
+                container: Some(name),
+                label,
+            });
         }
     }
     targets
 }
 
-/// Requests for one pod's log pane. `None` selects every container; a
-/// multi-container pod gets a `[container]` label per stream. The label is
-/// empty for a single stream so ordinary logs stay unprefixed.
-pub fn pod_targets(pod: &str, containers: &[String], selected: Option<&str>) -> Vec<LogTarget> {
-    if let Some(name) = selected {
+/// Requests for one pod's log pane. `selected_containers` limits the streams
+/// (None means every container). A multi-container selection labels each
+/// stream with its container; a single stream stays unprefixed.
+pub fn pod_targets(
+    pod: &str,
+    containers: &[String],
+    selected_containers: Option<&BTreeSet<String>>,
+) -> Vec<LogTarget> {
+    let chosen: Vec<String> = match selected_containers {
+        None => containers.to_vec(),
+        Some(selected) => containers
+            .iter()
+            .filter(|name| selected.contains(*name))
+            .cloned()
+            .collect(),
+    };
+    if chosen.is_empty() {
+        if containers.is_empty() && selected_containers.is_none() {
+            return vec![LogTarget {
+                pod: pod.to_string(),
+                container: None,
+                label: String::new(),
+            }];
+        }
+        return Vec::new();
+    }
+    if chosen.len() == 1 {
         return vec![LogTarget {
             pod: pod.to_string(),
-            container: Some(name.to_string()),
+            container: Some(chosen[0].clone()),
             label: String::new(),
         }];
     }
-    if containers.len() > 1 {
-        return containers
-            .iter()
-            .map(|name| LogTarget {
-                pod: pod.to_string(),
-                container: Some(name.clone()),
-                label: name.clone(),
-            })
-            .collect();
-    }
-    if let Some(name) = containers.first() {
-        return vec![LogTarget {
+    chosen
+        .into_iter()
+        .map(|name| LogTarget {
             pod: pod.to_string(),
             container: Some(name.clone()),
-            label: String::new(),
-        }];
+            label: name,
+        })
+        .collect()
+}
+
+/// Selected options expanded against the current option list. `None` means
+/// every option; names no longer present are ignored.
+pub fn resolved_selection(options: &[String], selection: Option<&BTreeSet<String>>) -> BTreeSet<String> {
+    match selection {
+        None => options.iter().cloned().collect(),
+        Some(selected) => options
+            .iter()
+            .filter(|name| selected.contains(*name))
+            .cloned()
+            .collect(),
     }
-    vec![LogTarget {
-        pod: pod.to_string(),
-        container: None,
-        label: String::new(),
-    }]
+}
+
+/// Keep "all selected" represented as `None` so the view keeps following
+/// options that appear later (for example new pods of a scaling workload).
+fn normalized_selection(
+    options: &[String],
+    next: BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
+    if !options.is_empty() && options.iter().all(|name| next.contains(name)) {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// Toggle one option. None means "all" before the toggle; toggling the last
+/// remaining option off yields `Some(empty)`.
+pub fn toggled_selection(
+    options: &[String],
+    selection: Option<&BTreeSet<String>>,
+    target: &str,
+) -> Option<BTreeSet<String>> {
+    let mut next = resolved_selection(options, selection);
+    if !next.remove(target) {
+        next.insert(target.to_string());
+    }
+    normalized_selection(options, next)
+}
+
+/// Invert every option in the list (`None` becomes none selected and an empty
+/// selection becomes all, which normalizes back to `None`).
+pub fn inverted_selection(
+    options: &[String],
+    selection: Option<&BTreeSet<String>>,
+) -> Option<BTreeSet<String>> {
+    let current = resolved_selection(options, selection);
+    let next: BTreeSet<String> = options
+        .iter()
+        .filter(|name| !current.contains(*name))
+        .cloned()
+        .collect();
+    normalized_selection(options, next)
+}
+
+/// Number of currently selected options, ignoring stale names.
+pub fn selection_count(options: &[String], selection: Option<&BTreeSet<String>>) -> usize {
+    match selection {
+        None => options.len(),
+        Some(selected) => options
+            .iter()
+            .filter(|name| selected.contains(*name))
+            .count(),
+    }
+}
+
+/// Compact "All (N)" / "2 of 3" label for a scope dropdown trigger.
+pub fn scope_count_label(options: &[String], selection: Option<&BTreeSet<String>>) -> String {
+    let total = options.len();
+    let selected = selection_count(options, selection);
+    if total > 0 && selected == total {
+        format!("All ({total})")
+    } else {
+        format!("{selected} of {total}")
+    }
+}
+
+/// Header wording: "all containers", a single container name, "2 of 3
+/// containers" or "no containers".
+pub fn scope_selection_label(
+    options: &[String],
+    selection: Option<&BTreeSet<String>>,
+    all_label: &str,
+    none_label: &str,
+    plural: &str,
+) -> String {
+    match selection {
+        None => all_label.to_string(),
+        Some(selected) => {
+            let chosen: Vec<&String> = options
+                .iter()
+                .filter(|name| selected.contains(*name))
+                .collect();
+            match chosen.len() {
+                0 => none_label.to_string(),
+                1 => chosen[0].clone(),
+                count => format!("{count} of {} {plural}", options.len()),
+            }
+        }
+    }
+}
+
+/// Case-insensitive substring filter for the dropdown's search box.
+pub fn filter_scope_options(options: &[String], query: &str) -> Vec<String> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return options.to_vec();
+    }
+    options
+        .iter()
+        .filter(|name| name.to_lowercase().contains(&query))
+        .cloned()
+        .collect()
 }
 
 fn default_container(pod: &Resource) -> Option<String> {
@@ -1355,12 +1846,6 @@ pub fn parse_labeled_lines(label: &str, text: &str) -> Vec<(String, LogLine)> {
             (key, LogLine { text: body, level })
         })
         .collect()
-}
-
-/// Parse one pod's timestamped log output into merged-view entries prefixed
-/// with `[pod]`, keeping the timestamp as the sort key.
-pub fn parse_workload_lines(pod: &str, text: &str) -> Vec<(String, LogLine)> {
-    parse_labeled_lines(pod, text)
 }
 
 /// Stable merge by timestamp key, keeping the newest `max` lines. Entries
@@ -1472,9 +1957,10 @@ mod tests {
     use cairn_ui::widget::code::{LogLevel, LogLine};
 
     use super::{
-        merge_workload_logs, parse_labeled_lines, parse_workload_lines, pod_targets,
-        split_timestamp, workload_container_union, workload_pods, workload_targets,
-        write_log_export,
+        filter_scope_options, inverted_selection, merge_workload_logs, parse_labeled_lines,
+        pod_targets, resolved_selection, scope_count_label,
+        scope_selection_label, selection_count, split_timestamp, toggled_selection,
+        workload_container_union, workload_pods, workload_targets, write_log_export,
     };
     use std::collections::BTreeSet;
     use cairn_kube::object::Resource;
@@ -1483,11 +1969,11 @@ mod tests {
 
     #[test]
     fn workload_log_lines_are_prefixed_and_merged_by_timestamp() {
-        let a = parse_workload_lines(
+        let a = parse_labeled_lines(
             "api-1",
             "2026-12-30T10:00:02Z INFO second\n2026-12-30T10:00:00Z ERROR first\n",
         );
-        let b = parse_workload_lines("api-2", "2026-12-30T10:00:01Z WARN middle\n");
+        let b = parse_labeled_lines("api-2", "2026-12-30T10:00:01Z WARN middle\n");
         let mut all = a;
         all.extend(b);
         let merged = merge_workload_logs(all, 10);
@@ -1553,12 +2039,22 @@ mod tests {
         assert_eq!(selected[0].pod, "api-b");
         assert_eq!(selected[0].label, "api-b");
 
-        let shipper = workload_targets(&pods, None, Some("log-shipper"));
+        let only_shipper: BTreeSet<String> = ["log-shipper".to_string()].into_iter().collect();
+        let shipper = workload_targets(&pods, None, Some(&only_shipper));
         assert_eq!(shipper.len(), 1);
         assert_eq!(shipper[0].label, "api-a");
         assert_eq!(shipper[0].container.as_deref(), Some("log-shipper"));
 
-        assert!(workload_targets(&pods, None, Some("missing")).is_empty());
+        let both_containers: BTreeSet<String> = ["api".to_string(), "log-shipper".to_string()]
+            .into_iter()
+            .collect();
+        let selected_both = workload_targets(&pods, None, Some(&both_containers));
+        assert_eq!(selected_both.len(), 3);
+        assert_eq!(selected_both[0].label, "api-a/api");
+        assert_eq!(selected_both[1].label, "api-a/log-shipper");
+
+        let missing: BTreeSet<String> = ["missing".to_string()].into_iter().collect();
+        assert!(workload_targets(&pods, None, Some(&missing)).is_empty());
         let none_selected: BTreeSet<String> = BTreeSet::new();
         assert!(workload_targets(&pods, Some(&none_selected), None).is_empty());
     }
@@ -1570,13 +2066,51 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].label, "api");
         assert_eq!(all[1].container.as_deref(), Some("log-shipper"));
-        let one = pod_targets("api-1", &names, Some("log-shipper"));
+        let only_shipper: BTreeSet<String> = ["log-shipper".to_string()].into_iter().collect();
+        let one = pod_targets("api-1", &names, Some(&only_shipper));
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].container.as_deref(), Some("log-shipper"));
         assert!(one[0].label.is_empty());
         let single = pod_targets("api-1", &["api".to_string()], None);
         assert_eq!(single.len(), 1);
         assert!(single[0].label.is_empty());
+        let none_selected: BTreeSet<String> = BTreeSet::new();
+        assert!(pod_targets("api-1", &names, Some(&none_selected)).is_empty());
+    }
+
+    #[test]
+    fn scope_selection_toggles_all_inverts_filters_and_labels() {
+        let options: Vec<String> = ["api", "gateway", "log-shipper"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(selection_count(&options, None), 3);
+        assert_eq!(scope_count_label(&options, None), "All (3)");
+
+        let without_api = toggled_selection(&options, None, "api").expect("subset");
+        assert_eq!(selection_count(&options, Some(&without_api)), 2);
+        assert_eq!(scope_count_label(&options, Some(&without_api)), "2 of 3");
+        assert_eq!(scope_selection_label(&options, Some(&without_api), "all", "none", "containers"), "2 of 3 containers");
+        assert!(!resolved_selection(&options, Some(&without_api)).contains("api"));
+
+        assert_eq!(toggled_selection(&options, Some(&without_api), "api"), None);
+        let empty: Option<BTreeSet<String>> = Some(BTreeSet::new());
+        assert_eq!(selection_count(&options, empty.as_ref()), 0);
+        assert_eq!(scope_selection_label(&options, empty.as_ref(), "all", "none", "containers"), "none");
+        assert_eq!(inverted_selection(&options, empty.as_ref()), None);
+
+        let only_api = toggled_selection(&options, empty.as_ref(), "api").expect("one");
+        assert_eq!(scope_selection_label(&options, Some(&only_api), "all", "none", "containers"), "api");
+        let inverted = inverted_selection(&options, Some(&only_api)).expect("inverted");
+        assert_eq!(selection_count(&options, Some(&inverted)), 2);
+        assert!(!inverted.contains("api"));
+        assert!(inverted.contains("gateway"));
+
+        assert_eq!(filter_scope_options(&options, "GATE"), vec!["gateway"]);
+        assert_eq!(filter_scope_options(&options, "  "), options);
+        assert!(filter_scope_options(&options, "zzz").is_empty());
+        let stale: BTreeSet<String> = ["gone".to_string()].into_iter().collect();
+        assert_eq!(resolved_selection(&options, Some(&stale)).len(), 0);
     }
 
     #[test]

@@ -190,18 +190,19 @@ Setup, action allow-list and security boundaries: [docs/AI.md](docs/AI.md).
   clipboard operations. Delete and rollback buttons show an in-progress state and wait for the
   store to reflect the result; a completed delete closes the drawer.
 - Pod logs open on the newest line. The filter highlights every match in place, with the rest of the
-  line left readable. **Container** chips choose one container or **All** containers: each
-  container is queried separately and the streams are merged by timestamp (prefixed
-  `[container]` when more than one is shown). A workload's drawer opens **combined workload
-  logs** for every Pod of a Deployment, StatefulSet, DaemonSet, ReplicaSet, Job or CronJob: pods
-  are resolved through `ownerReferences` (including Deployment → ReplicaSet → Pod and
-  CronJob → Job → Pod). Its scope bar selects one or more Pods (or **All**) and a container from
-  the workload's container union (or **All containers**); multi-container Pods are prefixed
-  `[pod/container]` and single-container Pods `[pod]`, merged by timestamp. Both the pod pane
-  and the combined pane export the currently visible (filtered) lines to a timestamped `.log`
-  file in Downloads (`CAIRN_EXPORT_DIR` overrides the folder) and report the saved path. The tab
-  strip has left/right arrows that light up only when the open tabs overflow; they scroll the
-  strip a page at a time.
+  line left readable. The **Containers** dropdown is a multi-select menu with a checkbox per
+  container, a filter box, and **All / None / Invert** actions: every selected container is
+  queried separately and the streams are merged by timestamp (prefixed `[container]` when more
+  than one is shown). A workload's drawer opens **combined workload logs** for every Pod of a
+  Deployment, StatefulSet, DaemonSet, ReplicaSet, Job or CronJob: pods are resolved through
+  `ownerReferences` (including Deployment → ReplicaSet → Pod and CronJob → Job → Pod). Its
+  **Pods** and **Containers** dropdowns each provide checkbox multi-select, a filter box and
+  **All / None / Invert**; the container list is the union across the workload's Pods.
+  Multi-container Pods are prefixed `[pod/container]` and single-container Pods `[pod]`, merged
+  by timestamp. Both the pod pane and the combined pane export the currently visible (filtered)
+  lines to a timestamped `.log` file in Downloads (`CAIRN_EXPORT_DIR` overrides the folder) and
+  report the saved path. The tab strip has left/right arrows that light up only when the open
+  tabs overflow; they scroll the strip a page at a time.
 - Pods, Services and EndpointSlices show their listening ports in both the table and the drawer.
   Forward in the drawer header or beside a port opens an inline local-port prompt there; starting
   it registers a session forward owned by the workspace, shows active forwards under the object,
@@ -457,7 +458,7 @@ are worth borrowing, is in [docs/FREELENS.md](docs/FREELENS.md).
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-323 tests across the workspace, all passing: the runtime's composability theorems (LIFO
+324 tests across the workspace, all passing: the runtime's composability theorems (LIFO
 teardown, Theorem 70 ordering, reconciliation fixpoint, hot-swap rollback), the Kubernetes
 client against a local HTTP server (list parsing, CRD discovery, metrics folding, credential and
 401 paths), the component boundary (key naming, schema validation, capability denial, native and

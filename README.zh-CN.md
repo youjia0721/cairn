@@ -153,14 +153,16 @@ Key 不在这个文件里。
   YAML 编辑器改为代码编辑器，编辑时实时高亮、显示行号，支持 `Ctrl+F` 搜索和原生复制粘贴。
   Delete 与 Rollback 按钮点击后进入进行中状态，并等待资源状态反映操作结果后恢复；删除完成后自动关闭抽屉。
 - Pod 日志默认定位到最新一行；过滤词在行内高亮，其余文本保持可读。
-  **Container** 选择条可以指定单个容器或 **All**（全选）：每个容器分别请求日志后按时间戳合并，
-  多容器时每行带 `[container]` 前缀。工作负载抽屉打开**合并日志**：Deployment、StatefulSet、
-  DaemonSet、ReplicaSet、Job 或 CronJob 的所有 Pod 通过 `ownerReferences` 解析（包括
-  Deployment → ReplicaSet → Pod 与 CronJob → Job → Pod）。作用域栏可以勾选一个或多个 Pod
-  （或 **All**）以及工作负载全部容器中的某一个（或 **All containers**）；多容器 Pod 的行带
-  `[pod/container]` 前缀，单容器 Pod 带 `[pod]` 前缀，按时间戳交错合并。Pod 日志与合并日志都可以
-  把当前可见（过滤后）的行导出为带时间戳的 `.log` 文件到「下载」目录（`CAIRN_EXPORT_DIR` 可覆盖
-  目录），并提示保存路径。Tab 栏左右箭头只在页签超出宽度时亮起，可按页左右滚动。
+  **Containers** 下拉菜单支持多选：每一项左侧有勾选框，顶部有筛选输入框以及 **All / None / Invert**
+  （全选 / 清空 / 反选）按钮；每个选中的容器分别请求日志后按时间戳合并，多容器时每行带
+  `[container]` 前缀。工作负载抽屉打开**合并日志**：Deployment、StatefulSet、DaemonSet、
+  ReplicaSet、Job 或 CronJob 的所有 Pod 通过 `ownerReferences` 解析（包括
+  Deployment → ReplicaSet → Pod 与 CronJob → Job → Pod）。其 **Pods** 与 **Containers** 下拉菜单
+  同样各自提供勾选框多选、筛选输入框和 **All / None / Invert**；容器列表是全部 Pod 容器的并集。
+  多容器 Pod 的行带 `[pod/container]` 前缀，单容器 Pod 带 `[pod]` 前缀，按时间戳交错合并。
+  Pod 日志与合并日志都可以把当前可见（过滤后）的行导出为带时间戳的 `.log` 文件到「下载」目录
+  （`CAIRN_EXPORT_DIR` 可覆盖目录），并提示保存路径。Tab 栏左右箭头只在页签超出宽度时亮起，
+  可按页左右滚动。
 - Pod、Service、EndpointSlice 在列表和抽屉中展示监听端口。抽屉标题栏或端口行旁的 Forward 会在侧边栏内展开本地端口输入框；启动后注册为会话级转发、在该对象下方列出活动转发，并在监听就绪后自动用默认浏览器打开本地地址。每条转发是由工作区持有的组件 fiber，显示 ready/重试状态、按上限退避重连，停止、切换/停用集群或关闭会话都走同一个卸载逆操作。Network 二级菜单中的 Port forwards 页面集中列出当前会话的转发并提供 Open/Stop；模拟集群拒绝启动，缺少 `kubectl` 时会明确报错，而不是看起来像按钮没反应。
 - 展开的指标折线图每个指标独立保存时间区间（30m/1h/3h/8h/12h）；存在 Prometheus provider 时按所选区间查询历史，否则沿用内存中的实时样本。每个 container 的 CPU/内存卡片也可展开，并查询该容器的历史；requests、limits、capacity 阈值用与图例同色的虚线表示。Pod 的 CPU/内存迷你图与展开按钮靠右对齐；抽屉文字进入同一选区，可用 Ctrl/Cmd+C 复制。
 - 资源表：按资源类型展示有意义的列，支持排序、过滤、命名空间筛选与跨重启保留的列偏好。
@@ -355,7 +357,7 @@ Cairn 宁愿说「未实现」，也不伪造结果：
 cargo test --workspace --exclude cairn-ext-sample
 ```
 
-工作区共 323 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
+工作区共 324 个测试，全部通过：运行库的可组合性定理（LIFO 卸载、Theorem 70 顺序、
 reconciliation 不动点、hot swap 回滚）、Kubernetes 客户端对本地 HTTP 服务器的行为
 （list 解析、CRD discovery、指标折算、凭据与 401 路径）、组件边界（key 命名、schema 校验、
 能力拒绝、原生与 WASM 加载器、信任策略）、AI sidecar 协议，以及 UI 的纯函数。
